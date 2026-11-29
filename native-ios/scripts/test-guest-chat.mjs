@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { clearGuestChat, emptyGuestChat, guestPayload, readGuestChat, saveGuestChat } from "../src/guestChat.ts";
+import { clearGuestChat, emptyGuestChat, guestAgeFromAnswer, guestPayload, readGuestChat, saveGuestChat } from "../src/guestChat.ts";
 
 function storage() {
   const data = new Map();
@@ -32,4 +32,14 @@ test("display memory expires and AI context is much smaller than the transcript"
   assert.equal(payload.age_months, 20);
   assert.equal(payload.consent_version, 1);
   assert.equal(readGuestChat(here, 31 * 86400_000).consent, false);
+});
+
+test("guest can share approximate age directly in the chat without a setup form", () => {
+  assert.equal(guestAgeFromAnswer("孩子现在20个月大。"), 20);
+  assert.equal(guestAgeFromAnswer("寶寶 2 歲"), 24);
+  assert.equal(guestAgeFromAnswer("My toddler is 20 months old."), 20);
+  assert.equal(guestAgeFromAnswer("0 months"), 0);
+  assert.equal(guestAgeFromAnswer("20"), null);
+  assert.equal(guestAgeFromAnswer("Two children, 20 months and 5 years"), null);
+  assert.equal(guestAgeFromAnswer("40 years"), null);
 });

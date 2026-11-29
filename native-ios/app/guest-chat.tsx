@@ -1,9 +1,21 @@
-import { useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, TextInput, View, useWindowDimensions } from "react-native";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Keyboard, Modal, Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from "react-native";
 import { Redirect, useRouter } from "expo-router";
+import { MessageBubble, TypingDots, copyChatText } from "@/app/chat/[id]";
+import ConfirmDialog from "@/src/components/ConfirmDialog";
+import Toast from "@/src/components/Toast";
 import { useT } from "@/src/i18n";
+import type { ChatAttachmentAnchor } from "@/src/chatAttachments";
+import { clearGuestChat, emptyGuestChat, guestAgeFromAnswer, guestLocale, guestPayload, guestStrings, guestWebEnabled, MAX_GUEST_QUESTION, readGuestChat, saveGuestChat, type GuestChatState } from "@/src/guestChat";
+import { ChatAttachmentMenu } from "@/src/uiux48/ChatAttachmentMenu";
+import { ChatThreadLayout } from "@/src/uiux48/ChatThreadLayout";
+import { NuriComposer } from "@/src/uiux48/Composer";
 import { NuriText } from "@/src/uiux48/Primitives";
-import { clearGuestChat, emptyGuestChat, guestLocale, guestPayload, guestStrings, guestWebEnabled, MAX_GUEST_QUESTION, readGuestChat, saveGuestChat } from "@/src/guestChat";
+import { useComposerDockInset } from "@/src/uiux48/useComposerDock";
+import { FinalSurface, FinalText } from "@/src/uiuxfinal/Primitives";
+import { SettingsButton } from "@/src/uiuxfinal/Settings";
+
+type Prompt = "consent" | "limited" | "options" | "clear";
 
 export default function GuestChatRoute() {
   if (Platform.OS !== "web" || !guestWebEnabled) return <Redirect href="/welcome" />;
@@ -15,55 +27,51 @@ function GuestChat() {
   const { locale } = useT();
   const language = guestLocale(locale);
   const t = guestStrings[language];
-  const { width } = useWindowDimensions();
-  const wide = width >= 720;
+  const dockBottom = useComposerDockInset();
+  const { height } = useWindowDimensions();
   const [chat, setChat] = useState(emptyGuestChat);
   const [ready, setReady] = useState(false);
   const [draft, setDraft] = useState("");
-  const [ageDraft, setAgeDraft] = useState("");
-  const [editingAge, setEditingAge] = useState(true);
   const [pending, setPending] = useState("");
-  const [notice, setNotice] = useState<"ageError" | "quota" | "tooLong" | "unavailable" | null>(null);
-  const [confirmClear, setConfirmClear] = useState(false);
+  const [notice, setNotice] = useState<"quota" | "tooLong" | "unavailable" | null>(null);
+  const [prompt, setPrompt] = useState<Prompt | null>(null);
+  const [menu, setMenu] = useState<ChatAttachmentAnchor | null>(null);
+  const [toast, setToast] = useState("");
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [composerSpace, setComposerSpace] = useState<number>();
   const scroll = useRef<ScrollView>(null);
   const inFlight = useRef<AbortController | null>(null);
+  const scrollToLatest = useCallback(() => scroll.current?.scrollToEnd({ animated: false }), []);
 
   useEffect(() => {
-    const restored = readGuestChat();
-    setChat(restored);
-    setAgeDraft(restored.age?.toString() ?? "");
-    setEditingAge(restored.messages.length === 0);
+    setChat(readGuestChat());
     setReady(true);
-    return () => { inFlight.current?.abort(); inFlight.current = null; };
+    return () => {
+      inFlight.current?.abort();
+      inFlight.current = null;
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+    };
   }, []);
 
-  function changeAge() {
-    if (inFlight.current) return;
-    const age = ageDraft.trim();
-    if (age && (!/^\d{1,3}$/.test(age) || Number(age) > 216)) { setNotice("ageError"); return; }
-    setChat(saveGuestChat({ ...chat, age: age ? Number(age) : null }));
-    setEditingAge(false);
-    if (notice === "ageError") setNotice(null);
+  function openPrompt(next: Prompt) {
+    Keyboard.dismiss();
+    setMenu(null);
+    setPrompt(next);
   }
 
   function clear() {
     inFlight.current?.abort();
     inFlight.current = null;
     setChat(clearGuestChat());
-    setAgeDraft("");
     setDraft("");
-    setEditingAge(true);
-    setNotice(null);
+    if (notice !== "quota") setNotice(null);
     setPending("");
-    setConfirmClear(false);
+    setPrompt(null);
   }
 
-  async function send() {
-    const text = draft.trim();
-    if (!text || !chat.consent || inFlight.current || notice === "quota") return;
-    const age = ageDraft.trim();
-    if (editingAge && age && (!/^\d{1,3}$/.test(age) || Number(age) > 216)) { setNotice("ageError"); return; }
-    const snapshot = editingAge ? { ...chat, age: age ? Number(age) : null } : chat;
+  async function submit(text: string, base: GuestChatState) {
+    if (!text || !base.consent || inFlight.current || notice === "quota") return;
+    const snapshot = { ...base, age: guestAgeFromAnswer(text) ?? base.age };
     const controller = new AbortController();
     inFlight.current = controller;
     setNotice(null);
@@ -84,7 +92,6 @@ function GuestChat() {
       if (controller.signal.aborted) return;
       if (typeof data.reply !== "string" || !data.reply.trim()) throw new Error("Empty reply");
       setChat(saveGuestChat({ ...snapshot, messages: [...snapshot.messages, { role: "user", text }, { role: "assistant", text: data.reply }] }));
-      setEditingAge(false);
     } catch {
       if (!controller.signal.aborted) { setNotice("unavailable"); setDraft(text); }
     } finally {
@@ -92,81 +99,92 @@ function GuestChat() {
     }
   }
 
-  return <View style={styles.screen} testID="guest-chat">
-    <View style={[styles.header, wide ? styles.wide : null]}>
-      <NuriText accessibilityRole="header" style={styles.heading}>{t.title}</NuriText>
-      <View style={styles.actions}>
-        <Action label={t.login} onPress={() => router.push("/login")} id="guest-login" />
-        <Action label={t.register} onPress={() => router.push("/register")} id="guest-register" />
-      </View>
-    </View>
-    <View style={[styles.main, wide ? styles.wide : null]}>
-      <ScrollView ref={scroll} keyboardShouldPersistTaps="handled" contentContainerStyle={styles.history}
-        onContentSizeChange={() => scroll.current?.scrollToEnd({ animated: false })}>
-        <Bubble text={t.opening} />
-        {chat.messages.map((message, index) => <Bubble key={index} text={message.text} mine={message.role === "user"} />)}
-        {pending ? <><Bubble text={pending} mine /><NuriText secondary accessibilityLiveRegion="polite">{t.waiting}</NuriText></> : null}
-      </ScrollView>
-      {!ready ? <ActivityIndicator /> : !chat.consent ? <View style={styles.footer}>
-        <NuriText secondary>{t.disclosure}</NuriText>
-        <Action primary label={t.consent} onPress={() => setChat(saveGuestChat({ ...chat, consent: true }))} id="guest-consent" />
-      </View> : <View style={styles.footer}>
-        {confirmClear ? <View style={styles.actions}>
-          <NuriText>{t.confirm}</NuriText><Action label={t.cancel} onPress={() => setConfirmClear(false)} />
-          <Action label={t.remove} onPress={clear} id="guest-clear-confirm" />
-        </View> : <View style={styles.actions}>
-          {editingAge ? <>
-            <TextInput style={[styles.field, styles.age]} placeholder={t.age} accessibilityLabel={t.age} keyboardType="number-pad"
-              value={ageDraft} onChangeText={setAgeDraft} maxLength={3} editable={!pending} testID="guest-age" />
-            <Action label={t.apply} onPress={changeAge} />
-          </> : <Action label={t.editAge} onPress={() => setEditingAge(true)} />}
-          <Action label={t.remove} onPress={() => setConfirmClear(true)} id="guest-clear" />
-        </View>}
-        {notice ? <NuriText accessibilityRole="alert" accessibilityLiveRegion="polite" testID="guest-notice">{t[notice]}</NuriText> : null}
-        <View style={styles.composer}>
-          <TextInput style={[styles.field, styles.draft]} placeholder={t.placeholder} accessibilityLabel={t.placeholder}
-            value={draft} onChangeText={setDraft} maxLength={MAX_GUEST_QUESTION} editable={!pending && notice !== "quota"}
-            onSubmitEditing={() => void send()} returnKeyType="send" testID="guest-draft" />
-          <Action label={t.send} primary onPress={() => void send()} disabled={!draft.trim() || Boolean(pending) || notice === "quota"} id="guest-send" />
+  function send() {
+    const text = draft.trim();
+    if (!text || !ready || inFlight.current || notice === "quota") return;
+    if (!chat.consent) { openPrompt("consent"); return; }
+    void submit(text, chat);
+  }
+
+  function consentAndSend() {
+    setPrompt(null);
+    const snapshot = saveGuestChat({ ...chat, consent: true });
+    setChat(snapshot);
+    void submit(draft.trim(), snapshot);
+  }
+
+  function copy(text: string) {
+    void copyChatText(text).then(() => {
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+      setToast(t.copied);
+      toastTimer.current = setTimeout(() => setToast(""), 1600);
+    }).catch(() => {});
+  }
+
+  const limitFeature = () => openPrompt("limited");
+  const goTo = (route: "/login" | "/register") => { setPrompt(null); router.push(route); };
+  const bubble = (id: string, role: "ai" | "user", text: string) => <MessageBubble key={id}
+    msg={{ id, role, text }} onCopy={message => copy(message.text)} onFeedback={limitFeature} onReport={limitFeature} />;
+
+  return <ChatThreadLayout testID="guest-chat" scrollRef={scroll} dockBottom={dockBottom}
+    onLayout={e => { const h = e.nativeEvent.layout.height; setComposerSpace(previous => previous === h ? previous : h); }}
+    onScrollLayout={scrollToLatest} onContentSizeChange={scrollToLatest}
+    composer={<>
+      <NuriComposer value={draft} onChangeText={value => setDraft(value.slice(0, MAX_GUEST_QUESTION))}
+        availableHeight={composerSpace} onSend={send} onAttach={anchor => setMenu(anchor ?? { x: 27, y: height - dockBottom - 60, width: 60, height: 60 })}
+        onMic={limitFeature} busy={Boolean(pending)} disabled={!ready || notice === "quota"} />
+      {notice ? <View style={styles.notice}>
+        <NuriText accessibilityRole="alert" accessibilityLiveRegion="polite" testID="guest-notice">{t[notice]}</NuriText>
+        {notice === "quota" ? <Pressable accessibilityRole="button" onPress={() => router.push("/login")} testID="guest-quota-login">
+          <FinalText style={styles.loginLink}>{t.login}</FinalText>
+        </Pressable> : null}
+      </View> : null}
+    </>}
+    overlay={<>
+      <Modal visible={menu !== null} transparent animationType="fade" onRequestClose={() => setMenu(null)}>
+        <View style={styles.modal} testID="chat-attachment-overlay">
+          <Pressable style={StyleSheet.absoluteFill} accessibilityRole="button" accessibilityLabel={t.cancel} onPress={() => setMenu(null)} />
+          <ChatAttachmentMenu anchor={menu ?? undefined} onCamera={limitFeature} onLibrary={limitFeature} onDismiss={() => setMenu(null)} />
+          {menu ? <FinalSurface style={{ position: "absolute", left: menu.x + menu.width + 8, top: Math.max(0, menu.y - 63) }} radius={20}>
+            <Pressable style={styles.options} onPress={() => openPrompt("options")} accessibilityRole="button" testID="guest-chat-options">
+              <FinalText size={14}>{t.options}</FinalText>
+            </Pressable>
+          </FinalSurface> : null}
         </View>
-      </View>}
-    </View>
-  </View>;
-}
-
-function Action({ label, onPress, primary = false, disabled = false, id }: {
-  label: string; onPress: () => void; primary?: boolean; disabled?: boolean; id?: string;
-}) {
-  return <Pressable accessibilityRole="button" accessibilityState={{ disabled }} disabled={disabled} onPress={onPress} testID={id}
-    style={({ pressed }) => [styles.action, primary && styles.primary, (pressed || disabled) && styles.dim]}>
-    <NuriText style={primary ? styles.primaryText : styles.actionText}>{label}</NuriText>
-  </Pressable>;
-}
-
-function Bubble({ text, mine = false }: { text: string; mine?: boolean }) {
-  return <View style={[styles.bubble, mine ? styles.mine : styles.theirs]}><NuriText style={styles.message}>{text}</NuriText></View>;
+      </Modal>
+      <Modal visible={prompt !== null} transparent animationType="fade" onRequestClose={() => setPrompt(null)}>
+        {prompt === "consent" ? <ConfirmDialog visible title={t.consentTitle} message={t.disclosure}
+          confirmText={t.consent} cancelText={t.cancel} onConfirm={consentAndSend} onCancel={() => setPrompt(null)} />
+          : prompt === "clear" ? <ConfirmDialog visible title={t.remove} message={t.confirm} danger
+            confirmText={t.remove} cancelText={t.cancel} onConfirm={clear} onCancel={() => setPrompt(null)} />
+          : prompt ? <View style={styles.sheetBackdrop} accessibilityViewIsModal>
+            <FinalSurface style={styles.sheet} contentStyle={styles.sheetContent}>
+              <FinalText size={20}>{prompt === "limited" ? t.limitTitle : t.options}</FinalText>
+              {prompt === "limited" ? <FinalText secondary>{t.limitDetail}</FinalText> : null}
+              <SettingsButton label={t.login} onPress={() => goTo("/login")} testID="guest-login" />
+              <SettingsButton label={t.register} secondary onPress={() => goTo("/register")} testID="guest-register" />
+              {prompt === "options" && chat.consent ? <SettingsButton label={t.remove} secondary onPress={() => setPrompt("clear")} testID="guest-clear" /> : null}
+              <SettingsButton label={t.cancel} secondary onPress={() => setPrompt(null)} />
+            </FinalSurface>
+          </View> : null}
+      </Modal>
+      <Toast message={toast} />
+    </>}>
+    {bubble("guest-opening", "ai", t.opening)}
+    {chat.messages.map((message, index) => bubble(`guest-${index}`, message.role === "user" ? "user" : "ai", message.text))}
+    {pending ? <>
+      <MessageBubble msg={{ id: "guest-pending", role: "user", text: pending }} actionsEnabled={false} />
+      <TypingDots />
+    </> : null}
+  </ChatThreadLayout>;
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, minHeight: 0, paddingHorizontal: 14 },
-  header: { width: "100%", maxWidth: 1000, alignSelf: "center", flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, paddingTop: 10 },
-  heading: { fontSize: 20, fontWeight: "600", color: "#3d3542" },
-  main: { width: "100%", maxWidth: 1000, alignSelf: "center", flex: 1, minHeight: 0 },
-  wide: { paddingHorizontal: 34 },
-  history: { gap: 14, paddingVertical: 18 },
-  bubble: { maxWidth: "84%", borderRadius: 18, paddingVertical: 12, paddingHorizontal: 16 },
-  theirs: { backgroundColor: "#fffaf3", alignSelf: "flex-start" },
-  mine: { backgroundColor: "#f6e0dc", alignSelf: "flex-end" },
-  message: { fontSize: 16, lineHeight: 24, color: "#3d3542" },
-  actions: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 },
-  action: { minHeight: 44, justifyContent: "center", alignItems: "center", alignSelf: "flex-start", paddingHorizontal: 13, borderRadius: 22 },
-  actionText: { color: "#6b4b69", fontSize: 14 },
-  primary: { backgroundColor: "#ad4052" },
-  primaryText: { color: "#fffaf8", fontWeight: "600", fontSize: 14 },
-  dim: { opacity: 0.58 },
-  field: { fontSize: 16, minHeight: 44, paddingHorizontal: 14, borderRadius: 22, backgroundColor: "#fffaf3", color: "#3d3542" },
-  age: { width: 196, maxWidth: "100%" },
-  draft: { flex: 1, minWidth: 0 },
-  composer: { flexDirection: "row", alignItems: "flex-start", gap: 8 },
-  footer: { paddingTop: 8, paddingBottom: 14, gap: 6 },
+  notice: { paddingTop: 8, gap: 8 },
+  loginLink: { textDecorationLine: "underline", paddingVertical: 4 },
+  options: { minHeight: 44, paddingHorizontal: 14, justifyContent: "center" },
+  modal: { flex: 1 },
+  sheetBackdrop: { flex: 1, justifyContent: "center", alignItems: "center", padding: 24, backgroundColor: "rgba(49,36,49,.14)" },
+  sheet: { width: "100%", maxWidth: 440 },
+  sheetContent: { gap: 12, padding: 24 },
 });

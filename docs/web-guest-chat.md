@@ -2,7 +2,7 @@
 
 Only the existing Nuri Web app gains a guest entry. The native app and existing login, registration, Google OAuth and onboarding behavior stay as before.
 
-- The guest goes straight to the chat. The opening message asks for an optional approximate age; the consent notice explains the AI processing before a message can be sent.
+- The guest goes straight to Nuri's normal chat interface using its header, avatars, messages, layout and composer. The opening message asks for an optional approximate age in chat; before the first send, the normal confirmation dialog explains how AI processes it. Voice and uploads show the sign-in option without opening the microphone or file picker.
 - The last 60 messages and optional age are stored locally and can be resumed in the same browser for 30 days since last use. The expired record is removed the next time a guest screen reads it. Age and a small window of conversation are submitted on each turn, not the full transcript.
 - After login, an explicit import saves the reviewed transcript to the current Nuri account. It does not send data to Google, import a separate age field, modify the child's profile or seed AI memory. The account can retrieve or delete its own copy. Account deletion also deletes imported transcripts.
 - On the server a signed first-party cookie identifies the guest for quota purposes. A separate rotated network hash only limits abuse; it cannot recover or identify a conversation. The quota database stores keyed hashes and counters, not raw IPs or family data.

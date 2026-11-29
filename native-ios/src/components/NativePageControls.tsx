@@ -31,7 +31,7 @@ export default function NativePageControls() {
   const title = stateTitle ? stateTitle[locale==="en"?1:0] : pathname==="/source-preview"?(locale==="en"?"View original content":translate(locale, "查看原始内容")):pathname==="/content-unavailable"?(locale==="en"?"Not ready yet":translate(locale, "暂时没有准备好")):pathname==="/forgot-password"&&uiState==="resetDone"?(locale==="en"?"Password updated":translate(locale, "密码已更新")):pathname==="/notification-settings"&&uiState==="permission"?(locale==="en"?"Device notification access":translate(locale, "设备通知权限")):pathname.startsWith("/chat/") ? "Nuri" : labels[pathname]?.[locale === "en" ? 1 : 0] ?? "Nuri";
   const authenticated = !/^\/(login|register|verify-email|forgot-password|onboarding|ai-permission)$/.test(pathname);
   const reading = pathname==="/daily-post"||pathname==="/daily-video";
-  const nuriChat=pathname.startsWith("/chat/")||pathname==="/chats";
+  const nuriChat=pathname.startsWith("/chat/")||pathname==="/chats"||pathname==="/guest-chat";
   const settings=/^\/(profile|child|notification-settings|account-deletion|ai-permission)(\/|$)/.test(pathname);
   const regularCommunity=pathname==="/community"&&communityHeader==="regular";
   const hideCommunityAvatar=communityHideAvatar==="1"||communityHideAvatar===undefined&&["preferences","blocked","blockedEmpty"].includes(String(uiState));
@@ -57,7 +57,7 @@ export default function NativePageControls() {
     <View testID="native-page-controls">
     <View style={[styles.row,nuriChat?{gap:8}:null]}>
       {pathname==="/community"&&communityHideBack==="1"?<View style={{width:8}} />:<IconAction name="back" label={t("返回")} onPress={() => navigate("back")} testID="native-header-back" />}
-      {pathname.startsWith("/chat/")||pathname==="/chats"?<NuriAvatar />:null}
+      {nuriChat?<NuriAvatar />:null}
       {settings||nuriChat||pathname==="/community"?<FinalText size={nuriChat?18:20} secondary={settings||pathname==="/community"&&communityHeader!=="blocked-list"} style={{flex:1,marginLeft:nuriChat?0:4,lineHeight:pathname==="/community"&&!regularCommunity?28:26,fontWeight:settings||regularCommunity?"400":"500"}}>{displayTitle}</FinalText>:<NuriText role="H2" secondary={!reading} style={{flex:1,marginLeft:4,...(reading?{fontSize:20,lineHeight:28,color:"#4A454D",fontWeight:"500"}:null)}}>{displayTitle}</NuriText>}
       {authenticated&&pathname==="/community"&&!hideCommunityAvatar?<CurrentUserAvatarAction path={pathname} testID="native-header-settings" />:null}
     </View>

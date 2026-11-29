@@ -1,7 +1,8 @@
 import { FrostedPressable } from "@/src/uiuxfinal/ButtonMaterial";
-import { NuriKeyboardFrame, GlassSurface, NuriText, NuriIcon, IconAction } from "@/src/uiux48/Primitives";
+import { GlassSurface, NuriText, NuriIcon, IconAction } from "@/src/uiux48/Primitives";
 import { VoiceInputBar } from "@/src/uiux48/VoiceInputBar";
 import { NuriComposer } from "@/src/uiux48/Composer";
+import { ChatThreadLayout } from "@/src/uiux48/ChatThreadLayout";
 import { ChatAttachmentMenu } from "@/src/uiux48/ChatAttachmentMenu";
 import { ChatAttachmentPreview } from "@/src/uiux48/ChatAttachmentPreview";
 import type { ChatAttachmentAnchor, ChatDraftAttachment } from "@/src/chatAttachments";
@@ -87,7 +88,7 @@ type DailyPostOnMessage = {
 };
 type DailyVideoOnMessage = { id: string; title: string; key_points?: string; summary?: string; thumbnail_url?: string; channel?: string };
 
-async function copyChatText(text: string): Promise<void> {
+export async function copyChatText(text: string): Promise<void> {
   if (Platform.OS !== "web") {
     await Clipboard.setStringAsync(text);
     return;
@@ -1024,21 +1025,20 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
     else if (action === "mic") void startVoice();
     else composerRef.current?.focus();
   }, [historyLoadState, id]);
-  const content = <View testID="chat-content" style={{flex:1,minHeight:0,width:"100%",minWidth:0,maxWidth:"100%"}} onLayout={e=>{const next=e.nativeEvent.layout.height;setComposerSpace(previous=>previous===next?previous:next);}}>
+  return <>
     {!embedded ? <Stack.Screen options={{ gestureEnabled: !sending }} /> : null}
-    <ScrollView ref={scrollRef} horizontal={false} directionalLockEnabled alwaysBounceHorizontal={false} style={{flex:1,minHeight:0,width:"100%",minWidth:0,maxWidth:"100%"}} contentContainerStyle={{width:"100%",minWidth:0,maxWidth:"100%",paddingHorizontal:embedded?0:24,paddingTop:embedded?0:8,paddingBottom:16,gap:16}} keyboardShouldPersistTaps="handled" keyboardDismissMode="interactive" onLayout={e=>{scrollGeometry.current.viewportHeight=e.nativeEvent.layout.height;scrollToLatest();}} onContentSizeChange={(_width,height)=>{scrollGeometry.current.contentHeight=height;scrollToLatest();}} testID="chat-scroll">
-      {historyLoadState==="loading"?<View testID="chat-history-loading"><ActivityIndicator /><NuriText secondary>{t("正在加载对话…")}</NuriText></View>:null}
-      {historyLoadState==="error"?<Pressable onPress={()=>void load()} style={{minHeight:44}} testID="chat-history-retry"><NuriText>{t("对话未能打开，点此重试")}</NuriText></Pressable>:null}
-      {messages.map(m=><MessageBubble key={m.id} msg={m} actionsEnabled={!m.id.startsWith("tmp-")} feedbackSaving={feedbackSavingIds.has(m.id)} onCopy={copyResponse} onFeedback={rateResponse} onReport={setReportTarget} />)}
-      {streamingText?<MessageBubble msg={{id:"__streaming__",role:"ai",text:streamingText}} actionsEnabled={false} />:null}
-      {typing?<TypingDots />:null}
-    </ScrollView>
-    <View ref={composerDockRef} collapsable={false} testID="chat-composer-dock" style={{width:"100%",alignSelf:"stretch",minWidth:0,maxWidth:"100%",flexShrink:0,paddingHorizontal:embedded?0:24,paddingBottom:voiceState!=="idle"&&!embedded?Math.max(114,dockBottom):dockBottom}}>
+    <ChatThreadLayout embedded={embedded} scrollRef={scrollRef} dockRef={composerDockRef}
+      dockBottom={voiceState!=="idle"&&!embedded?Math.max(114,dockBottom):dockBottom}
+      onLayout={e=>{const next=e.nativeEvent.layout.height;setComposerSpace(previous=>previous===next?previous:next);}}
+      onScrollLayout={e=>{scrollGeometry.current.viewportHeight=e.nativeEvent.layout.height;scrollToLatest();}}
+      onContentSizeChange={(_width,height)=>{scrollGeometry.current.contentHeight=height;scrollToLatest();}}
+      composer={<>
       {processingImage?<View style={{padding:12}} testID="chat-image-processing"><ActivityIndicator /><NuriText secondary>{locale==="en"?"Preparing media…":translate(locale,"正在准备照片和视频…")}</NuriText></View>:null}
       {voiceState!=="idle"?<VoiceInputBar phase={voiceState} seconds={voiceSeconds} metered={voiceMetered} level={readVoiceLevel} onCancel={cancelVoice} onStop={()=>void stopVoice("draft")} onSend={()=>void stopVoice("send")} />:
         <NuriComposer value={input} onChangeText={setInput} availableHeight={composerSpace} inputRef={composerRef} onSend={()=>void send()} onAttach={openImageInput} onMic={()=>void startVoice()} busy={sending||processingImage} disabled={historyLoadState!=="ready"} hasAttachment={attachments.length>0} attachments={attachments} onRemoveAttachment={removeAttachment} onPreviewAttachment={attachment=>{if(capture()!==null&&!sendingRef.current&&!attachmentWorkInFlightRef.current){Keyboard.dismiss();setPreviewAttachment(attachment);}}} testID={embedded?"home-chat":"chat"} />}
       {mediaError?<View style={{flexDirection:"row",alignItems:"center",gap:8,paddingTop:8}} testID="chat-media-error"><NuriText accessibilityLiveRegion="assertive" style={{flex:1}}>{mediaError}</NuriText><IconAction name="close" label={t("关闭")} onPress={()=>setMediaError("")} /></View>:null}
-    </View>
+      </>}
+      overlay={<>
       <Modal visible={imageMenuVisible} transparent animationType="fade" onShow={refreshAttachmentAnchor} onRequestClose={()=>setImageMenuVisible(false)} onDismiss={flushNativePicker}>
         <View style={{flex:1}} testID="chat-attachment-overlay">
           <Pressable style={StyleSheet.absoluteFill} accessibilityRole="button" accessibilityLabel={t("取消")} onPress={()=>setImageMenuVisible(false)} />
@@ -1047,13 +1047,19 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
       </Modal>
       <ChatAttachmentPreview attachment={previewAttachment} onClose={()=>setPreviewAttachment(null)} />
       <ChatReportSheet visible={!!reportTarget} busy={reportSaving} onClose={()=>setReportTarget(null)} onSubmit={(reason,note)=>void submitReport(reason,note)} />
-    <Toast message={toastMsg} />
-  </View>;
-  return embedded ? content : <NuriKeyboardFrame>{content}</NuriKeyboardFrame>;
+        <Toast message={toastMsg} />
+      </>}>
+      {historyLoadState==="loading"?<View testID="chat-history-loading"><ActivityIndicator /><NuriText secondary>{t("正在加载对话…")}</NuriText></View>:null}
+      {historyLoadState==="error"?<Pressable onPress={()=>void load()} style={{minHeight:44}} testID="chat-history-retry"><NuriText>{t("对话未能打开，点此重试")}</NuriText></Pressable>:null}
+      {messages.map(m=><MessageBubble key={m.id} msg={m} actionsEnabled={!m.id.startsWith("tmp-")} feedbackSaving={feedbackSavingIds.has(m.id)} onCopy={copyResponse} onFeedback={rateResponse} onReport={setReportTarget} />)}
+      {streamingText?<MessageBubble msg={{id:"__streaming__",role:"ai",text:streamingText}} actionsEnabled={false} />:null}
+      {typing?<TypingDots />:null}
+    </ChatThreadLayout>
+  </>;
 }
 
 // ── Sub-component: message bubble (text, image, transitions) ────────────────
-function MessageBubble({
+export function MessageBubble({
   msg,
   actionsEnabled = true,
   feedbackSaving = false,
@@ -1215,7 +1221,7 @@ function MessageBubble({
 }
 
 // ── Sub-component: animated "typing…" indicator ─────────────────────────────
-function TypingDots() {
+export function TypingDots() {
   const palette=useNuriTheme();
   const {locale}=useT();
   const dot1 = useRef(new Animated.Value(0)).current;
