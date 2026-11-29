@@ -5,20 +5,20 @@
       "appId": "6831012896",
       "bundleId": "com.ordashtech.nuri.beta",
       "version": "0.4.0",
-      "build": "1107",
+      "build": "1106",
       "minimumOSVersion": "15.1",
-      "publishedAt": "2026-11-29T14:49:50.440Z",
-      "expiresAt": "2027-02-27T14:47:39.000Z",
+      "publishedAt": "2026-11-26T17:51:45.033Z",
+      "expiresAt": "2027-02-24T17:45:01.000Z",
       "installable": true
     },
     "beta": {
       "appId": "6831131920",
       "bundleId": "com.ordashtech.nuri.earlyaccess",
       "version": "0.3.0",
-      "build": "1108",
+      "build": "1100",
       "minimumOSVersion": "15.1",
-      "publishedAt": "2026-11-29T14:49:50.440Z",
-      "expiresAt": "2027-02-27T14:47:38.000Z",
+      "publishedAt": "2026-11-24T14:43:48.700Z",
+      "expiresAt": "2027-02-22T14:41:23.000Z",
       "installable": true
     }
   }
