@@ -16,6 +16,12 @@ export function load(path, dependencies = {}) {
     if(name==="@/src/uiux48/StateCard")return {StateCard:"StateCard"};
     if(name==="@/src/uiuxfinal/UserAvatar")return {CurrentUserAvatarAction:"UserAvatarAction"};
     if(name==="@/src/uiuxfinal/HomeVideoThumbnail")return {HomeVideoThumbnail:"HomeVideoThumbnail"};
+    if(name==="@/src/uiuxfinal/HomeSurface")return load("../src/uiuxfinal/HomeSurface.tsx",{
+      ...dependencies,"./HomeVideoThumbnail":{HomeVideoThumbnail:"HomeVideoThumbnail"},
+      "./Primitives":{FinalSurface:"GlassSurface",FinalText:"NuriText"}
+    });
+    if(name==="@/src/guestChat")return load("../src/guestChat.ts");
+    if(name==="@/src/guestHistoryCopy")return load("../src/guestHistoryCopy.ts");
     if(name==="@/src/uiuxfinal/Primitives")return {FinalSurface:"GlassSurface",FinalText:"NuriText",FinalDivider:"Divider",FinalCardPage:"CardList",FINAL_COLOR:{accent:"#735C84"}};
     if(name==="@/src/uiuxfinal/Settings")return {SettingsButton:"NuriButton"};
     if(name==="@/src/recommendationMedia")return load("../src/recommendationMedia.ts",{"./externalContent":load("../src/externalContent.ts")});

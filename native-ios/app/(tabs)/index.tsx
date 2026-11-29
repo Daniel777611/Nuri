@@ -1,8 +1,6 @@
-import { NuriIcon, NuriText, NuriKeyboardFrame } from "@/src/uiux48/Primitives";
-import { NuriAvatar } from "@/src/uiux48/Scene";
+import { NuriIcon, NuriText } from "@/src/uiux48/Primitives";
 import { CurrentUserAvatarAction } from "@/src/uiuxfinal/UserAvatar";
-import { FinalSurface, FinalText } from "@/src/uiuxfinal/Primitives";
-import { HomeVideoThumbnail } from "@/src/uiuxfinal/HomeVideoThumbnail";
+import { HomeSurface } from "@/src/uiuxfinal/HomeSurface";
 import { useNuriTheme } from "@/src/uiux48/Theme";
 import { requestGuardedNativeNavigation } from "@/src/components/nativeNavigation";
 import { nuriResourceGuide } from "@/src/nuriResourceGuide";
@@ -14,7 +12,6 @@ import {
   View,
   Text,
   StyleSheet,
-  ScrollView,
   Pressable,
   Image,
   Platform,
@@ -437,41 +434,21 @@ export default function Home() {
   const en=locale==="en";
   const statusTitle=(status:DailyPostStatus,failure:RequestFailureKind|null)=>failure?requestFailureCopy(locale,failure).title:status==="loading"||status==="pending"?(en?"Finding something for you…":translate(locale, "正在为你整理推荐…")):status==="disabled"?(en?"This recommendation is not available":translate(locale, "这项推荐暂未开放")):status==="error"?(en?"Could not load — tap to retry":translate(locale, "加载失败，点此重试")):(en?"No recommendation yet":translate(locale, "暂时没有新的推荐"));
   const greeting=theme48.mode==="Morning"?(en?"Good morning":translate(locale, "早上好")):theme48.mode==="Afternoon"?(en?"Good afternoon":translate(locale, "下午好")):(en?"Good evening":translate(locale, "晚上好"));
-  return <View style={{flex:1,minHeight:0}} testID="home-screen">
-    <View style={{height:60,paddingLeft:16,paddingRight:32,flexDirection:"row",alignItems:"center",gap:10}}>
-      <NuriAvatar /><FinalText size={20} secondary style={{lineHeight:28,fontWeight:"500",flex:1}}>{en?`Welcome, ${nickname}!`:t("欢迎，{nickname}！",{nickname})}</FinalText>
-      <CurrentUserAvatarAction path="/" displayName={nickname} photoURL={avatarUrl} testID="home-settings" />
-    </View>
-    {hasGuestHistory ? <Pressable accessibilityRole="button" onPress={() => router.push("/guest-history")} testID="home-guest-history"
+  return <HomeSurface welcome={en?`Welcome, ${nickname}!`:t("欢迎，{nickname}！",{nickname})}
+    greeting={en?`${greeting}, ${nickname}`:`${greeting}，${nickname}`}
+    profile={<CurrentUserAvatarAction path="/" displayName={nickname} photoURL={avatarUrl} testID="home-settings" />}
+    banner={hasGuestHistory ? <Pressable accessibilityRole="button" onPress={() => router.push("/guest-history")} testID="home-guest-history"
       style={{ alignSelf: "center", paddingHorizontal: 18, paddingVertical: 12, borderRadius: 22, backgroundColor: "#f6e0dc" }}>
       <NuriText>{guestHistoryCopy[guestLocale(locale)].entry}</NuriText>
     </Pressable> : null}
-    <NuriKeyboardFrame>
-      <View style={{flex:1,minHeight:0}} >
-        <View style={{height:156}}>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} snapToInterval={342} decelerationRate="fast" contentContainerStyle={{paddingLeft:24,paddingRight:24,paddingTop:15,paddingBottom:22,gap:12}} testID="home-recommendations">
-            <Pressable onPress={()=>dailyPost?openDailyPost(dailyPost):handleFailure(dailyFailure,()=>void loadDailyPost())} accessibilityRole="button" testID={dailyPost?"home-daily-post-card":"home-daily-post-empty"}>
-              <FinalSurface style={{width:330}} contentStyle={{height:112,paddingHorizontal:20,paddingTop:33,paddingBottom:20,justifyContent:"space-between"}}>
-                <FinalText size={18} numberOfLines={1} style={{fontWeight:"500",lineHeight:26}}>{dailyPost?(!hasPostSummarySource(dailyPost)||resourceLanguageMismatch(dailyPost.headline,dailyPost.locale,locale)?t("为你找到的育儿话题"):dailyPost.headline):statusTitle(dailyPostStatus,dailyFailure)}</FinalText>
-                <FinalText size={12} secondary numberOfLines={1} style={{fontWeight:"500"}} testID="home-daily-post-source-line">{dailyPost&&isSummaryCard(dailyPost)?summarySourceLine(t,dailyPost):en?"Recommended for you":translate(locale,"推荐给您")}</FinalText>
-              </FinalSurface>
-            </Pressable>
-            <Pressable onPress={()=>dailyVideo?openDailyVideo(dailyVideo):handleFailure(videoFailure,()=>void loadDailyVideo())} accessibilityRole="button" testID={dailyVideo?"home-daily-video-card":"home-daily-video-empty"}>
-              <FinalSurface surfaceColor="rgba(235,223,216,.75)" style={{width:330}} contentStyle={{height:112,paddingLeft:12,paddingRight:20,paddingVertical:16,flexDirection:"row",gap:12}}>
-                <HomeVideoThumbnail videoId={dailyVideo?.video_id}/>
-                <View style={{flex:1,minWidth:0,marginTop:-2,gap:6}}><FinalText size={12} style={{fontWeight:"500"}}>YouTube {en?"video":translate(locale, "视频")}</FinalText><FinalText size={18} numberOfLines={1} style={{lineHeight:26,fontWeight:"500"}} testID="home-daily-video-external-title">{dailyVideo?nuriResourceGuide({concern:dailyVideo.concern},t,locale).headline:statusTitle(dailyVideoStatus,videoFailure)}</FinalText><FinalText size={12} style={{fontWeight:"500"}}>{en?"Parenting picks":translate(locale, "育儿精选")}</FinalText></View>
-              </FinalSurface>
-            </Pressable>
-          </ScrollView>
-        </View>
-        <Pressable accessibilityRole="button" accessibilityLabel={nuriFailure?requestFailureCopy(locale,nuriFailure).action:en?"Open full conversation":translate(locale,"展开完整对话")} onPress={openNuriChat} style={{position:"absolute",left:24,right:24,bottom:9}} testID="home-nuri-action">
-          <FinalSurface bordered contentStyle={{minHeight:169,paddingHorizontal:20,paddingTop:16,paddingBottom:46,gap:7}} testID="home-inline-chat-card">
-            <View style={{height:44,justifyContent:"center"}}><FinalText size={14} secondary style={{lineHeight:26,fontWeight:"500"}}>{en?`${greeting}, ${nickname}`:`${greeting}，${nickname}`}</FinalText></View>
-            <FinalText size={18} numberOfLines={2} style={{lineHeight:28,fontWeight:"500"}} testID="home-nuri-memo">{nuriMemo}</FinalText>
-          </FinalSurface>
-        </Pressable>
-      </View>
-    </NuriKeyboardFrame>
+    postTitle={dailyPost?(!hasPostSummarySource(dailyPost)||resourceLanguageMismatch(dailyPost.headline,dailyPost.locale,locale)?t("为你找到的育儿话题"):dailyPost.headline):statusTitle(dailyPostStatus,dailyFailure)}
+    postSource={dailyPost&&isSummaryCard(dailyPost)?summarySourceLine(t,dailyPost):en?"Recommended for you":translate(locale,"推荐给您")}
+    postTestID={dailyPost?"home-daily-post-card":"home-daily-post-empty"} onPost={()=>dailyPost?openDailyPost(dailyPost):handleFailure(dailyFailure,()=>void loadDailyPost())}
+    videoTitle={dailyVideo?nuriResourceGuide({concern:dailyVideo.concern},t,locale).headline:statusTitle(dailyVideoStatus,videoFailure)}
+    videoLabel={`YouTube ${en?"video":translate(locale,"视频")}`} videoSource={en?"Parenting picks":translate(locale,"育儿精选")}
+    videoTestID={dailyVideo?"home-daily-video-card":"home-daily-video-empty"} videoId={dailyVideo?.video_id??undefined}
+    onVideo={()=>dailyVideo?openDailyVideo(dailyVideo):handleFailure(videoFailure,()=>void loadDailyVideo())}
+    memo={nuriMemo} chatLabel={nuriFailure?requestFailureCopy(locale,nuriFailure).action:en?"Open full conversation":translate(locale,"展开完整对话")} onChat={openNuriChat}>
     <Toast message={toastMsg} />
-  </View>;
+  </HomeSurface>;
 }

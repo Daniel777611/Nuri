@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { clearGuestChat, emptyGuestChat, guestAgeFromAnswer, guestPayload, readGuestChat, saveGuestChat } from "../src/guestChat.ts";
+import { webHomeSceneFit } from "../src/uiux48/sceneGeometry.ts";
 
 function storage() {
   const data = new Map();
@@ -42,4 +43,16 @@ test("guest can share approximate age directly in the chat without a setup form"
   assert.equal(guestAgeFromAnswer("20"), null);
   assert.equal(guestAgeFromAnswer("Two children, 20 months and 5 years"), null);
   assert.equal(guestAgeFromAnswer("40 years"), null);
+});
+
+test("home uses the approved native-size composition and fits the mascot on web", () => {
+  assert.equal(webHomeSceneFit(402, 874), null);
+  for (const [width,height] of [[390,640],[1280,800]]) {
+    const fit = webHomeSceneFit(width,height);
+    assert.ok(fit);
+    const top = fit.actor.top*fit.scale, bottom = top + fit.actor.height*fit.scale;
+    assert.ok(top>=250 && top<=height-273-80);
+    assert.ok(bottom<=height-273+19);
+    assert.ok((fit.actor.left + fit.actor.width)*fit.scale<width);
+  }
 });

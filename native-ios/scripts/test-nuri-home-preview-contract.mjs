@@ -6,6 +6,7 @@ function read(relativePath) {
 }
 
 const home = read("../app/(tabs)/index.tsx");
+const surface = read("../src/uiuxfinal/HomeSurface.tsx");
 const api = read("../src/api.ts");
 const previewApi = read("../src/preview-api.ts");
 const zhTw = read("../src/i18n/zh-TW.ts");
@@ -44,10 +45,11 @@ assert.match(
 assert.match(zhTw, /"从这里聊起": "從這裡聊起"/);
 assert.match(en, /"从这里聊起": "Start from here"/);
 assert.match(
-  home,
-  /<Pressable[\s\S]*?onPress=\{openNuriChat\}[\s\S]*?testID="home-nuri-card"/,
+  surface,
+  /<Pressable[^>]*onPress=\{p\.onChat\}[^>]*testID="home-nuri-action"/,
   "the whole NURI Home card must be the press target",
 );
+assert.match(home, /onChat=\{openNuriChat\}/);
 assert.match(
   home,
   /useFocusEffect\([\s\S]*?void loadNuriPreview\(\)/,

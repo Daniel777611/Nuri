@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Keyboard, Modal, Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from "react-native";
-import { Redirect, useRouter } from "expo-router";
+import { Redirect, useLocalSearchParams, useRouter } from "expo-router";
 import { MessageBubble, TypingDots, copyChatText } from "@/app/chat/[id]";
 import ConfirmDialog from "@/src/components/ConfirmDialog";
 import Toast from "@/src/components/Toast";
 import { useT } from "@/src/i18n";
 import type { ChatAttachmentAnchor } from "@/src/chatAttachments";
 import { clearGuestChat, emptyGuestChat, guestAgeFromAnswer, guestLocale, guestPayload, guestStrings, guestWebEnabled, MAX_GUEST_QUESTION, readGuestChat, saveGuestChat, type GuestChatState } from "@/src/guestChat";
+import { guestDiscovery } from "@/src/guestDiscovery";
 import { ChatAttachmentMenu } from "@/src/uiux48/ChatAttachmentMenu";
 import { ChatThreadLayout } from "@/src/uiux48/ChatThreadLayout";
 import { NuriComposer } from "@/src/uiux48/Composer";
@@ -24,6 +25,7 @@ export default function GuestChatRoute() {
 
 function GuestChat() {
   const router = useRouter();
+  const { topic } = useLocalSearchParams<{topic?: string}>();
   const { locale } = useT();
   const language = guestLocale(locale);
   const t = guestStrings[language];
@@ -31,7 +33,7 @@ function GuestChat() {
   const { height } = useWindowDimensions();
   const [chat, setChat] = useState(emptyGuestChat);
   const [ready, setReady] = useState(false);
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(() => topic === "reading" ? guestDiscovery[language].readingPrompt : topic === "tantrums" ? guestDiscovery[language].tantrumPrompt : "");
   const [pending, setPending] = useState("");
   const [notice, setNotice] = useState<"quota" | "tooLong" | "unavailable" | null>(null);
   const [prompt, setPrompt] = useState<Prompt | null>(null);

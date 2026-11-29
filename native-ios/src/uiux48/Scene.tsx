@@ -1,9 +1,9 @@
 import { useRef } from "react";
-import { StyleSheet, View, useWindowDimensions } from "react-native";
+import { Platform, StyleSheet, View, useWindowDimensions } from "react-native";
 import { Image } from "expo-image";
 import { LinearGradient } from "expo-linear-gradient";
 import { useNuriTheme } from "./Theme";
-import { SCENE48 } from "./sceneGeometry";
+import { SCENE48, webHomeSceneFit } from "./sceneGeometry";
 
 const scenes = {
   Morning: { room: require("@/assets/uiux48/imgNuriSceneRoomMorning.png"), mascot: require("@/assets/uiux48/imgNuriMascotIndividualEditableColorLayers.svg"), avatar: require("@/assets/uiux48/avatar-morning.svg"), horizon: require("@/assets/uiux48/welcome-morning-imgSceneDistantGentleHorizon.svg"), ground: require("@/assets/uiux48/welcome-morning-imgSceneBroadOpenGround.svg"), body: require("@/assets/uiux48/welcome-morning-imgNuriFullBodyLinked.svg") },
@@ -30,10 +30,12 @@ export function NuriScene({ welcome = false, mascot = false, focused = false }: 
   const canvas = useRef({ width, height });
   if (canvas.current.width !== width) canvas.current = { width, height };
   else if (height > canvas.current.height) canvas.current.height = height;
-  const t = useNuriTheme(); const a = scenes[t.mode]; const scale = width / 402;
+  const t = useNuriTheme(); const a = scenes[t.mode];
+  const fitted = Platform.OS==="web"&&mascot&&!welcome ? webHomeSceneFit(width, canvas.current.height) : null;
+  const scale = fitted?.scale ?? width / 402;
   // The exported shadow includes 43pt of left-side overflow. Use its render
   // bounds, not the group's nominal 354pt frame, to avoid stretching the cast.
-  const role = welcome ? "welcome" : "home"; const geometry = welcome?SCENE48[role][t.mode]:{actor:{left:116.36735,top:324.04724,width:221.2653,height:295.90546},shadow:{left:7,top:333,width:395,height:332}};
+  const role = welcome ? "welcome" : "home"; const geometry = welcome?SCENE48[role][t.mode]:fitted??{actor:{left:116.36735,top:324.04724,width:221.2653,height:295.90546},shadow:{left:7,top:333,width:395,height:332}};
   return <View pointerEvents="none" style={[StyleSheet.absoluteFill,{height:canvas.current.height,overflow:"hidden"}]} testID="nuri-scene">
     {welcome ? <LinearGradient colors={[String(t.token("color/welcome37/sky-top")),String(t.token("color/welcome37/sky-bottom"))]} style={StyleSheet.absoluteFill} /> : <Image source={require("@/assets/final-flow-20261101/home-room.png")} style={StyleSheet.absoluteFill} contentFit="cover" />}
     <View style={{width:402,height:874,transform:[{scale}],transformOrigin:"top left"}}>

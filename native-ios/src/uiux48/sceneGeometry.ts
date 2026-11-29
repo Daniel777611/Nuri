@@ -90,3 +90,22 @@ export const SCENE48 = {
     }
   }
 } as const;
+
+/** Keep the original mascot in the space between the carousel and chat card
+ * on short in-app browsers and wide desktop windows. Native retains Figma coordinates. */
+export function webHomeSceneFit(width: number, height: number) {
+  if (width <= 520 && height >= 780) return null;
+  const scale = Math.min(width / 402, 1.15);
+  if (!(scale > 0)) return null;
+  const memoTop = height - 273;
+  const actorHeight = Math.min(295.90546 * scale, Math.max(102, memoTop - 258 + 17));
+  const ratio = actorHeight / 295.90546;
+  const actorWidth = 221.2653 * ratio;
+  const actorLeft = (width - actorWidth) / 2 + (width <= 520 ? 12 : 18);
+  const actorTop = Math.max(250, memoTop - actorHeight + 16);
+  return {
+    scale,
+    actor: {left:actorLeft/scale,top:actorTop/scale,width:actorWidth/scale,height:actorHeight/scale},
+    shadow: {left:(actorLeft-109.36735*ratio)/scale,top:(actorTop+8.95*ratio)/scale,width:395*ratio/scale,height:332*ratio/scale},
+  };
+}
