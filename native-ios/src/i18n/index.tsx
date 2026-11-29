@@ -78,6 +78,33 @@ export function translate(
 // immediately, instead of flashing Simplified until /auth/me answers.
 const LOCALE_KEY = "ui_language";
 const LANGUAGE_MODE_KEY = "ui_language_mode";
+const WEB_ENTRY_LOCALE_KEY = "nuri.web.entry-locale";
+
+function supportedLocale(value: string | null): Locale | null {
+  return LOCALES.find(locale => locale === value) ?? null;
+}
+
+function readWebEntryLocale(): Locale | null {
+  if (Platform.OS !== "web" || typeof window === "undefined") return null;
+  if (window.location.pathname === "/") {
+    const requested = new URLSearchParams(window.location.search).getAll("lang");
+    const locale = requested.length === 1 ? supportedLocale(requested[0]) : null;
+    if (locale) return locale;
+  }
+  // The entry route is replaced during startup. Carry its UI language across
+  // page reloads in this tab, without changing the browser/account preference.
+  try { return supportedLocale(window.sessionStorage.getItem(WEB_ENTRY_LOCALE_KEY)); }
+  catch { return null; }
+}
+
+function saveWebEntryLocale(locale: Locale | null) {
+  if (Platform.OS !== "web" || typeof window === "undefined") return;
+  try {
+    if (locale) window.sessionStorage.setItem(WEB_ENTRY_LOCALE_KEY, locale);
+    else window.sessionStorage.removeItem(WEB_ENTRY_LOCALE_KEY);
+  } catch { /* The in-memory choice still applies in this page. */ }
+}
+
 export type LanguageMode = Locale | "system";
 export function systemLocale(): Locale {
   let value:unknown;
@@ -88,6 +115,8 @@ export function systemLocale(): Locale {
 type I18nValue = {
   locale: Locale;
   languageMode: LanguageMode;
+  /** Account/device language, excluding the temporary website entry locale. */
+  preferenceLocale: Locale;
   chooseLanguage: (next: LanguageMode) => Promise<Locale>;
   /** Switch the UI now and remember the choice. Does not call the API — the
    *  settings screen owns persisting to the server. */
@@ -98,6 +127,7 @@ type I18nValue = {
 const I18nContext = createContext<I18nValue>({
   locale: DEFAULT_LOCALE,
   languageMode: DEFAULT_LOCALE,
+  preferenceLocale: DEFAULT_LOCALE,
   chooseLanguage: async () => DEFAULT_LOCALE,
   setLocale: async () => {},
   t: (s, v) => interpolate(s, v),
@@ -106,6 +136,9 @@ const I18nContext = createContext<I18nValue>({
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [locale, setLocaleState] = useState<Locale>(DEFAULT_LOCALE);
   const [languageMode,setLanguageMode]=useState<LanguageMode>(DEFAULT_LOCALE);
+  const [entryLocale, setEntryLocale] = useState(readWebEntryLocale);
+  const displayedLocale = entryLocale ?? locale;
+  const displayedMode = entryLocale ?? languageMode;
   const mode=useRef<LanguageMode>(DEFAULT_LOCALE),intent=useRef(0);
   const writes=useRef<Promise<void>>(Promise.resolve());
   const enqueue=useCallback(<T,>(work:()=>Promise<T>):Promise<T>=>{
@@ -125,6 +158,14 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     const sub=AppState.addEventListener("change",state=>{if(state==="active"&&mode.current==="system"){void enqueue(async()=>{if(mode.current!=="system")return;const next=systemLocale();const saved=await storage.setItem(LOCALE_KEY,next);if(saved&&mode.current==="system")setLocaleState(next);});}});
     return()=>{active=false;sub.remove();};
   }, [enqueue]);
+
+  useEffect(() => {
+    if (entryLocale) saveWebEntryLocale(entryLocale);
+  }, [entryLocale]);
+
+  useEffect(() => {
+    if (Platform.OS === "web" && typeof document !== "undefined") document.documentElement.lang = displayedLocale;
+  }, [displayedLocale]);
 
   const setLocale = useCallback(async (next: unknown) => {
     const ticket=++intent.current;
@@ -148,19 +189,22 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     const result=[await storage.setItem(LOCALE_KEY,normalized),await storage.setItem(LANGUAGE_MODE_KEY,next)];
     if(result.some(value=>!value))throw new Error("LOCAL_LANGUAGE_SAVE_FAILED");
     if(ticket!==intent.current)throw new Error("LANGUAGE_SELECTION_SUPERSEDED");
+    saveWebEntryLocale(null);
+    setEntryLocale(null);
     mode.current=next;setLanguageMode(next);setLocaleState(normalized);return normalized;
     });
   },[enqueue]);
 
   const value = useMemo<I18nValue>(
     () => ({
-      locale,
-      languageMode,
+      locale: displayedLocale,
+      languageMode: displayedMode,
+      preferenceLocale: locale,
       chooseLanguage,
       setLocale,
-      t: (source, vars) => translate(locale, source, vars),
+      t: (source, vars) => translate(displayedLocale, source, vars),
     }),
-    [locale, setLocale,languageMode,chooseLanguage],
+    [displayedLocale, setLocale,displayedMode,locale,chooseLanguage],
   );
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;

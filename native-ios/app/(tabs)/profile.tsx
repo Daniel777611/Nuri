@@ -71,7 +71,7 @@ export default function Profile() {
   const [help,setHelp]=useAccountState("");
 
   const { generation, capture, current, isMounted } = useAccountScope();
-  const { t, locale, setLocale,languageMode,chooseLanguage } = useT();
+  const { t, locale, setLocale,languageMode,chooseLanguage,preferenceLocale=locale } = useT();
   const {state:aiPermission}=useAIConsent();
   const [privacyDetails,setPrivacyDetails]=useState(false);
   const { width: viewportWidth } = useWindowDimensions();
@@ -150,7 +150,7 @@ export default function Profile() {
     // `locale` — not `privacy.language` — is what the parent is looking at, so
     // toggling an unrelated switch can't push a stale language back up and undo
     // their choice.
-    const next = { ...privacy, language: locale, ...patch };
+    const next = { ...privacy, language: preferenceLocale, ...patch };
     setPrivacy(next);
     try {
       if (patch.language&&!localeAlreadySaved) await setLocale(patch.language);
