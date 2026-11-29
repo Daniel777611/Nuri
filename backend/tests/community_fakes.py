@@ -80,14 +80,36 @@ class Query:
         self.db, self.table = db, table
         self.filters, self.orders, self.limit_n = [], [], None
         self.op, self.payload, self.on_conflict, self.ignore_dup = "select", None, None, False
+        self.embeds = {}
 
     # builder ------------------------------------------------------------
-    def select(self, *_a, **_k): return self
+    def select(self, fields="*", **_k):
+        for table, projection in re.findall(r"(\w+)\(([^()]+)\)", fields):
+            self.embeds[table] = (Query(self.db, table), projection.split(","))
+        return self
+
+    def _foreign_filter(self, method, key, value):
+        table, column = key.split(".", 1)
+        getattr(self.embeds[table][0], method)(column, value)
+        return self
+
     def _f(self, fn): self.filters.append(fn); return self
-    def eq(self, k, v): return self._f(lambda r: _value(r, k) is not None and str(_value(r, k)) == str(v)
-                                       if not isinstance(v, bool) else _value(r, k) is v)
-    def neq(self, k, v): return self._f(lambda r: str(_value(r, k)) != str(v))
-    def in_(self, k, vs): s = {str(v) for v in vs}; return self._f(lambda r: str(_value(r, k)) in s)
+    def eq(self, k, v):
+        if "." in k:
+            return self._foreign_filter("eq", k, v)
+        return self._f(lambda r: _value(r, k) is not None and str(_value(r, k)) == str(v)
+                       if not isinstance(v, bool) else _value(r, k) is v)
+
+    def neq(self, k, v):
+        if "." in k:
+            return self._foreign_filter("neq", k, v)
+        return self._f(lambda r: str(_value(r, k)) != str(v))
+
+    def in_(self, k, vs):
+        if "." in k:
+            return self._foreign_filter("in_", k, vs)
+        values = {str(v) for v in vs}
+        return self._f(lambda r: str(_value(r, k)) in values)
     def lt(self, k, v): return self._f(lambda r: _value(r, k) is not None and _cmp(_value(r, k), v) < 0)
     def lte(self, k, v): return self._f(lambda r: _value(r, k) is not None and _cmp(_value(r, k), v) <= 0)
     def gt(self, k, v): return self._f(lambda r: _value(r, k) is not None and _cmp(_value(r, k), v) > 0)
@@ -105,8 +127,20 @@ class Query:
         assert v == "null"
         return self._f(lambda r: _value(r, k) is None)
 
-    def order(self, k, desc=False): self.orders.append((k, desc)); return self
-    def limit(self, n): self.limit_n = n; return self
+    def order(self, k, desc=False, foreign_table=None):
+        if foreign_table:
+            self.embeds[foreign_table][0].order(k, desc=desc)
+        else:
+            self.orders.append((k, desc))
+        return self
+
+    def limit(self, n, foreign_table=None):
+        if foreign_table:
+            self.embeds[foreign_table][0].limit(n)
+        else:
+            self.limit_n = n
+        return self
+
     def insert(self, payload): self.op, self.payload = "insert", payload; return self
     def update(self, payload): self.op, self.payload = "update", dict(payload); return self
     def delete(self): self.op = "delete"; return self
@@ -119,6 +153,15 @@ class Query:
     # execution ----------------------------------------------------------
     def _hits(self, rows):
         return [r for r in rows if all(f(r) for f in self.filters)]
+
+    def _ordered(self, hits):
+        for k, desc in reversed(self.orders):
+            present = [r for r in hits if _value(r, k) is not None]
+            missing = [r for r in hits if _value(r, k) is None]
+            present.sort(key=lambda r: (_value(r, k) if isinstance(_value(r, k), (int, float))
+                                        else str(_value(r, k))), reverse=desc)
+            hits = present + missing
+        return hits[:self.limit_n]
 
     def _check_unique(self, rows, candidate, ignore=None):
         for spec in UNIQUE.get(self.table, []):
@@ -179,15 +222,17 @@ class Query:
             for r in hits:
                 rows.remove(r)
             return SimpleNamespace(data=[dict(r) for r in hits])
-        for k, desc in reversed(self.orders):
-            present = [r for r in hits if _value(r, k) is not None]
-            missing = [r for r in hits if _value(r, k) is None]
-            present.sort(key=lambda r: (_value(r, k) if isinstance(_value(r, k), (int, float))
-                                        else str(_value(r, k))), reverse=desc)
-            hits = present + missing
-        if self.limit_n is not None:
-            hits = hits[: self.limit_n]
-        return SimpleNamespace(data=[dict(r) for r in hits])
+        items = []
+        for result in self._ordered(hits):
+            item = dict(result)
+            for table, (child, projection) in self.embeds.items():
+                if table in self.db.fail_tables:
+                    raise RuntimeError("storage down")
+                related = [r for r in self.db.rows(table) if r.get("conversation_id") == result["id"]]
+                item[table] = [{key: row.get(key) for key in projection}
+                               for row in child._ordered(child._hits(related))]
+            items.append(item)
+        return SimpleNamespace(data=items)
 
 
 class Bucket:

@@ -476,6 +476,22 @@ async def load_children(user_id: str, *, include_ids: bool = True) -> list[dict]
         raise ProfileStorageUnavailable("Child profile query failed") from exc
 
 
+async def load_parent_profile(user_id: str) -> dict:
+    """Fetch the durable parent answers for callers that do not need child rows."""
+    sb = runtime.get_supabase()
+    if not sb:
+        return {}
+    try:
+        r = await anyio.to_thread.run_sync(
+            lambda: sb.table("users").select(PROFILE_FIELDS)
+            .eq("id", user_id).maybe_single().execute()
+        )
+        return (r.data if r else None) or {}
+    except Exception as exc:
+        print(f"[warn] load_profile user: {type(exc).__name__}")
+        raise ProfileStorageUnavailable("User profile query failed") from exc
+
+
 async def load_profile(user_id: Optional[str], *, include_child_ids: bool = False) -> tuple[dict, list]:
     """Fetch the profile answers and children behind the prompt block.
 
@@ -486,26 +502,9 @@ async def load_profile(user_id: Optional[str], *, include_child_ids: bool = Fals
     """
     if not user_id:
         return {}, []
-    sb = runtime.get_supabase()
-    if not sb:
-        # Unit/preview builds intentionally run without a durable profile
-        # store.  Production chat already requires Supabase before reaching
-        # this loader; only an actual configured-store query failure must stop
-        # the turn rather than masquerade as an empty profile.
-        return {}, []
-
-    async def _user():
-        try:
-            r = await anyio.to_thread.run_sync(
-                lambda: sb.table("users").select(PROFILE_FIELDS)
-                .eq("id", user_id).maybe_single().execute()
-            )
-            return (r.data if r else None) or {}
-        except Exception as exc:
-            print(f"[warn] load_profile user: {type(exc).__name__}")
-            raise ProfileStorageUnavailable("User profile query failed") from exc
-
-    profile, children = await asyncio.gather(_user(), load_children(user_id, include_ids=include_child_ids))
+    profile, children = await asyncio.gather(
+        load_parent_profile(user_id), load_children(user_id, include_ids=include_child_ids),
+    )
     return profile, children
 
 

@@ -823,10 +823,6 @@ async def get_daily_video(
         return {**base, "state": "unavailable"}
     store = VideoStore(sb)
     try:
-        profile, children, nickname = await _profile(user_id)
-    except Exception:
-        return {**base, "state": "unavailable"}
-    try:
         row = await anyio.to_thread.run_sync(lambda: store.load(user_id, day))
     except Exception as exc:
         if dp._table_missing(exc) or TABLE in str(exc):
@@ -834,6 +830,11 @@ async def get_daily_video(
         return {**base, "state": "unavailable"}
 
     if row and row.get("status") == "ready" and row.get("card"):
+        try:
+            profile = await family_store.load_parent_profile(user_id)
+        except family_store.ProfileStorageUnavailable:
+            return {**base, "state": "unavailable"}
+        nickname = str(profile.get("nickname") or "").strip()
         row = await ensure_locale(user_id, row, locale)
         return {**base, "state": "ready", "card": public_card(row, nickname=nickname, locale=locale)}
     if row:
@@ -841,6 +842,11 @@ async def get_daily_video(
         if wait is not None:
             state = "pending" if row.get("status") == "pending" else "empty"
             return {**base, "state": state, "retry_after_s": 5 if state == "pending" else wait}
+    try:
+        profile, children, nickname = await _profile(user_id)
+    except Exception:
+        return {**base, "state": "unavailable"}
+
     try:
         if row:
             claimed = await anyio.to_thread.run_sync(lambda: store.claim_existing(row, now))
@@ -950,7 +956,8 @@ async def get_card(user_id: str, row_id: str, locale: Optional[str] = None) -> O
     if not row:
         return None
     try:
-        _profile_row, _children, nickname = await _profile(user_id)
+        profile = await family_store.load_parent_profile(user_id)
+        nickname = str(profile.get("nickname") or "").strip()
     except Exception:
         nickname = ""
     row = await ensure_locale(user_id, row, locale)

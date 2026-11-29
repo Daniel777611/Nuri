@@ -183,8 +183,11 @@ def world(monkeypatch):
     monkeypatch.setattr(runtime, "get_supabase", lambda: db)
     monkeypatch.setattr(dv, "enabled", lambda: True)
 
-    async def fake_profile(_uid, *, include_child_ids=False):
-        return {"nickname": "Linda", "parent_role": "mom", "top_concerns": ["emotion"]}, [
+    async def fake_parent(_uid):
+        return {"nickname": "Linda", "parent_role": "mom", "top_concerns": ["emotion"]}
+
+    async def fake_profile(uid, *, include_child_ids=False):
+        return await fake_parent(uid), [
             {"nickname": "小满", "birth_date": "2025-01-05"}
         ]
 
@@ -204,6 +207,7 @@ def world(monkeypatch):
         return "儿科医生讲孩子为什么发脾气，以及家长怎么应对。"
 
     monkeypatch.setattr(family_store, "load_profile", fake_profile)
+    monkeypatch.setattr(family_store, "load_parent_profile", fake_parent)
     monkeypatch.setattr(feed_signals, "load_recent_main_chat", fake_chat)
     async def fake_plans(*_a, **_k):
         return [dp.Plan(basis="conversation", concern="躺地哭闹", query_zh="20个月 发脾气 宝妈",
@@ -219,6 +223,17 @@ def world(monkeypatch):
 
 def _get(now=NOW):
     return asyncio.run(dv.get_daily_video("mom-1", "America/Los_Angeles", now=now))
+
+
+def test_ready_video_keeps_full_payload_without_loading_a_child_profile(world, monkeypatch):
+    first = _get()
+    assert first["state"] == "ready"
+
+    async def unexpected_child_read(*args, **kwargs):
+        pytest.fail("an existing video must not reload the child's profile")
+
+    monkeypatch.setattr(family_store, "load_profile", unexpected_child_read)
+    assert _get() == first
 
 
 def test_the_days_video_is_built_once_and_its_summary_written_once(world):

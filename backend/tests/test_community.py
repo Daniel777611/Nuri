@@ -667,6 +667,67 @@ def test_p2p_messages_paging_idempotency_unread_and_inbox(env):
     assert kinds.count("community_conversation") == 3
 
 
+def test_inbox_preview_preserves_unread_on_older_pages_and_batches_reads(env):
+    owner = "u_cat"
+    peers = ("u_ann", "u_ben", "u_dan", "u_eve")
+    db = env.db
+    for peer in peers:
+        make_profile(env, peer)
+    for peer in peers:
+        pair = dict(zip(("user_low", "user_high"), sorted((owner, peer))))
+        conv = db.table("community_conversations").insert({**pair, "ai_epoch": 1}).execute().data[0]
+        db.table("community_relationships").insert({**pair, "state": "active"}).execute()
+        count = 105 if peer == "u_ben" else 2
+        messages = db.table("community_messages").insert([
+            {"conversation_id": conv["id"], "sender_id": peer, "body": str(i),
+             "client_message_id": f"inbox-{peer}-{i}"} for i in range(count)
+        ]).execute().data
+        if peer == "u_eve":
+            last = db.table("community_messages").insert({
+                "conversation_id": conv["id"], "sender_id": owner, "body": "",
+                "media_ids": ["fixture-image"], "client_message_id": "inbox-own-photo",
+            }).execute().data[0]
+        else:
+            last = messages[-1]
+        db.table("community_conversations").update({"last_message_seq": last["seq"]}).eq("id", conv["id"]).execute()
+        if peer == "u_dan":
+            db.table("community_read_cursors").insert({
+                "conversation_id": conv["id"], "user_id": owner, "last_read_seq": last["seq"],
+            }).execute()
+            db.table("community_blocks").insert({"blocker_id": peer, "blocked_id": owner}).execute()
+        if peer == "u_eve":
+            db.table("community_ai_consent_requests").insert({
+                "conversation_id": conv["id"], "purpose": "conversation_notes", "epoch": 1, "state": "effective",
+            }).execute()
+        if peer == "u_ann":
+            db.table("community_ai_consent_requests").insert({
+                "conversation_id": conv["id"], "purpose": "conversation_notes", "epoch": 0, "state": "effective",
+            }).execute()
+
+    db.calls.clear()
+    full = ok(env.call(owner, "GET", "/me/inbox", params={"page_size": 50}))
+    assert len(db.calls) <= 16, db.calls
+    assert [item["unread_count"] for item in full["items"]] == [2, 0, 100, 2]
+    assert full["items"][0]["last_message"]["preview"] == "[图片]"
+    assert full["items"][0]["last_message"]["sender"] == "me"
+    assert full["items"][0]["ai"] == {"effective": True, "epoch": 1}
+    assert full["items"][1]["allowed_actions"] == ["mark_read"]
+    assert full["items"][1]["relationship_state"] == "blocked_or_disconnected"
+    assert full["items"][3]["ai"] == {"effective": False, "epoch": 1}
+
+    db.calls.clear()
+    preview = ok(env.call(owner, "GET", "/me/inbox", params={"page_size": 2, "preview_summary": True}))
+    assert len(db.calls) <= 16, db.calls
+    assert preview["items"] == full["items"][:2]
+    assert preview["summary"] == full["summary"]
+    assert preview["summary"]["unread_conversations"] == 3
+    legacy = ok(env.call(owner, "GET", "/me/inbox", params={"page_size": 2}))
+    assert legacy["summary"]["unread_conversations"] == 1
+    older = ok(env.call(owner, "GET", "/me/inbox", params={"page_size": 2, "cursor": preview["next_cursor"]}))
+    assert preview["has_more"] and not older["has_more"]
+    assert preview["items"] + older["items"] == full["items"]
+
+
 # ── P24 Preferences ──────────────────────────────────────────────────────────
 
 def test_preferences_semantics_versions_and_notification_opt_out(env):

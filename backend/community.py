@@ -2116,18 +2116,23 @@ async def _unread(conv: dict, uid: str) -> int:
 
 async def _conversation_dto(uid: str, conv: dict) -> dict:
     other = conv["user_high"] if conv["user_low"] == uid else conv["user_low"]
-    profiles, roles = await _profiles([other]), await _roles([other])
+    profile = await _profile(other)
     rel = await _relationship(uid, other)
     blocked = any(await _blocked_between(uid, other))
-    can_send = bool(rel and rel["state"] == "active" and not blocked)
     ai = await _ai_state(conv)
+    return _conversation_summary(conv, profile, rel, blocked, ai["effective"], ai["epoch"])
+
+
+def _conversation_summary(conv: dict, profile: Optional[dict],
+                          rel: Optional[dict], blocked: bool, effective: bool, epoch: int) -> dict:
+    can_send = bool(rel and rel["state"] == "active" and not blocked)
     return {
         "conversation_id": str(conv["id"]),
-        "parent": public_parent(profiles[other], roles.get(other, "")) if other in profiles else None,
+        "parent": public_parent(profile) if profile is not None else None,
         "relationship_state": "blocked_or_disconnected" if not can_send and rel else (rel or {}).get("state", "none"),
         "allowed_actions": ["send_message", "request_ai", "mark_read"] if can_send else ["mark_read"],
         **({"message_media_limit": ALPHA_MESSAGE_MEDIA_MAX} if runtime.is_alpha_backend() else {}),
-        "ai": {"effective": ai["effective"], "epoch": ai["epoch"]},
+        "ai": {"effective": effective, "epoch": epoch},
         "last_message_seq": conv.get("last_message_seq"),
         "last_message_at": conv.get("last_message_at"),
     }
@@ -2251,39 +2256,123 @@ async def put_read_cursor(uid: str, conversation_id: str, body: ReadCursorIn) ->
     return {"conversation_id": conversation_id, "last_read_seq": seq, "unread_count": await _unread(conv, uid)}
 
 
-async def inbox(uid: str, cursor: Optional[str] = None, page_size: Optional[int] = None) -> dict:
+async def _inbox_unread_counts(uid: str, page: list[dict], badge_page: list[dict]) -> dict[str, int]:
+    ids = [str(conv["id"]) for conv in page]
+    shown = set(ids)
+    hidden = [str(conv["id"]) for conv in badge_page if str(conv["id"]) not in shown]
+    if not ids:
+        return {}
+
+    async def incoming(conversation_ids: list[str], limit: int) -> list[dict]:
+        if not conversation_ids:
+            return []
+        # PostgREST applies this order and limit independently to each embedded
+        # conversation. Read only sequence numbers, even for photo messages.
+        return await _select("community_conversations", lambda q: q.in_("id", conversation_ids)
+                             .neq("community_messages.sender_id", uid)
+                             .order("seq", desc=True, foreign_table="community_messages")
+                             .limit(limit, foreign_table="community_messages"),
+                             fields="id,community_messages(seq)")
+
+    cursors, visible_rows, hidden_rows = await asyncio.gather(
+        _select("community_read_cursors", lambda q: q.eq("user_id", uid).in_("conversation_id", ids + hidden),
+                fields="conversation_id,last_read_seq"),
+        incoming(ids, 100), incoming(hidden, 1),
+    )
+    last_read = {str(row["conversation_id"]): int(row.get("last_read_seq") or 0) for row in cursors}
+    return {
+        str(row["id"]): sum(int(message["seq"]) > last_read.get(str(row["id"]), 0)
+                            for message in row["community_messages"])
+        for row in visible_rows + hidden_rows
+    }
+
+
+async def _inbox_items(uid: str, page: list[dict]) -> list[dict]:
+    if not page:
+        return []
+    ids = [str(conv["id"]) for conv in page]
+    other_by_id = {str(conv["id"]): conv["user_high"] if conv["user_low"] == uid else conv["user_low"]
+                   for conv in page}
+    others = list(other_by_id.values())
+    epochs = sorted({int(conv.get("ai_epoch") or 0) for conv in page})
+    profiles, relations_low, relations_high, blocks_mine, blocks_other, messages, consent_rows = await asyncio.gather(
+        _profiles(others),
+        _select("community_relationships", lambda q: q.eq("user_low", uid).in_("user_high", others),
+                fields="user_high,state"),
+        _select("community_relationships", lambda q: q.eq("user_high", uid).in_("user_low", others),
+                fields="user_low,state"),
+        _select("community_blocks", lambda q: q.eq("blocker_id", uid).in_("blocked_id", others),
+                fields="blocked_id"),
+        _select("community_blocks", lambda q: q.eq("blocked_id", uid).in_("blocker_id", others),
+                fields="blocker_id"),
+        _select("community_messages", lambda q: q.in_("conversation_id", ids)
+                .in_("seq", [conv["last_message_seq"] for conv in page]),
+                fields="conversation_id,seq,sender_id,body,media_ids"),
+        _select("community_conversations", lambda q: q.in_("id", ids)
+                .eq("community_ai_consent_requests.purpose", "conversation_notes")
+                .in_("community_ai_consent_requests.epoch", epochs)
+                .in_("community_ai_consent_requests.state", ["pending", "effective"])
+                .order("created_at", desc=True, foreign_table="community_ai_consent_requests"),
+                fields="id,community_ai_consent_requests(epoch,state)"),
+    )
+    relationships = {row["user_high"]: row for row in relations_low}
+    relationships.update({row["user_low"]: row for row in relations_high})
+    blocked = {row["blocked_id"] for row in blocks_mine} | {row["blocker_id"] for row in blocks_other}
+    last_messages = {(str(row["conversation_id"]), int(row["seq"])): row for row in messages}
+    consent_by_id = {str(row["id"]): row["community_ai_consent_requests"] for row in consent_rows}
+
+    items = []
+    for conv in page:
+        conversation_id = str(conv["id"])
+        other = other_by_id[conversation_id]
+        epoch = int(conv.get("ai_epoch") or 0)
+        consent = next((row for row in consent_by_id.get(conversation_id, []) if int(row["epoch"]) == epoch), None)
+        item = _conversation_summary(conv, profiles.get(other), relationships.get(other),
+                                     other in blocked, bool(consent and consent["state"] == "effective"), epoch)
+        last = last_messages.get((conversation_id, int(conv["last_message_seq"])))
+        preview = None
+        if last:
+            body = (last.get("body") or "")[:80] or ("[图片]" if last.get("media_ids") else "")
+            preview = {"preview": body, "sender": "me" if last["sender_id"] == uid else "parent",
+                       "seq": conv["last_message_seq"]}
+        items.append({**item, "kind": "conversation", "last_message": preview})
+    return items
+
+
+async def inbox(uid: str, cursor: Optional[str] = None, page_size: Optional[int] = None,
+                *, preview_summary: bool = False) -> dict:
     size = _page_size(page_size)
     before = _decode_cursor(cursor)
+    # The collapsed screen returns two conversations but keeps the unread
+    # aggregate the former first 50-conversation request would have returned.
+    badge_size = PAGE_MAX if preview_summary and not cursor else size
 
     def build(col):
         def inner(q):
             q = q.eq(col, uid).gt("last_message_seq", 0)
             if before is not None:
                 q = q.lt("last_message_seq", before)
-            return q.order("last_message_seq", desc=True).limit(size + 1)
+            return q.order("last_message_seq", desc=True).limit(badge_size + 1)
         return inner
 
-    convs = (await _select("community_conversations", build("user_low"))
-             + await _select("community_conversations", build("user_high")))
+    fields = "id,user_low,user_high,ai_epoch,last_message_seq,last_message_at"
+    low, high, pending, waiting = await asyncio.gather(
+        _select("community_conversations", build("user_low"), fields=fields),
+        _select("community_conversations", build("user_high"), fields=fields),
+        _select("community_invitations", lambda q: q.eq("recipient_id", uid).eq("state", "pending"), fields="id"),
+        _select("community_question_deliveries", lambda q: q.eq("recipient_id", uid).eq("state", "waiting")
+                .gt("expires_at", _iso()), fields="id"),
+    )
+    convs = low + high
     convs.sort(key=lambda c: int(c["last_message_seq"]), reverse=True)
     page, next_cursor, has_more = _page(convs, size, key="last_message_seq")
-    items = []
-    for conv in page:
-        last = await _one("community_messages", lambda q, c=conv: q.eq("conversation_id", c["id"])
-                          .eq("seq", c["last_message_seq"]))
-        preview = ""
-        if last:
-            preview = (last.get("body") or "")[:80] or ("[图片]" if last.get("media_ids") else "")
-        items.append({**await _conversation_dto(uid, conv), "kind": "conversation",
-                      "last_message": {"preview": preview, "sender": "me" if last and last["sender_id"] == uid
-                                       else "parent", "seq": conv["last_message_seq"]} if last else None,
-                      "unread_count": await _unread(conv, uid)})
-    pending = await _select("community_invitations", lambda q: q.eq("recipient_id", uid).eq("state", "pending"))
-    waiting = await _select("community_question_deliveries", lambda q: q.eq("recipient_id", uid)
-                            .eq("state", "waiting").gt("expires_at", _iso()))
+    badge_page = convs[:badge_size]
+    items, unread = await asyncio.gather(_inbox_items(uid, page), _inbox_unread_counts(uid, page, badge_page))
+    for item in items:
+        item["unread_count"] = unread.get(item["conversation_id"], 0)
     return {"items": items, "next_cursor": next_cursor, "has_more": has_more,
             "summary": {"pending_invitations": len(pending), "waiting_questions": len(waiting),
-                        "unread_conversations": sum(1 for i in items if i["unread_count"])}}
+                        "unread_conversations": sum(1 for conv in badge_page if unread.get(str(conv["id"]), 0))}}
 
 
 # ── P24 Preferences ──────────────────────────────────────────────────────────
@@ -3105,8 +3194,9 @@ def build_router(req_uid: Callable) -> APIRouter:
         return await unblock(uid, parent_id, confirmed)
 
     @r.get("/me/inbox")
-    async def _p20(cursor: Optional[str] = None, page_size: Optional[int] = PageQ, uid: str = U):
-        return await inbox(uid, cursor, page_size)
+    async def _p20(cursor: Optional[str] = None, page_size: Optional[int] = PageQ,
+                   preview_summary: bool = False, uid: str = U):
+        return await inbox(uid, cursor, page_size, preview_summary=preview_summary)
 
     @r.post("/conversations")
     async def _p21(body: ConversationIn, uid: str = U): return await start_conversation(uid, body)

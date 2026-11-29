@@ -479,8 +479,11 @@ def world(monkeypatch):
     monkeypatch.setattr(runtime, "get_supabase", lambda: db)
     monkeypatch.setattr(dp, "enabled", lambda: True)
 
-    async def fake_profile(_uid, *, include_child_ids=False):
-        return {"nickname": "Momo", "parent_role": "mom", "top_concerns": ["food"]}, [
+    async def fake_parent(_uid):
+        return {"nickname": "Momo", "parent_role": "mom", "top_concerns": ["food"]}
+
+    async def fake_profile(uid, *, include_child_ids=False):
+        return await fake_parent(uid), [
             {"nickname": "小满", "birth_date": "2025-03-05"}
         ]
 
@@ -504,6 +507,7 @@ def world(monkeypatch):
         return dp.validate_pick(_pick(), candidates)
 
     monkeypatch.setattr(family_store, "load_profile", fake_profile)
+    monkeypatch.setattr(family_store, "load_parent_profile", fake_parent)
     monkeypatch.setattr(feed_signals, "load_recent_main_chat", fake_chat)
     monkeypatch.setattr(dp, "conversation_plan", fake_conversation_plan)
     monkeypatch.setattr(dp, "find_candidates", fake_find)
@@ -513,6 +517,17 @@ def world(monkeypatch):
 
 def _get(now=NOW, tz="America/Los_Angeles"):
     return asyncio.run(dp.get_daily_post("mom-1", tz, now=now))
+
+
+def test_ready_card_keeps_full_payload_without_loading_a_child_profile(world, monkeypatch):
+    first = _get()
+    assert first["state"] == "ready"
+
+    async def unexpected_child_read(*args, **kwargs):
+        pytest.fail("an existing card must not reload the child's profile")
+
+    monkeypatch.setattr(family_store, "load_profile", unexpected_child_read)
+    assert _get() == first
 
 
 def test_the_first_visit_of_the_day_builds_the_card_and_later_visits_reuse_it(world):
