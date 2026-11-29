@@ -252,7 +252,7 @@ export default function Profile() {
   return <View style={{flex:1}}>
     {section==="main"?<CardList testID="profile-card-stack" contentContainerStyle={{gap:0}}>
       {row(copy("个人信息","Personal information"),"personal")}{row(copy("孩子信息","Children"),"children")}<MenuRow label={copy("成长日历","Growth calendar")} onPress={()=>router.push("/growth-calendar" as never)} testID="profile-growth-calendar" />{row(copy("家庭偏好","Family preferences"),"preferences")}
-      <MenuRow label={copy("社区偏好","Community preferences")} onPress={()=>router.push({pathname:"/community",params:{uiState:"preferences"}})} testID="profile-community-preferences" />
+      {Platform.OS!=="web"?<MenuRow label={copy("社区偏好","Community preferences")} onPress={()=>router.push({pathname:"/community",params:{uiState:"preferences"}})} testID="profile-community-preferences" />:null}
       {row(copy("我的收藏","Favorites"),"favorites")}{row(copy("NURI 记得的事","What NURI remembers"),"memories")}
       <View style={{marginVertical:16}}><SettingsDivider/></View>
       <MenuRow label={copy("通知设置","Notification settings")} onPress={()=>router.push("/notification-settings")} />{row(copy("语言","Language"),"language")}{row(copy("隐私与 AI","Privacy & AI"),"privacy")}{row(copy("账号与安全","Account & security"),"account")}

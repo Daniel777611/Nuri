@@ -21,7 +21,7 @@ const editing = compile("../src/keyboard/editingModel.ts", {});
 
 /** This deliberately executes actual source with a small React-hook/native-ref
  * adapter. It does not simulate Yoga, UIKit, browser IME or a real soft keyboard. */
-function environment({ os = "ios", locale = "en", candidates, actualEngine = false } = {}) {
+function environment({ os = "ios", locale = "en", candidates, actualEngine = false, navigator } = {}) {
   let current = null, nextId = 0, path = "/fixture", appState = "active";
   const contexts = [], tasks = [], listeners = new Set(), candidateCalls = [];
   const document = { activeElement: { closest: () => null } };
@@ -62,7 +62,7 @@ function environment({ os = "ios", locale = "en", candidates, actualEngine = fal
     "expo-router": { usePathname: () => path },
     "@/src/i18n": { useT: () => ({ locale }), translate: (_locale, text) => text },
     "./KeyboardPanel": { KeyboardPanel: "KeyboardPanel" }, "./pinyinEngine": dictionary, "./editingModel": editing,
-  }, { queueMicrotask: task => tasks.push(task), document });
+  }, { queueMicrotask: task => tasks.push(task), document, navigator });
   const controller = new api.AppKeyboardController(); contexts[0].current = controller;
   function runner(fn, commit = () => {}) {
     const r = { slots: [], setters: [], effects: [], cursor: 0, dirty: false, mounted: true, lateWrites: 0, pending: { layout: [], passive: [] }, tree: null };
@@ -246,6 +246,28 @@ test("web host prevents pointer focus loss; blur to keyboard AX controls is reta
   const e = environment({ os: "web" }), f = e.input(); f.focus(); const host = e.runner(() => e.api.AppKeyboardHost({})), tree = host.render(); let prevented = 0; tree.props.onPointerDownCapture({ preventDefault: () => prevented++ }); assert.equal(prevented, 1); assert.equal(tree.type, "div");
   e.document.activeElement = { closest: () => ({}) }; f.render().props.onBlur({}); e.flush(); assert.equal(e.actions().visible, true);
   e.document.activeElement = { closest: () => null }; f.render().props.onBlur({}); e.flush(); assert.equal(e.actions().visible, false); f.unmount(); host.unmount();
+});
+test("provider enables the touch keyboard on phones and iPads, not desktops or touch laptops", () => {
+  for (const [navigator, mobile] of [
+    [undefined, false],
+    [{ userAgent: "Mozilla/5.0 (Windows NT 10.0) Chrome", platform: "Win32", maxTouchPoints: 0 }, false],
+    [{ userAgent: "Mozilla/5.0 (Windows NT 10.0) Chrome", platform: "Win32", maxTouchPoints: 10 }, false],
+    [{ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari", platform: "MacIntel", maxTouchPoints: 0 }, false],
+    [{ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari", platform: "MacIntel", maxTouchPoints: 5 }, true],
+    [{ userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS) Mobile Safari" }, true],
+    [{ userAgent: "Mozilla/5.0 (Linux; Android 12) Chrome" }, true],
+  ]) {
+    const e = environment({ os: "web", navigator });
+    const provider = e.runner(() => e.api.AppKeyboardProvider({ children: null }));
+    e.contexts[0].current = provider.render().props.value;
+    const f = e.input({ inputMode: "email" });
+    f.focus();
+    assert.equal(e.actions().visible, mobile);
+    assert.equal(f.render().props.inputMode, mobile ? "none" : "email");
+    f.render().props.onChangeText("physical or IME");
+    assert.equal(f.render().props.value, "physical or IME");
+    f.unmount(); provider.unmount();
+  }
 });
 test("queued web blur cannot close a later refocus or write after unmount", () => {
   const e = environment({ os: "web" }), f = e.input(); f.focus(); f.render().props.onBlur({}); f.focus(); e.flush(); assert.equal(e.actions().visible, true); f.render().props.onBlur({}); f.unmount(); e.flush(); assert.equal(f.lateWrites, 0); assert.equal(e.actions().visible, false);

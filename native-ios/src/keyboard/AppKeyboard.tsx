@@ -169,17 +169,30 @@ const ControllerContext = createContext<AppKeyboardController | null>(null);
 const ScopeContext = createContext({ id: "root", active: true });
 const noopSubscribe = () => () => {};
 const emptySnapshot = () => EMPTY;
+const withoutBrowser = () => false;
+
+function isMobileBrowser() {
+  if (typeof navigator === "undefined") return false;
+  const { userAgent, platform, maxTouchPoints } = navigator;
+  // iPadOS may send a desktop Mac user agent. Window width alone cannot tell
+  // a narrow desktop window from a mobile browser in landscape.
+  return /iPhone|iPad|iPod|Android|Mobile/i.test(userAgent)
+    || maxTouchPoints > 1 && (platform === "MacIntel" || /Macintosh/.test(userAgent));
+}
 
 export function AppKeyboardProvider({ children, ownerKey }: { children: ReactNode; ownerKey?: string | number }) {
   const path = usePathname(), controllerRef = useRef<AppKeyboardController | null>(null);
-  if (!controllerRef.current) controllerRef.current = new AppKeyboardController();
-  const controller = controllerRef.current, location = useRef({ path, ownerKey });
+  const mobileWeb = useSyncExternalStore(noopSubscribe, isMobileBrowser, withoutBrowser);
+  const usePanel = Platform.OS !== "web" || mobileWeb;
+  if (usePanel && !controllerRef.current) controllerRef.current = new AppKeyboardController();
+  const controller = usePanel ? controllerRef.current : null, location = useRef({ path, ownerKey });
   useEffect(() => {
+    if (!controller) return;
     controller.setEnabled(!AppState.currentState || AppState.currentState === "active");
     const subscription = AppState.addEventListener("change", state => controller.setEnabled(state === "active"));
     return () => { subscription.remove(); controller.setEnabled(false); };
   }, [controller]);
-  useEffect(() => { if (location.current.path !== path || location.current.ownerKey !== ownerKey) { location.current = { path, ownerKey }; controller.dismiss(); } }, [controller, path, ownerKey]);
+  useEffect(() => { if (location.current.path !== path || location.current.ownerKey !== ownerKey) { location.current = { path, ownerKey }; controller?.dismiss(); } }, [controller, path, ownerKey]);
   return <ControllerContext.Provider value={controller}>{children}</ControllerContext.Provider>;
 }
 
