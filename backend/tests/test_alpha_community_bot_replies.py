@@ -24,7 +24,14 @@ class ReplyQuery(Query):
         if key == "prior_bot.author_id":
             self.prior_bot_authors = set(values)
             return self
+        if key == "bottle.author_id":
+            return self._f(lambda row: row.get(key) in values)
         return super().in_(key, values)
+
+    def eq(self, key, value):
+        if key == "bottle.status":
+            return self._f(lambda row: row.get(key) == value)
+        return super().eq(key, value)
 
     @property
     def not_(self):
@@ -196,8 +203,7 @@ def test_hidden_authors_and_hidden_or_blocked_bots_are_skipped(world):
     assert not world.generated
 
 
-@pytest.mark.parametrize("blocked", [False, True])
-def test_hidden_author_only_gets_a_reply_to_an_already_shared_bottle(world, monkeypatch, blocked):
+def test_hidden_author_does_not_get_a_new_delivery_after_a_preexisting_human_reply(world, monkeypatch):
     monkeypatch.setattr(community, "_now", lambda: NOW)
     world.db.table("community_preferences").insert({"user_id": "asker", "profile_hidden": True}).execute()
     world.ask("never shared", age=timedelta(days=2))
@@ -206,13 +212,50 @@ def test_hidden_author_only_gets_a_reply_to_an_already_shared_bottle(world, monk
     asyncio.run(community.respond("human-replier", previous["id"], community.ResponseIn(
         body="First ordinary fixture answer", language="zh-TW", client_request_id="hidden-share-fixture",
     )))
-    if blocked:
-        world.db.table("community_blocks").insert({"blocker_id": "asker", "blocked_id": "bot-zh"}).execute()
-        world.db.table("community_blocks").insert({"blocker_id": "bot-en", "blocked_id": "asker"}).execute()
-    assert world.tick() == (None if blocked else ("bot-zh", True))
-    assert len(world.db.rows("community_question_deliveries")) == (1 if blocked else 2)
-    assert all(row["question_id"] == shared["id"] for row in world.db.rows("community_question_deliveries"))
+    world.notifications.clear()
+
+    assert world.tick() is None
+    assert [row["id"] for row in world.db.rows("community_question_deliveries")] == [previous["id"]]
+    assert not world.generated and not world.notifications
     assert world.db.rows("community_preferences")[0]["profile_hidden"]
+
+
+def test_hidden_author_gets_first_reply_on_the_exact_existing_bot_delivery(world, monkeypatch):
+    monkeypatch.setattr(community, "_now", lambda: NOW)
+    world.db.table("community_preferences").insert({"user_id": "asker", "profile_hidden": True}).execute()
+    world.ask("no delivery", age=timedelta(days=3))
+    question = world.ask("already delivered to one bot")
+    original = world.deliver(question, "bot-en")
+
+    assert world.tick() == ("bot-en", True)
+    assert world.tick() is None
+    row, = world.db.rows("community_question_deliveries")
+    assert row["id"] == original["id"] and row["state"] == "replied"
+    assert world.generated == [("bot-en", question["body"])]
+    assert [notice[:2] for notice in world.notifications] == [("asker", "community_reply")]
+    assert world.db.rows("community_preferences")[0]["profile_hidden"]
+
+
+@pytest.mark.parametrize("barrier", ["expired", "locked", "author_blocks", "recipient_blocks", "hidden_recipient"])
+def test_hidden_author_cannot_use_unavailable_existing_delivery(world, barrier):
+    world.db.table("community_preferences").insert({"user_id": "asker", "profile_hidden": True}).execute()
+    question = world.ask("do not extend the existing audience")
+    world.deliver(
+        question, "bot-zh",
+        state="locked" if barrier == "locked" else "waiting",
+        expires=NOW - timedelta(seconds=1) if barrier == "expired" else None,
+    )
+    if barrier == "author_blocks":
+        world.db.table("community_blocks").insert({"blocker_id": "asker", "blocked_id": "bot-zh"}).execute()
+    if barrier == "recipient_blocks":
+        world.db.table("community_blocks").insert({"blocker_id": "bot-zh", "blocked_id": "asker"}).execute()
+    if barrier == "hidden_recipient":
+        world.db.table("community_preferences").insert({"user_id": "bot-zh", "profile_hidden": True}).execute()
+    original = dict(world.db.rows("community_question_deliveries")[0])
+
+    assert world.tick() is None
+    assert world.db.rows("community_question_deliveries") == [original]
+    assert not world.generated and not world.notifications
 
 
 def test_an_unmatched_bottle_at_publish_time_waits_for_original_delivery(world):

@@ -5,7 +5,7 @@
   "functions": {
     "api/backend.py": {
       "maxDuration": 300,
-      "includeFiles": "scripts/fixtures/alpha-community-*.json"
+      "includeFiles": "scripts/fixtures/{alpha-community-*.json,alpha-community-avatars/20261129/*.jpg}"
     }
   },
   "rewrites": [

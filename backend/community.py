@@ -10,7 +10,7 @@ conservative side; each choice is listed in backend/docs/community_api.md.
 Rules every route here keeps (handoff §4):
 
 * AUTH_MEMBER — the actor is the token's account, never a body field; every
-  read re-checks authorship / delivery / membership.
+  account-data read re-checks authorship / delivery / membership.
 * PUBLIC_DTO — other parents only ever see `public_parent()`; never the
   account id, email, birthday or the NURI profile.
 * WRITE_KEY — creating writes take a client key; the same key and content
@@ -42,9 +42,10 @@ from typing import AbstractSet, Any, Callable, Literal, Optional
 
 import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from backend import llm_usage, push_service, runtime
+from backend import alpha_community_avatars, llm_usage, push_service, runtime
 from backend.display_name import CHINESE_NAME_TOO_LONG, exceeds_chinese_name_limit
 
 PREFIX = "/api/community/v1"
@@ -453,7 +454,7 @@ def public_parent(profile: dict, role: str = "") -> dict:
     `role` is the parent's own community tag (D03), never the account's
     parent_role; the argument is kept for callers and ignored.
     """
-    return {
+    parent = {
         "parent_id": str(profile["public_id"]),
         "display_name": profile.get("display_name") or "",
         "about": profile.get("about") or "",
@@ -463,6 +464,13 @@ def public_parent(profile: dict, role: str = "") -> dict:
         "gender_tag": profile.get("gender_tag"),
         "avatar": {"media_id": str(profile["avatar_media_id"])} if profile.get("avatar_media_id") else None,
     }
+    portrait = alpha_community_avatars.portrait_filename(profile)
+    if portrait:
+        parent["avatar"] = {
+            "generated_url": f"{PREFIX}{alpha_community_avatars.PORTRAIT_ROUTE}/{portrait}",
+        }
+        parent["is_virtual_parent"] = True
+    return parent
 
 
 def anonymous_parent() -> dict:
@@ -3095,6 +3103,18 @@ def build_router(req_uid: Callable) -> APIRouter:
 
     @r.get("/parents/{parent_id}")
     async def _p03(parent_id: str, uid: str = U): return await get_parent(uid, parent_id)
+
+    @r.get(alpha_community_avatars.PORTRAIT_ROUTE + "/{filename}", response_class=FileResponse)
+    async def _generated_parent_portrait(filename: str):
+        # These are only generated pixels. Profile access and anonymity are
+        # enforced where the association with a public parent is serialized.
+        path = alpha_community_avatars.portrait_file(filename)
+        if path is None:
+            raise _not_found("avatar")
+        return FileResponse(path, media_type="image/jpeg", headers={
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+        })
 
     @r.get("/recommendations")
     async def _p04(role: str = "any", distance_miles: Optional[int] = None, intents: Optional[str] = None,

@@ -16,7 +16,8 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from backend import community, main, runtime
+from backend import alpha_community_avatars, community, main, runtime
+from backend.alpha_community_seed import ABOUT_PREFIX, bot_user_id
 from backend.tests.community_fakes import FakeDB
 
 V1 = community.PREFIX
@@ -78,7 +79,7 @@ def ask(env, uid, body="宝宝托育告别时总哭，怎么办？", key="q-key-
 
 # ── Auth & envelope ──────────────────────────────────────────────────────────
 
-def test_every_route_requires_a_token(env):
+def test_community_profile_requires_a_token(env):
     paths = {r.path for r in community.build_router(main._req_uid).routes}
     assert len(paths) >= 30
     resp = env.call(None, "GET", "/profiles/me")
@@ -129,6 +130,60 @@ def test_hidden_and_blocking_profiles_are_invisible_to_strangers(env):
     ok(env.call("u_cat", "PUT", f"/me/blocks/{pid(env, 'u_ben')}", json={"confirmed": True}))
     # Ben cannot tell a block from a missing profile.
     err(env.call("u_ben", "GET", f"/parents/{pid(env, 'u_cat')}"), 404, "NOT_FOUND_OR_NOT_ACCESSIBLE")
+
+
+def test_seeded_portraits_use_verified_ids_and_keep_anonymous_replies_hidden(env, monkeypatch):
+    monkeypatch.setattr(runtime, "alpha_features_available", lambda: True)
+    make_profile(env, "u_ann")
+    sample_about = ABOUT_PREFIX + "Synthetic test fixture"
+    make_profile(env, "u_ben", "Same display name", about=sample_about)
+
+    bots = {bot_user_id("ren-yu"): ("ren-yu", False),
+            bot_user_id("lu-wen"): ("lu-wen", True)}
+    public_ids = {}
+    for bot, (slug, _) in bots.items():
+        env.db.rows("users").append({"id": bot, "email": f"{slug}@alpha-bots.invalid", "parent_role": "dad"})
+        profile = make_profile(env, bot, "Same display name", about=sample_about)["profile"]
+        public_ids[bot] = profile["parent_id"]
+        assert profile["is_virtual_parent"] is True
+        assert profile["avatar"] == {"generated_url": f"{V1}{alpha_community_avatars.PORTRAIT_ROUTE}/{slug}.jpg"}
+    human = ok(env.call("u_ann", "GET", f"/parents/{pid(env, 'u_ben')}"))["parent"]
+    assert human["avatar"] is None and "is_virtual_parent" not in human
+
+    qid = ok(ask(env, "u_ann"), 201)["question"]["question_id"]
+    for bot, (slug, anonymous) in bots.items():
+        delivery = next(item for item in _delivery(env, bot) if item["question"]["question_id"] == qid)
+        ok(env.call(bot, "POST", f"/question-deliveries/{delivery['delivery_id']}/responses",
+                    json={"body": "Fixture experience", "anonymous": anonymous,
+                          "client_request_id": f"portrait-reply-{slug}"}), 201)
+    authors = [item["author"] for item in ok(env.call("u_ann", "GET", f"/questions/{qid}/replies"))["items"]]
+    visible = next(author for author in authors if not author["anonymous"])
+    assert visible["avatar"] == {"generated_url": f"{V1}{alpha_community_avatars.PORTRAIT_ROUTE}/ren-yu.jpg"}
+    assert visible["is_virtual_parent"] is True
+    assert next(author for author in authors if author["anonymous"]) == community.anonymous_parent()
+
+    visible_bot = bot_user_id("ren-yu")
+    parent_id = public_ids[visible_bot]
+    ok(env.call(visible_bot, "PUT", f"/me/blocks/{pid(env, 'u_ann')}", json={"confirmed": True}))
+    err(env.call("u_ann", "GET", f"/parents/{parent_id}"), 404, "NOT_FOUND_OR_NOT_ACCESSIBLE")
+
+
+def test_generated_portraits_are_versioned_images_served_only_in_alpha(env, monkeypatch, tmp_path):
+    monkeypatch.setattr(alpha_community_avatars, "PORTRAIT_ROOT", tmp_path)
+    portrait = tmp_path / "ren-yu.jpg"
+    Image.new("RGB", (48, 48), "sienna").save(portrait, format="JPEG")
+    Image.new("RGB", (48, 48), "sienna").save(tmp_path / "unlisted.jpg", format="JPEG")
+    route = alpha_community_avatars.PORTRAIT_ROUTE
+
+    monkeypatch.setattr(runtime, "alpha_features_available", lambda: False)
+    err(env.call(None, "GET", f"{route}/ren-yu.jpg"), 404, "NOT_FOUND_OR_NOT_ACCESSIBLE")
+    monkeypatch.setattr(runtime, "alpha_features_available", lambda: True)
+    response = env.call(None, "GET", f"{route}/ren-yu.jpg")
+    assert response.status_code == 200 and response.content == portrait.read_bytes()
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.headers["cache-control"] == "public, max-age=31536000, immutable"
+    err(env.call(None, "GET", f"{route}/unlisted.jpg"), 404, "NOT_FOUND_OR_NOT_ACCESSIBLE")
+    err(env.call(None, "GET", f"{route}/lu-wen.jpg"), 404, "NOT_FOUND_OR_NOT_ACCESSIBLE")
 
 
 # ── P04 Discovery ────────────────────────────────────────────────────────────

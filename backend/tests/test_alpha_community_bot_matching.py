@@ -21,6 +21,11 @@ class MatchingQuery(Query):
         self.fields = fields
         return self
 
+    def in_(self, key, values):
+        if key == "community_questions.author_id" and self.fields == RECENT_FIELDS:
+            return self._f(lambda row: row.get(key) in values)
+        return super().in_(key, values)
+
     def _hits(self, rows):
         if self.fields == RECENT_FIELDS:
             if self.db.cooldown_unavailable:

@@ -141,27 +141,6 @@ async def _reply_account_visibility(ids):
     return {row["user_id"]: row["user_id"] not in hidden_ids for row in profiles}
 
 
-async def _already_shared_hidden_bottles(questions, visibility, bot_ids):
-    # A hidden profile stays out of discovery. An independently shared bottle
-    # can still be answered after there is an ordinary, owned reply to it.
-    authors = {q["id"]: q["author_id"] for q in questions if visibility.get(q["author_id"]) is False}
-    if not authors:
-        return set()
-    replies = await _reply_rows(
-        "community_replies", "question_id,delivery_id,author_id",
-        lambda q: q.in_("question_id", list(authors)).not_.in_("author_id", bot_ids),
-    )
-    owners = {(r["delivery_id"], r["question_id"], r["author_id"]) for r in replies
-              if authors[r["question_id"]] != r["author_id"]}
-    if not owners:
-        return set()
-    deliveries = await _reply_rows(
-        "community_question_deliveries", "id,question_id,recipient_id",
-        lambda q: q.in_("id", sorted({owner[0] for owner in owners})).eq("state", "replied"),
-    )
-    return {d["question_id"] for d in deliveries if (d["id"], d["question_id"], d["recipient_id"]) in owners}
-
-
 async def _blocked_reply_pairs(authors, recipients):
     fields = "blocker_id,blocked_id"
     outward = await _reply_rows("community_blocks", fields, lambda q: q.in_("blocker_id", authors)
@@ -235,19 +214,11 @@ async def _reply_to_human_bottle(eligible, personas, now, recent, visible_bots):
         after = questions[-1]["seq"]
         ids = [q["id"] for q in questions]
         bot_replies = await _reply_rows(
-            "community_replies", "question_id,delivery_id",
+            "community_replies", "question_id",
             lambda q: q.in_("question_id", ids).in_("author_id", bot_ids),
         )
         answered_questions = {row["question_id"] for row in bot_replies}
-        answered_deliveries = {row["delivery_id"] for row in bot_replies}
         visibility = await _reply_account_visibility(sorted({item["author_id"] for item in questions}))
-        shared_hidden = await _already_shared_hidden_bottles(questions, visibility, bot_ids)
-        actionable = [item for item in questions if visibility.get(item["author_id"]) or item["id"] in shared_hidden]
-        if not actionable:
-            if len(questions) < _REPLY_SCAN_SIZE:
-                break
-            continue
-        blocked = await _blocked_reply_pairs(sorted({item["author_id"] for item in actionable}), sorted(visible_bots))
         deliveries = await _reply_rows(
             "community_question_deliveries", "id,question_id,recipient_id,state,expires_at,version",
             lambda q: q.in_("question_id", ids).in_("recipient_id", bot_ids),
@@ -255,11 +226,25 @@ async def _reply_to_human_bottle(eligible, personas, now, recent, visible_bots):
         by_question = {}
         for delivery in deliveries:
             by_question.setdefault(delivery["question_id"], {})[delivery["recipient_id"]] = delivery
+        # Profile visibility governs discovery. A hidden author's bottle can
+        # only reach a bot that already owns a waiting delivery to that bottle.
+        waiting_questions = {
+            delivery["question_id"] for delivery in deliveries
+            if delivery["recipient_id"] in visible_bots and _waiting_delivery(delivery, now)
+        }
+        actionable = [
+            item for item in questions
+            if item["id"] not in answered_questions and item["author_id"] in visibility
+            and (visibility[item["author_id"]] or item["id"] in waiting_questions)
+        ]
+        if not actionable:
+            if len(questions) < _REPLY_SCAN_SIZE:
+                break
+            continue
+        blocked = await _blocked_reply_pairs(sorted({item["author_id"] for item in actionable}), sorted(visible_bots))
 
         for question in actionable:
             qid, author = question["id"], question["author_id"]
-            if qid in answered_questions:
-                continue
             existing = by_question.get(qid, {})
             fallback = not existing
             created_at = community._parse_ts(question["created_at"])
@@ -279,9 +264,7 @@ async def _reply_to_human_bottle(eligible, personas, now, recent, visible_bots):
                     candidates.insert(0, candidates.pop(alternate))
             for uid in candidates:
                 row = existing.get(uid)
-                if not fallback and (
-                    not row or row["id"] in answered_deliveries or not _waiting_delivery(row, now)
-                ):
+                if not fallback and (not row or not _waiting_delivery(row, now)):
                     continue
                 if any(await community._blocked_between(uid, author)):
                     continue
