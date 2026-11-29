@@ -58,7 +58,7 @@ from backend.nuri_core import critical_periods, memory_taxonomy
 from backend.nuri_core import audio_input as core_audio_input
 from backend.nuri_core import image_input as core_image_input
 from backend import google_auth
-from backend import community
+from backend import community, guest_chat
 from backend.display_name import CHINESE_NAME_TOO_LONG, exceeds_chinese_name_limit, generated_display_name
 from backend.release_features import mobile_updates_enabled
 from backend import (
@@ -7142,6 +7142,7 @@ async def internal_push_test_accounts(authorization: Optional[str] = Header(defa
 
 # ── Mount /api router ─────────────────────────────────────────────────────────
 app.include_router(api)
+app.include_router(guest_chat.router)
 app.include_router(community.build_router(_req_uid))
 
 # ── Legacy RAG routes: static & health ─────────────────────────────────────────

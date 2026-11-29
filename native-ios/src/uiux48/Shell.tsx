@@ -41,7 +41,7 @@ export function NuriShell({ children }: { children: ReactNode }) {
   const parentChat=community&&(communityHeader==="parent-chat"||communityHeader===undefined&&["chat","chatOn","consent"].includes(String(uiState)));
   const signedOutResult=path==="/account-deletion"&&uiState==="deleted";
   const home=segments[0]==="(tabs)"&&path==="/";
-  const chat=path==="/chats"||path.startsWith("/chat/");
+  const chat=path==="/chats"||path.startsWith("/chat/")||path==="/guest-chat";
   const reading=path==="/daily-post"||path==="/daily-video";
   const auth=/^\/(welcome|login|register|verify-email|forgot-password|onboarding|ai-permission)$/.test(path);
   const communitySettings=community&&(communityBackdrop==="settings"||communityBackdrop===undefined&&["preferences","blocked","blockedEmpty","parentSettings","safetyConfirm","profileSettings"].includes(String(uiState)));
