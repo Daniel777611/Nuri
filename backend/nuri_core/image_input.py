@@ -16,7 +16,7 @@ import re
 import warnings
 from typing import Optional
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 # The request body also carries JSON/base64 overhead. This ceiling stays below
 # common serverless body limits while retaining enough detail for screenshots
@@ -29,6 +29,7 @@ MAX_BATCH_IMAGES = 10
 MAX_BATCH_IMAGE_CHARS = 295_000
 # Compact JSON for up to ten quoted, comma-separated data URIs.
 MAX_BATCH_CHARS = MAX_BATCH_IMAGES * (MAX_BATCH_IMAGE_CHARS + 3) + 2
+CHAT_THUMBNAIL_SIZE = (256, 256)
 
 _DATA_URI_RE = re.compile(
     r"^data:image/(?P<mime>jpeg|jpg|png|webp);base64,(?P<data>[A-Za-z0-9+/]*={0,2})$",
@@ -144,6 +145,34 @@ def validate_chat_image_input(value: object) -> Optional[str]:
         # client used a different amount of JSON whitespace or MIME casing.
         return json.dumps(batch, separators=(",", ":"))
     return validate_image_data_uri(value)
+
+
+def stored_chat_photos(value: object) -> list[str]:
+    """Resolve the stored single/batch format without re-encoding originals."""
+    batch = read_image_batch(value)
+    if batch is not None:
+        return batch
+    original = validate_image_data_uri(value)
+    return [original] if original is not None else []
+
+
+def chat_photo_thumbnails(photos: list[str]) -> list[Optional[str]]:
+    thumbnails = []
+    for photo in photos:
+        _, payload = photo.split(",", 1)
+        try:
+            with Image.open(BytesIO(base64.b64decode(payload))) as opened:
+                opened.draft("RGB", CHAT_THUMBNAIL_SIZE)
+                opened.thumbnail(CHAT_THUMBNAIL_SIZE, Image.Resampling.LANCZOS, reducing_gap=2.0)
+                thumbnail = ImageOps.exif_transpose(opened).convert("RGB")
+                with BytesIO() as output:
+                    thumbnail.save(output, format="JPEG", quality=76)
+                    thumbnails.append("data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii"))
+        except (OSError, SyntaxError, ValueError):
+            # Keep its position so a thumbnail decode error cannot turn a tap
+            # into the wrong original when the same message has multiple photos.
+            thumbnails.append(None)
+    return thumbnails
 
 
 def openai_user_content(text: object, image_data_uri: object) -> object:

@@ -4,6 +4,7 @@ import asyncio
 import logging
 import sys
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 from fastapi import HTTPException
@@ -89,6 +90,29 @@ def _run_preview(monkeypatch, sessions, messages, uid="parent-1", memories=None)
     return asyncio.run(main.get_main_chat_preview(uid))
 
 
+def test_owned_session_preview_reads_overlap(monkeypatch):
+    both_reads = Barrier(2, timeout=2)
+    execute = _Query.execute
+
+    def execute_after_second_read(query):
+        if query.table_name == "chat_messages":
+            both_reads.wait()
+        return execute(query)
+
+    monkeypatch.setattr(_Query, "execute", execute_after_second_read)
+    sessions = [{"id": "main-1", "user_id": "parent-1"}]
+    messages = {"main-1": [
+        {"id": "u", "session_id": "main-1", "role": "user", "text": "Question", "created_at": "2026-07-20T10:00:00+00:00"},
+        {"id": "a", "session_id": "main-1", "role": "ai", "text": "Answer", "created_at": "2026-07-20T10:00:01+00:00"},
+    ]}
+
+    preview = _run_preview(monkeypatch, sessions, messages)
+
+    assert preview["last_user_message"]["id"] == "u"
+    assert preview["last_message"]["id"] == "a"
+    assert preview["memory_preview"] is None
+
+
 def test_preview_includes_a_card_origin_session_in_continuous_history(monkeypatch):
     sessions = [
         {
@@ -169,6 +193,7 @@ def test_preview_includes_a_card_origin_session_in_continuous_history(monkeypatc
     preview = _run_preview(monkeypatch, sessions, messages)
 
     assert preview["session_id"] == "card-session"
+    assert preview["session_is_unique"] is False
     assert preview["last_user_message"]["text"] == "从卡片开始、但属于账号的持续对话"
     assert preview["last_message"]["role"] == "user"
     assert preview["last_activity_at"] == "2026-07-30T10:01:00+00:00"
@@ -246,6 +271,7 @@ def test_ai_only_session_uses_relevant_active_memory_preview(monkeypatch):
 
     assert preview["has_conversation"] is True
     assert preview["session_id"] == "main-1"
+    assert preview["session_is_unique"] is True
     assert preview["last_user_message"] is None
     assert preview["last_message"]["text"] == "你好，我在这里。"
     assert preview["memory_preview"] == {

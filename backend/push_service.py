@@ -12,6 +12,7 @@ the database, the model, Apple and Google.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from datetime import date, datetime, time as dt_time, timedelta, timezone
@@ -115,9 +116,21 @@ async def _featured_post(sb: Any, uid: str) -> Optional[dict]:
     """
     from backend.feed import daily_post as feed_daily_post
 
-    zone = (await anyio.to_thread.run_sync(lambda: _preferences(sb, uid))).get("time_zone")
     try:
-        result = await feed_daily_post.get_daily_post(uid, zone)
+        preferences, privacy = await asyncio.gather(
+            anyio.to_thread.run_sync(lambda: _preferences(sb, uid)),
+            stores.get_privacy(uid, fail_closed=True),
+        )
+        zone = preferences.get("time_zone")
+        locale = None
+        if not privacy.get(stores.PRIVACY_STORAGE_UNAVAILABLE):
+            locale = locales.normalize_preferred_locale(privacy.get("language"))
+        now = _now()
+        try:
+            result = await feed_daily_post.get_daily_post(uid, zone, now=now, locale=locale)
+        except feed_daily_post.PostLocaleUnavailable:
+            # A translation outage shouldn't suppress an otherwise ready push.
+            result = await feed_daily_post.get_daily_post(uid, zone, now=now)
     except Exception as exc:  # noqa: BLE001 - the notification can go without it
         log.warning("featured post failed: %s", type(exc).__name__)
         return None

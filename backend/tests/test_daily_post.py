@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import main, runtime
+from backend import main, push_service, runtime, stores
 from backend.feed import daily_post as dp
 from backend.feed import search_budget
 from backend.feed import signals as feed_signals
@@ -635,6 +635,40 @@ async def _found(world):
     return [_cand(url=world.card_url)]
 
 
+def test_generation_overlaps_three_independent_reads(world, monkeypatch):
+    original_chat = feed_signals.load_recent_main_chat
+    original_recent_urls = dp.DailyPostStore.recent_urls
+
+    async def request():
+        loop = asyncio.get_running_loop()
+        chat_started = asyncio.Event()
+        recent_urls_started = asyncio.Event()
+
+        async def budget(kind):
+            assert kind == "post"
+            await asyncio.wait_for(chat_started.wait(), timeout=3)
+            await asyncio.wait_for(recent_urls_started.wait(), timeout=3)
+            return True
+
+        async def chat(user_id):
+            chat_started.set()
+            return await original_chat(user_id)
+
+        def recent_urls(store, user_id, now):
+            loop.call_soon_threadsafe(recent_urls_started.set)
+            return original_recent_urls(store, user_id, now)
+
+        monkeypatch.setattr(dp, "has_search_budget", budget)
+        monkeypatch.setattr(feed_signals, "load_recent_main_chat", chat)
+        monkeypatch.setattr(dp.DailyPostStore, "recent_urls", recent_urls)
+        return await dp.get_daily_post("mom-1", "America/Los_Angeles", now=NOW)
+
+    response = asyncio.run(request())
+    assert response["state"] == "ready"
+    assert response["card"]["source_url"] == world.card_url
+    assert world.generated == 1
+
+
 def test_a_generation_failure_is_recorded_and_retried_soon(world, monkeypatch):
     def boom(*_a, **_k):
         raise RuntimeError("provider down")
@@ -828,6 +862,38 @@ def test_requested_locale_applies_to_first_generation_and_cached_today_card(worl
     first = asyncio.run(dp.get_daily_post("mom-1", "America/Chicago", now=NOW, locale="en"))
     again = asyncio.run(dp.get_daily_post("mom-1", "America/Chicago", now=NOW, locale="en"))
     assert first["card"]["locale"] == "en" and again["card"] == first["card"]
+    assert world.generated == 1
+
+
+@pytest.mark.parametrize("translation_available", [True, False])
+def test_scheduled_post_prepares_saved_locale_but_survives_translation_failure(
+    world, monkeypatch, translation_available,
+):
+    calls = []
+
+    async def privacy(user_id, fail_closed=False):
+        assert user_id == "mom-1" and fail_closed
+        return {"language": "en"}
+
+    def translate(fields, locale):
+        calls.append(locale)
+        if not translation_available:
+            raise dp.PostLocaleUnavailable("translator unavailable")
+        return _fake_summary_translation(fields, locale)
+
+    monkeypatch.setattr(stores, "get_privacy", privacy)
+    monkeypatch.setattr(dp, "translate_summary_fields", translate)
+    monkeypatch.setattr(push_service, "_now", lambda: NOW)
+    monkeypatch.setattr(push_service, "_preferences", lambda *_: {"time_zone": "America/Los_Angeles"})
+    scheduled = asyncio.run(push_service._featured_post(world.db, "mom-1"))
+    assert scheduled["source_url"] == world.card_url
+    assert calls == ["en"]
+    if translation_available:
+        request = asyncio.run(dp.get_daily_post("mom-1", "America/Los_Angeles", now=NOW, locale="en"))
+        assert request["card"] == scheduled
+        assert calls == ["en"]
+    else:
+        assert scheduled == _get()["card"]
     assert world.generated == 1
 
 
