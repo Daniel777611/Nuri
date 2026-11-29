@@ -1,9 +1,39 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chromium, devices, expect as playwrightExpect } from "@playwright/test";
+import { chromium, devices, expect as playwrightExpect, webkit } from "@playwright/test";
 
 const baseURL = process.env.NURI_E2E_BASE_URL ?? "http://localhost:8094";
 const expect = playwrightExpect.configure({ timeout: 15000 });
+
+async function typeWithTouchKeyboard(page) {
+  const input = page.getByTestId("chat-input");
+  const keyboard = page.getByTestId("app-keyboard");
+  const key = id => page.getByTestId(`app-key-${id}`);
+  await input.tap();
+  await expect(keyboard).toBeVisible();
+
+  // iOS WebKit can still move focus on the mouse event following a touch.
+  // Check that specific event as well: desktop engines may otherwise pass
+  // the tap even when the mobile Safari workaround is missing.
+  assert.equal(await key("symbols").evaluate(el => el.dispatchEvent(new MouseEvent("mousedown", {
+    bubbles: true, cancelable: true, button: 0,
+  }))), false, "A keyboard key's mousedown must not take focus from the input");
+
+  await key("symbols").tap();
+  await expect(key("2")).toBeVisible();
+  await key("2").tap();
+  await expect(input).toHaveValue("2");
+  await key("0").tap();
+  await expect(input).toHaveValue("20");
+  await expect(input).toBeFocused();
+  await expect(keyboard).toBeVisible();
+  await key("symbols").tap(); // ABC
+  await key("q").tap();
+  await expect(input).toHaveValue("20q");
+  await page.getByTestId("app-keyboard-done").tap();
+  await expect(keyboard).toHaveCount(0);
+  await expect(input).toHaveValue("20q");
+}
 
 test("public web keeps desktop editing and the mobile touch keyboard, without Community", { timeout: 110000 }, async () => {
   const browser = await chromium.launch({ channel: "chrome" });
@@ -26,12 +56,7 @@ test("public web keeps desktop editing and the mobile touch keyboard, without Co
         const input = page.getByTestId("chat-input");
         const keyboard = page.getByTestId("app-keyboard");
         if (mobile) {
-          await input.tap();
-          await expect(keyboard).toBeVisible();
-          await page.getByTestId("app-key-q").tap();
-          await expect(input).toHaveValue("q");
-          await page.getByTestId("app-keyboard-done").tap();
-          await expect(keyboard).toHaveCount(0);
+          await typeWithTouchKeyboard(page);
         } else {
           await input.click();
           await expect(input).toBeFocused();
@@ -74,5 +99,18 @@ test("public web keeps desktop editing and the mobile touch keyboard, without Co
       assert.deepEqual(communityCalls, []);
       console.log("signed-in fixture: no Community tab, preferences, route, or network calls");
     } finally { await context.close(); }
+  } finally { await browser.close(); }
+});
+
+test("WebKit iPhone emulation keeps focus through 123, multiple digits and ABC", {
+  skip: process.env.NURI_E2E_WEBKIT !== "1",
+  timeout: 60000,
+}, async () => {
+  const browser = await webkit.launch();
+  try {
+    const context = await browser.newContext({ ...devices["iPhone 13"], baseURL, locale: "en-US" });
+    const page = await context.newPage();
+    await page.goto("/guest-chat");
+    await typeWithTouchKeyboard(page);
   } finally { await browser.close(); }
 });

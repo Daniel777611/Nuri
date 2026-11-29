@@ -218,9 +218,10 @@ export function AppKeyboardHost({ scopeId = "root" }: { scopeId?: string }) {
   if (!keyboard.visible || keyboard.activeHostId !== scopeId) return null;
   const { layout, mode, shift, secure, multiline, returnKeyLabel, preedit, candidates, onText, onBackspace, onSpace, onEnter, onDone, onModeChange, onShift, onCandidate, onDictation, onSticker, onUseSystemKeyboard } = keyboard;
   const content = <KeyboardPanel {...{ layout, mode, shift, secure, multiline, returnKeyLabel, preedit, candidates, onText, onBackspace, onSpace, onEnter, onDone, onModeChange, onShift, onCandidate, onDictation, onSticker, onUseSystemKeyboard }} onHeightChange={(height: number) => controller?.height(scopeId, keyboard.epoch, height)} />;
-  // Preserve the real input's selection on pointer activation. Keyboard/AX
-  // navigation remains available; blur checks below also recognise this host.
-  if (Platform.OS === "web") return <div data-nuri-keyboard-host={scopeId} onPointerDownCapture={event => event.preventDefault()} style={{ flexShrink: 0, width: "100%" }}>{content}</div>;
+  // iOS WebKit can blur the active input despite a canceled pointerdown
+  // (WebKit #322721). Cancel the subsequent mousedown's focus change instead;
+  // the key still receives its click and keyboard/AX navigation is unchanged.
+  if (Platform.OS === "web") return <div data-nuri-keyboard-host={scopeId} onMouseDownCapture={event => event.preventDefault()} style={{ flexShrink: 0, width: "100%" }}>{content}</div>;
   return <View testID={`app-keyboard-host-${scopeId}`} style={{ flexShrink: 0, width: "100%" }}>{content}</View>;
 }
 

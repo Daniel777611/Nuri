@@ -242,8 +242,8 @@ test("only the active host renders a normal flex footer; stale height callbacks 
   const root = e.runner(() => e.api.AppKeyboardHost({})), modal = e.runner(() => e.api.AppKeyboardHost({ scopeId: "modal" })); assert.equal(root.render(), null);
   const tree = modal.render(); assert.equal(tree.type, "View"); assert.deepEqual(tree.props.style, { flexShrink: 0, width: "100%" }); const oldHeight = tree.props.children.props.onHeightChange; oldHeight(333); assert.equal(e.actions().height, 333); e.actions().onDone(); oldHeight(999); assert.equal(e.actions().height, 0); f.unmount(); root.unmount(); modal.unmount();
 });
-test("web host prevents pointer focus loss; blur to keyboard AX controls is retained but body blur dismisses", () => {
-  const e = environment({ os: "web" }), f = e.input(); f.focus(); const host = e.runner(() => e.api.AppKeyboardHost({})), tree = host.render(); let prevented = 0; tree.props.onPointerDownCapture({ preventDefault: () => prevented++ }); assert.equal(prevented, 1); assert.equal(tree.type, "div");
+test("web host cancels mousedown focus transfer, without canceling the touch pointer that activates a key", () => {
+  const e = environment({ os: "web" }), f = e.input(); f.focus(); const host = e.runner(() => e.api.AppKeyboardHost({})), tree = host.render(); let prevented = 0; tree.props.onMouseDownCapture({ preventDefault: () => prevented++ }); assert.equal(prevented, 1); assert.equal(tree.props.onPointerDownCapture, undefined); assert.equal(tree.type, "div");
   e.document.activeElement = { closest: () => ({}) }; f.render().props.onBlur({}); e.flush(); assert.equal(e.actions().visible, true);
   e.document.activeElement = { closest: () => null }; f.render().props.onBlur({}); e.flush(); assert.equal(e.actions().visible, false); f.unmount(); host.unmount();
 });
