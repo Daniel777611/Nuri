@@ -3283,6 +3283,8 @@ def _main_chat_preview_payload(
     last_message: Optional[dict] = None,
     last_user_message: Optional[dict] = None,
     memory_preview: Optional[dict] = None,
+    *,
+    session_is_unique: bool = False,
 ) -> dict:
     if not session:
         return {
@@ -3297,6 +3299,7 @@ def _main_chat_preview_payload(
     return {
         "has_conversation": True,
         "session_id": session.get("id"),
+        "session_is_unique": session_is_unique,
         "title": session.get("title"),
         "last_activity_at": (
             (last_message or {}).get("created_at") or session.get("created_at")
@@ -3449,7 +3452,7 @@ async def get_main_chat_preview(uid: str = Depends(_req_uid)):
         # matters for pre-unique-index accounts: picking the oldest row here
         # and the most recently active row elsewhere made Home preview one
         # conversation and open a different, greeting-only conversation.
-        session = await _canonical_session_for(
+        session, session_is_unique = await _resolve_canonical_session(
             uid,
             sb=sb,
             translate_storage_errors=False,
@@ -3459,24 +3462,26 @@ async def get_main_chat_preview(uid: str = Depends(_req_uid)):
                 memory_preview=await _load_memory_preview(sb, uid)
             )
 
-        message_res = await anyio.to_thread.run_sync(
-            lambda: sb.table("chat_messages")
-            .select("id,session_id,role,text,transition,created_at")
-            .eq("session_id", session["id"])
-            .order("created_at", desc=True)
-            .order("id", desc=True)
-            .limit(20)
-            .execute()
-        )
-        user_message_res = await anyio.to_thread.run_sync(
-            lambda: sb.table("chat_messages")
-            .select("id,session_id,role,text,created_at")
-            .eq("session_id", session["id"])
-            .eq("role", "user")
-            .order("created_at", desc=True)
-            .order("id", desc=True)
-            .limit(1)
-            .execute()
+        message_res, user_message_res = await asyncio.gather(
+            anyio.to_thread.run_sync(
+                lambda: sb.table("chat_messages")
+                .select("id,session_id,role,text,transition,created_at")
+                .eq("session_id", session["id"])
+                .order("created_at", desc=True)
+                .order("id", desc=True)
+                .limit(20)
+                .execute()
+            ),
+            anyio.to_thread.run_sync(
+                lambda: sb.table("chat_messages")
+                .select("id,session_id,role,text,created_at")
+                .eq("session_id", session["id"])
+                .eq("role", "user")
+                .order("created_at", desc=True)
+                .order("id", desc=True)
+                .limit(1)
+                .execute()
+            ),
         )
         # A deterministic empty AI row can temporarily hold the distributed
         # generation claim. It must never replace the parent's last real
@@ -3488,7 +3493,8 @@ async def get_main_chat_preview(uid: str = Depends(_req_uid)):
             await _load_memory_preview(sb, uid) if not last_user_message else None
         )
         return _main_chat_preview_payload(
-            session, last_message, last_user_message, memory_preview
+            session, last_message, last_user_message, memory_preview,
+            session_is_unique=session_is_unique,
         )
     except Exception as exc:
         _log_chat_preview_db_error(uid, exc)
@@ -4332,13 +4338,13 @@ def _missing_sources_column(exc: Exception) -> bool:
     )
 
 
-async def _canonical_session_for(
+async def _resolve_canonical_session(
     uid: str,
     sb=None,
     *,
     translate_storage_errors: bool = True,
-) -> Optional[dict]:
-    """Resolve the one conversation every NURI surface should open.
+) -> tuple[Optional[dict], bool]:
+    """Resolve the canonical chat and whether the account has exactly one row.
 
     New databases enforce one row per user.  A few legacy accounts can still
     contain duplicates, however, and historically Home and ``POST /sessions``
@@ -4358,9 +4364,9 @@ async def _canonical_session_for(
         )
         sessions = list(session_res.data or [])
         if not sessions:
-            return None
+            return None, False
         if len(sessions) == 1:
-            return sessions[0]
+            return sessions[0], True
 
         by_id = {str(session.get("id")): session for session in sessions}
         session_ids = list(by_id)
@@ -4378,7 +4384,7 @@ async def _canonical_session_for(
         if latest_user:
             chosen = by_id.get(str(latest_user.get("session_id")))
             if chosen:
-                return chosen
+                return chosen, False
 
         recent_res = await anyio.to_thread.run_sync(
             lambda: sb.table("chat_messages")
@@ -4393,12 +4399,24 @@ async def _canonical_session_for(
         if visible_recent:
             chosen = by_id.get(str(visible_recent[0].get("session_id")))
             if chosen:
-                return chosen
-        return max(sessions, key=_chat_activity_key)
+                return chosen, False
+        return max(sessions, key=_chat_activity_key), False
     except Exception as exc:
         if not translate_storage_errors:
             raise
         _raise_chat_storage_error("canonical session lookup", exc)
+
+
+async def _canonical_session_for(
+    uid: str,
+    sb=None,
+    *,
+    translate_storage_errors: bool = True,
+) -> Optional[dict]:
+    session, _ = await _resolve_canonical_session(
+        uid, sb=sb, translate_storage_errors=translate_storage_errors,
+    )
+    return session
 
 
 async def _existing_session_for(uid: str) -> Optional[dict]:
@@ -4675,6 +4693,7 @@ CHAT_HISTORY_PAGE_MAX = 200
 # Leave headroom under the function response ceiling for the wrapper,
 # annotations and the optional recovery card. A row always travels whole.
 CHAT_HISTORY_PAGE_BYTES = 3_800_000
+CHAT_HISTORY_TEXT_COLUMNS = "id,session_id,role,text,quick_replies,transition,sources,created_at"
 
 
 def _encode_history_cursor(row: dict) -> str:
@@ -4701,17 +4720,21 @@ def _decode_history_cursor(cursor: str) -> tuple[str, str]:
     return json.dumps(timestamp.isoformat()), json.dumps(message_id, ensure_ascii=False)
 
 
-def _sized_chat_history_page(rows: list[dict]) -> tuple[list[dict], int]:
+def _sized_chat_history_page(rows: list[dict], *, defer_images: bool = False) -> tuple[list[dict], int]:
     page: list[dict] = []
     consumed = 0
     total = 0
     for row in rows:
         message = _public_chat_message(row)
         if message is not None:
-            try:
-                message = _chat_user_message_for_client(message)
-            except core_image_input.InvalidChatImage:
-                message["image_base64"] = None
+            if defer_images:
+                # Reserve the marker's bytes even when this row has no photo.
+                message["image_available"] = True
+            else:
+                try:
+                    message = _chat_user_message_for_client(message)
+                except core_image_input.InvalidChatImage:
+                    message["image_base64"] = None
             # Serialize once for the exact byte budget, including photo batches.
             size = len(json.dumps(message, ensure_ascii=False, default=str).encode("utf-8"))
             if page and total + size > CHAT_HISTORY_PAGE_BYTES:
@@ -4730,6 +4753,7 @@ async def get_messages(
     before: Optional[str] = None,
     page_size: Optional[int] = None,
     history_cursor: Optional[str] = None,
+    defer_images: bool = False,
 ):
     """Return the transcript oldest-to-newest.
 
@@ -4739,6 +4763,7 @@ async def get_messages(
     The current client opts in with ``page_size`` and follows the opaque
     ``next_cursor``. Stable keys preserve equal timestamps and byte bounds
     move older media to a subsequent page instead of removing it.
+    Keyset clients that set ``defer_images`` receive photo availability only.
     """
     sb = _require_chat_storage()
     session = await _load_owned_session(session_id, uid, sb)
@@ -4747,10 +4772,12 @@ async def get_messages(
     row_limit = max(1, min(int(page_size if keyset else limit), CHAT_HISTORY_PAGE_MAX)) if paged else CHAT_HISTORY_MAX_ROWS
     if history_cursor is not None and not keyset:
         raise HTTPException(422, "Chat history cursor requires page_size")
+    compact = keyset and defer_images
     history_key = _decode_history_cursor(history_cursor) if history_cursor is not None else None
 
-    def _read_page():
-        query = sb.table("chat_messages").select("*").eq("session_id", session_id)
+    def _read_page(include_images: bool):
+        columns = "*" if include_images else CHAT_HISTORY_TEXT_COLUMNS
+        query = sb.table("chat_messages").select(columns).eq("session_id", session_id)
         if history_key is not None:
             stamp, message_id = history_key
             query = query.or_(f"created_at.lt.{stamp},and(created_at.eq.{stamp},id.lt.{message_id})")
@@ -4762,60 +4789,89 @@ async def get_messages(
             query = query.order("id", desc=True)
         return query.limit(row_limit + 1).execute()
 
-    next_cursor = None
-    try:
-        res = await anyio.to_thread.run_sync(_read_page)
+    async def _page(deferred: bool):
+        res = await anyio.to_thread.run_sync(_read_page, not deferred)
         raw_rows = list(res.data or [])
         if keyset:
-            visible_messages, consumed = _sized_chat_history_page(raw_rows[:row_limit])
+            visible_messages, consumed = _sized_chat_history_page(raw_rows[:row_limit], defer_images=deferred)
             has_more = len(raw_rows) > consumed
-            if has_more:
-                next_cursor = _encode_history_cursor(raw_rows[consumed - 1])
-        else:
-            has_more = len(raw_rows) > row_limit
-            visible_messages = _bound_chat_history_images(
-                _visible_chat_messages(list(reversed(raw_rows[:row_limit])))
-            )
-    except Exception as e:
-        _raise_chat_storage_error("message history load", e)
+            return visible_messages, has_more, _encode_history_cursor(raw_rows[consumed - 1]) if has_more else None
+        visible_messages = _bound_chat_history_images(
+            _visible_chat_messages(list(reversed(raw_rows[:row_limit])))
+        )
+        return visible_messages, len(raw_rows) > row_limit, None
 
-    # Keep the human signal attached to the durable answer without copying the
-    # answer into a second, harder-to-govern corpus.
-    ai_ids = [str(m.get("id")) for m in visible_messages if m.get("role") == "ai" and m.get("id")]
-    if ai_ids:
+    async def _annotation(table: str, columns: str, ids: list[str]):
+        if not ids:
+            return []
         try:
-            feedback_result = await anyio.to_thread.run_sync(
-                lambda: sb.table("chat_message_feedback")
-                .select("message_id,rating").eq("user_id", uid)
-                .in_("message_id", ai_ids).execute()
+            result = await anyio.to_thread.run_sync(
+                lambda: sb.table(table).select(columns).eq("user_id", uid)
+                .in_("message_id", ids).execute()
             )
-            ratings = {str(row.get("message_id")): row.get("rating") for row in (feedback_result.data or [])}
-            visible_messages = [
-                {**m, "feedback_rating": ratings.get(str(m.get("id")))} if m.get("role") == "ai" else m
-                for m in visible_messages
-            ]
+            return result.data or []
         except Exception as exc:
             # A rolling API deploy can briefly precede the schema. History must
             # remain readable; writes still fail closed below.
-            logger.warning("chat_feedback_history_annotation_failed", extra={
-                "event": "chat_feedback_history_annotation_failed", "error_type": type(exc).__name__,
+            logger.warning("chat_history_annotation_failed", extra={
+                "event": "chat_history_annotation_failed", "table": table, "error_type": type(exc).__name__,
             })
+            return None
+
+    async def _photo_ids(ids: list[str]):
+        if not ids:
+            return set()
+        # Exact IDs preserve the page snapshot when a new message arrives or
+        # timestamps tie. SQL <> '' also excludes NULL without reading the
+        # attachment bytes into the API response.
+        result = await anyio.to_thread.run_sync(
+            lambda: sb.table("chat_messages").select("id").eq("session_id", session_id)
+            .in_("id", ids).neq("image_base64", "").execute()
+        )
+        return {str(row["id"]) for row in (result.data or [])}
+
+    async def _annotate(messages: list[dict], deferred: bool):
+        ids = [str(message["id"]) for message in messages if message.get("id")]
+        ai_ids = [str(message["id"]) for message in messages if message.get("role") == "ai" and message.get("id")]
+        ratings, reports, photos = await asyncio.gather(
+            _annotation("chat_message_feedback", "message_id,rating", ai_ids),
+            _annotation("chat_message_reports", "message_id", ai_ids),
+            _photo_ids(ids if deferred else []),
+            return_exceptions=True,
+        )
+        if isinstance(photos, BaseException):
+            raise photos
+        if isinstance(ratings, BaseException):
+            raise ratings
+        if isinstance(reports, BaseException):
+            raise reports
+        rated = {str(row.get("message_id")): row.get("rating") for row in ratings or []}
+        reported = {str(row.get("message_id")) for row in reports or []}
+        for message in messages:
+            message_id = str(message.get("id"))
+            if deferred and message_id not in photos:
+                message.pop("image_available", None)
+            if ratings is not None and message.get("role") == "ai" and ai_ids:
+                message["feedback_rating"] = rated.get(message_id)
+            if message_id in reported:
+                message["reported"] = True
+
+    try:
         try:
-            report_result = await anyio.to_thread.run_sync(
-                lambda: sb.table("chat_message_reports")
-                .select("message_id").eq("user_id", uid)
-                .in_("message_id", ai_ids).execute()
-            )
-            reported = {str(row.get("message_id")) for row in (report_result.data or [])}
-            if reported:
-                visible_messages = [
-                    {**m, "reported": True} if str(m.get("id")) in reported else m
-                    for m in visible_messages
-                ]
+            visible_messages, has_more, next_cursor = await _page(compact)
+            await _annotate(visible_messages, compact)
         except Exception as exc:
-            logger.warning("chat_report_history_annotation_failed", extra={
-                "event": "chat_report_history_annotation_failed", "error_type": type(exc).__name__,
+            if not compact:
+                raise
+            # An older schema or temporary metadata failure can still deliver
+            # the existing, byte-bounded inline page without hiding any photo.
+            logger.warning("chat_history_photo_metadata_unavailable", extra={
+                "event": "chat_history_photo_metadata_unavailable", "error_type": type(exc).__name__,
             })
+            visible_messages, has_more, next_cursor = await _page(False)
+            await _annotate(visible_messages, False)
+    except Exception as exc:
+        _raise_chat_storage_error("message history load", exc)
 
     # Recovery context is derived, optional presentation data. A malformed
     # legacy memory row or a temporary failure of the memories query must never
@@ -4857,6 +4913,39 @@ async def get_messages(
     if paged:
         return {"messages": messages, "has_more": has_more}
     return messages
+
+
+@api.get("/chat/sessions/{session_id}/messages/{message_id}/photos")
+async def get_chat_message_photos(
+    session_id: str, message_id: str, index: Optional[int] = None,
+    uid: str = Depends(_req_uid),
+):
+    """Return the ordered thumbnail set, or one unmodified stored photo."""
+    if index is not None and not 0 <= index < core_image_input.MAX_BATCH_IMAGES:
+        raise HTTPException(422, "Invalid chat photo index")
+    sb = _require_chat_storage()
+    await _load_owned_session(session_id, uid, sb)
+    try:
+        result = await anyio.to_thread.run_sync(
+            lambda: sb.table("chat_messages").select("image_base64")
+            .eq("session_id", session_id).eq("id", message_id).limit(1).execute()
+        )
+    except Exception as exc:
+        logger.warning("chat_photo_load_failed", extra={
+            "event": "chat_photo_load_failed", "error_type": type(exc).__name__,
+        })
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, _CHAT_STORAGE_UNAVAILABLE) from None
+    row = (result.data or [None])[0]
+    try:
+        photos = await anyio.to_thread.run_sync(core_image_input.stored_chat_photos, (row or {}).get("image_base64"))
+    except core_image_input.InvalidChatImage:
+        raise HTTPException(404, "Chat photo unavailable") from None
+    if not photos or (index is not None and index >= len(photos)):
+        raise HTTPException(404, "Chat photo unavailable")
+    payload = {"photo": photos[index]} if index is not None else {
+        "thumbnails": await anyio.to_thread.run_sync(core_image_input.chat_photo_thumbnails, photos),
+    }
+    return JSONResponse(payload, headers={"Cache-Control": "private, no-store", "Vary": "Authorization"})
 
 
 async def _load_finished_ai_reply(sb, session_id: str, message_id: str) -> dict:

@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+from io import BytesIO
 import json
 import re
 from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+from PIL import Image
 
 from backend import main
 
@@ -12,9 +17,11 @@ class Query:
     def __init__(self, db, table):
         self.db, self.table = db, table
         self.filters, self.orders, self.limit_count = [], [], None
+        self.columns = "*"
 
-    def select(self, *_args): return self
+    def select(self, columns): self.columns = columns; return self
     def eq(self, key, value): self.filters.append(lambda row: row.get(key) == value); return self
+    def neq(self, key, value): self.filters.append(lambda row: row.get(key) not in (None, value)); return self
     def in_(self, key, values): self.filters.append(lambda row: row.get(key) in set(values)); return self
     def lt(self, key, value): self.filters.append(lambda row: str(row.get(key) or "") < str(value)); return self
     def or_(self, expression):
@@ -28,16 +35,20 @@ class Query:
     def limit(self, count): self.limit_count = count; return self
 
     def execute(self):
+        self.db.selects.append((self.table, self.columns))
         hits = [row for row in self.db.tables.get(self.table, []) if all(f(row) for f in self.filters)]
         for key, desc in reversed(self.orders):
             hits.sort(key=lambda row: str(row.get(key) or ""), reverse=desc)
         if self.limit_count is not None:
             hits = hits[: self.limit_count]
+        if self.columns != "*":
+            hits = [{key: row.get(key) for key in self.columns.split(",")} for row in hits]
         return SimpleNamespace(data=[dict(row) for row in hits])
 
 
 class Database:
     def __init__(self, count):
+        self.selects = []
         self.tables = {
             "chat_sessions": [{"id": "s1", "user_id": "u1", "created_at": "2026-01-01T00:00:00Z"}],
             "chat_messages": [
@@ -49,6 +60,7 @@ class Database:
                 for i in range(count)
             ],
             "chat_message_feedback": [],
+            "chat_message_reports": [],
         }
 
     def table(self, name): return Query(self, name)
@@ -151,3 +163,79 @@ def test_partial_first_page_keeps_only_genuine_recovery_context(monkeypatch):
     db.tables["chat_messages"][0]["role"] = "user"
     first_with_older_parent = asyncio.run(main.get_messages("s1", "u1", page_size=1))
     assert [row["id"] for row in first_with_older_parent["messages"]] == ["m002"]
+
+
+def _photo(color, size):
+    with BytesIO() as output:
+        Image.new("RGB", size, color).save(output, format="JPEG")
+        return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii")
+
+
+def test_opt_in_history_has_all_records_links_and_annotations_without_selecting_photo_bytes(monkeypatch):
+    db = _setup(monkeypatch, 50)
+    rows = db.tables["chat_messages"]
+    old_photo = _photo("red", (640, 480))
+    new_photo = _photo("green", (480, 640))
+    rows[0]["image_base64"] = old_photo
+    rows[-1]["image_base64"] = json.dumps([new_photo, old_photo], separators=(",", ":"))
+    rows[-2]["image_base64"] = ""
+    rows[-2]["sources"] = [{"url": "https://example.com/advice"}]
+    db.tables["chat_message_feedback"] = [{"user_id": "u1", "message_id": "m048", "rating": "like"}]
+    db.tables["chat_message_reports"] = [{"user_id": "u1", "message_id": "m048"}]
+    first = asyncio.run(main.get_messages("s1", "u1", page_size=40, defer_images=True))
+    older = asyncio.run(main.get_messages("s1", "u1", page_size=40, history_cursor=first["next_cursor"], defer_images=True))
+    received = older["messages"] + first["messages"]
+    assert [(msg["id"], msg["text"]) for msg in received] == [(row["id"], row["text"]) for row in rows]
+    assert [msg["id"] for msg in received if msg.get("image_available")] == ["m000", "m049"]
+    assert not any("image_base64" in msg or "images_base64" in msg for msg in received)
+    assert received[-2]["sources"] == rows[-2]["sources"]
+    assert received[-2]["feedback_rating"] == "like"
+    assert received[-2]["reported"] is True
+    selections = [columns for table, columns in db.selects if table == "chat_messages"]
+    assert selections == [main.CHAT_HISTORY_TEXT_COLUMNS, "id"] * 2
+    assert older["next_cursor"] is None
+    inline = asyncio.run(main.get_messages("s1", "u1", page_size=40))
+    assert inline["messages"][-1]["images_base64"] == [new_photo, old_photo]
+    assert len(json.dumps(first)) < len(json.dumps(inline))
+
+
+def test_compact_photo_lookup_failure_returns_inline_with_same_cursor_contract(monkeypatch):
+    db = _setup(monkeypatch, 41)
+    stored = _photo("purple", (640, 480))
+    db.tables["chat_messages"][-1]["image_base64"] = stored
+
+    def no_metadata(*_args):
+        raise RuntimeError("metadata unavailable")
+
+    monkeypatch.setattr(Query, "neq", no_metadata)
+    page = asyncio.run(main.get_messages("s1", "u1", page_size=40, defer_images=True))
+    assert page["messages"][-1]["image_base64"] == stored
+    assert "image_available" not in page["messages"][-1]
+    assert page["next_cursor"]
+
+
+def test_private_photo_routes_keep_same_order_exact_originals_and_session_boundaries(monkeypatch):
+    db = _setup(monkeypatch, 3)
+    photos = [_photo("green", (640, 480)), _photo("purple", (480, 640))]
+    db.tables["chat_messages"][1]["image_base64"] = json.dumps(photos, separators=(",", ":"))
+    db.tables["chat_messages"][2].update(session_id="s2", image_base64=photos[0])
+    monkeypatch.setitem(main.app.dependency_overrides, main._req_uid, lambda: "u1")
+    route = "/api/chat/sessions/s1/messages/m001/photos"
+    with TestClient(main.app) as client:
+        result = client.get(route)
+        assert result.status_code == 200
+        assert result.headers["cache-control"] == "private, no-store"
+        assert "Authorization" in result.headers["vary"]
+        for index, uri in enumerate(result.json()["thumbnails"]):
+            photo = client.get(route, params={"index": index})
+            assert photo.status_code == 200 and photo.json()["photo"] == photos[index]
+            assert photo.headers["cache-control"] == "private, no-store"
+            with Image.open(BytesIO(base64.b64decode(uri.split(",", 1)[1]))) as thumbnail:
+                assert thumbnail.size == [(256, 192), (192, 256)][index]
+        assert client.get(route, params={"index": 2}).status_code == 404
+        assert client.get(route, params={"index": -1}).status_code == 422
+        assert client.get(route.replace("m001", "m002")).status_code == 404
+        monkeypatch.setitem(main.app.dependency_overrides, main._req_uid, lambda: "u2")
+        db.selects.clear()
+        assert client.get(route).status_code == 404
+        assert db.selects == [("chat_sessions", "*")]

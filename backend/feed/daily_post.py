@@ -29,6 +29,7 @@ import os
 import re
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional, Sequence
@@ -1156,6 +1157,17 @@ def _retry_after(row: dict, now: datetime) -> Optional[int]:
     return int(window - waited) + 1
 
 
+@contextmanager
+def _log_slow_stage(stage: str):
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        if elapsed_ms >= 1000:
+            print(f"[perf] daily_post stage={stage} duration_ms={elapsed_ms}")
+
+
 async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[datetime] = None, locale: Optional[str] = None) -> dict:
     """Today's card for this parent, generating it on the first request of
     their day. The answer is always a state the home screen can render."""
@@ -1170,7 +1182,8 @@ async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[
     store = DailyPostStore(sb)
 
     try:
-        row = await anyio.to_thread.run_sync(lambda: store.load(user_id, day))
+        with _log_slow_stage("day_lookup"):
+            row = await anyio.to_thread.run_sync(lambda: store.load(user_id, day))
     except Exception as exc:
         if _table_missing(exc):
             return {**base, "state": "disabled"}
@@ -1179,12 +1192,14 @@ async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[
     pulled = bool(row and is_blocked(row.get("source_url") or (row.get("card") or {}).get("source_url") or ""))
     if row and row.get("status") == "ready" and row.get("card") and not pulled:
         try:
-            profile = await family_store.load_parent_profile(user_id)
+            with _log_slow_stage("display_profile"):
+                profile = await family_store.load_parent_profile(user_id)
         except family_store.ProfileStorageUnavailable:
             return {**base, "state": "unavailable"}
         nickname = str(profile.get("nickname") or "").strip()
         audience = "mom" if profile.get("parent_role") == "mom" else "parent"
-        row = await ensure_locale(user_id, row, locale, translate=True)
+        with _log_slow_stage("ready_locale"):
+            row = await ensure_locale(user_id, row, locale, translate=True)
         return {**base, "state": "ready", "card": public_card(row, audience=audience, nickname=nickname, locale=locale)}
 
     if row and not pulled:
@@ -1193,7 +1208,8 @@ async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[
             state = "pending" if row.get("status") == "pending" else "empty"
             return {**base, "state": state, "retry_after_s": 5 if state == "pending" else wait}
     try:
-        profile, children = await family_store.load_profile(user_id)
+        with _log_slow_stage("generation_profile"):
+            profile, children = await family_store.load_profile(user_id)
     except Exception:
         return {**base, "state": "unavailable"}
     nickname = str(profile.get("nickname") or "").strip()
@@ -1227,7 +1243,8 @@ async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[
     try:
         # Every search below counts against this parent's own daily ceiling too.
         with search_budget.for_account(user_id):
-            card, plan = await _generate(user_id, children, profile, day, store, now)
+            with _log_slow_stage("generation"):
+                card, plan = await _generate(user_id, children, profile, day, store, now)
     except Exception as exc:
         print(f"[warn] daily post generation failed: {type(exc).__name__}: {exc}")
         await finish(status="failed", error=f"{type(exc).__name__}: {exc}",
@@ -1240,9 +1257,11 @@ async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[
         return {**base, "state": "empty", "retry_after_s": EMPTY_RETRY_S}
     # A card that could not be saved is still shown; the row stays pending and
     # the next visit after the stale window simply builds today's card again.
-    await finish(status="ready", card=card, basis=plan.basis, queries=queries)
+    with _log_slow_stage("save_ready"):
+        await finish(status="ready", card=card, basis=plan.basis, queries=queries)
     row = {"id": row_id, "day": day.isoformat(), "card": card}
-    row = await ensure_locale(user_id, row, locale, translate=True)
+    with _log_slow_stage("generated_locale"):
+        row = await ensure_locale(user_id, row, locale, translate=True)
     return {**base, "state": "ready", "card": public_card(row, audience=audience, nickname=nickname, locale=locale)}
 
 
@@ -1277,11 +1296,15 @@ async def get_card(user_id: str, row_id: str, locale: Optional[str] = None, *, t
 async def _generate(user_id, children, profile, day, store, now) -> tuple[Optional[dict], Optional[Plan]]:
     from backend.feed import signals as feed_signals
 
-    budget_left = await has_search_budget("post")
-    context = await feed_signals.load_recent_main_chat(user_id)
+    # The budget check, privacy-gated chat read and prior-card lookup share
+    # no inputs besides the request scope. Wait once before planning.
+    budget_left, context, exclude = await asyncio.gather(
+        has_search_budget("post"),
+        feed_signals.load_recent_main_chat(user_id),
+        anyio.to_thread.run_sync(lambda: store.recent_urls(user_id, now)),
+    )
     locale = locales.normalize_preferred_locale(context.get("preferred_locale"))
     child_age_context = family_store.safe_child_recommendation_context(children).get("child_age_context", "")
-    exclude = await anyio.to_thread.run_sync(lambda: store.recent_urls(user_id, now))
     standing = await family_store.load_standing_memories(user_id, children)
 
     plans: list[Plan] = []
