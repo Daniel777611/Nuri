@@ -129,8 +129,11 @@ def world(monkeypatch):
     monkeypatch.setattr(runtime, "get_supabase", lambda: db)
     monkeypatch.setattr(dv, "enabled", lambda: True)
 
-    async def fake_profile(_uid):
-        return {"nickname": "Linda", "parent_role": "mom", "top_concerns": ["emotion"]}, [
+    async def fake_parent(_uid):
+        return {"nickname": "Linda", "parent_role": "mom", "top_concerns": ["emotion"]}
+
+    async def fake_profile(uid):
+        return await fake_parent(uid), [
             {"nickname": "小满", "birth_date": "2025-01-05"}
         ]
 
@@ -150,6 +153,7 @@ def world(monkeypatch):
         return "儿科医生讲孩子为什么发脾气，以及家长怎么应对。"
 
     monkeypatch.setattr(family_store, "load_profile", fake_profile)
+    monkeypatch.setattr(family_store, "load_parent_profile", fake_parent)
     monkeypatch.setattr(feed_signals, "load_recent_main_chat", fake_chat)
     monkeypatch.setattr(dp, "conversation_plan", lambda *_a, **_k: dp.Plan(
         basis="conversation", concern="躺地哭闹", query_zh="20个月 发脾气 宝妈", query_en="toddler tantrums moms"))
