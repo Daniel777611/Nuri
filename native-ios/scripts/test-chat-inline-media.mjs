@@ -63,6 +63,7 @@ function fixture(options = {}) {
     "@/src/uiux48/Primitives": Object.fromEntries(["NuriKeyboardFrame", "GlassSurface", "NuriText", "NuriIcon", "IconAction", "NuriButton", "MenuRow"].map(n => [n, n])),
     "@/src/uiux48/VoiceInputBar": { VoiceInputBar: "VoiceInputBar" },
     "@/src/uiux48/Composer": { NuriComposer: "NuriComposer" },
+    "@/src/uiux48/useReplyReveal": { useReplyReveal: text => ({ text, complete: true }) },
     "@/src/uiux48/ChatAttachmentMenu": { ChatAttachmentMenu: "ChatAttachmentMenu" },
     "@/src/uiux48/ChatAttachmentPreview": { ChatAttachmentPreview: "ChatAttachmentPreview" },
     "@/src/chatMediaInput": {

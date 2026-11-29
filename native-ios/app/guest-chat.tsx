@@ -6,7 +6,7 @@ import ConfirmDialog from "@/src/components/ConfirmDialog";
 import Toast from "@/src/components/Toast";
 import { useT } from "@/src/i18n";
 import type { ChatAttachmentAnchor } from "@/src/chatAttachments";
-import { clearGuestChat, emptyGuestChat, guestAgeFromAnswer, guestLocale, guestPayload, guestStrings, guestWebEnabled, MAX_GUEST_QUESTION, readGuestChat, saveGuestChat, type GuestChatState } from "@/src/guestChat";
+import { clearGuestChat, emptyGuestChat, guestAgeFromAnswer, guestLocale, guestPayload, guestStrings, guestWebEnabled, MAX_GUEST_QUESTION, readGuestChat, saveGuestChat, type GuestChatState, type GuestMessage } from "@/src/guestChat";
 import { guestDiscovery } from "@/src/guestDiscovery";
 import { ChatAttachmentMenu } from "@/src/uiux48/ChatAttachmentMenu";
 import { ChatThreadLayout } from "@/src/uiux48/ChatThreadLayout";
@@ -43,6 +43,8 @@ function GuestChat() {
   const [composerSpace, setComposerSpace] = useState<number>();
   const scroll = useRef<ScrollView>(null);
   const inFlight = useRef<AbortController | null>(null);
+  const replyKeys = useRef(new WeakMap<GuestMessage, string>());
+  const replyNumber = useRef(0);
   const scrollToLatest = useCallback(() => scroll.current?.scrollToEnd({ animated: false }), []);
 
   useEffect(() => {
@@ -93,7 +95,9 @@ function GuestChat() {
       const data: { reply?: unknown } = await result.json();
       if (controller.signal.aborted) return;
       if (typeof data.reply !== "string" || !data.reply.trim()) throw new Error("Empty reply");
-      setChat(saveGuestChat({ ...snapshot, messages: [...snapshot.messages, { role: "user", text }, { role: "assistant", text: data.reply }] }));
+      const reply: GuestMessage = { role: "assistant", text: data.reply };
+      replyKeys.current.set(reply, `guest-reply-${++replyNumber.current}`);
+      setChat(saveGuestChat({ ...snapshot, messages: [...snapshot.messages, { role: "user", text }, reply] }));
     } catch {
       if (!controller.signal.aborted) { setNotice("unavailable"); setDraft(text); }
     } finally {
@@ -125,8 +129,8 @@ function GuestChat() {
 
   const limitFeature = () => openPrompt("limited");
   const goTo = (route: "/login" | "/register") => { setPrompt(null); router.push(route); };
-  const bubble = (id: string, role: "ai" | "user", text: string) => <MessageBubble key={id}
-    msg={{ id, role, text }} onCopy={message => copy(message.text)} onFeedback={limitFeature} onReport={limitFeature} />;
+  const bubble = (id: string, role: "ai" | "user", text: string, webRevealKey?: string) => <MessageBubble key={webRevealKey??id}
+    msg={{ id, role, text, webRevealKey }} onCopy={message => copy(message.text)} onFeedback={limitFeature} onReport={limitFeature} />;
 
   return <ChatThreadLayout testID="guest-chat" scrollRef={scroll} dockBottom={dockBottom}
     onLayout={e => { const h = e.nativeEvent.layout.height; setComposerSpace(previous => previous === h ? previous : h); }}
@@ -173,7 +177,7 @@ function GuestChat() {
       <Toast message={toast} />
     </>}>
     {bubble("guest-opening", "ai", t.opening)}
-    {chat.messages.map((message, index) => bubble(`guest-${index}`, message.role === "user" ? "user" : "ai", message.text))}
+    {chat.messages.map((message, index) => bubble(`guest-${index}`, message.role === "user" ? "user" : "ai", message.text, replyKeys.current.get(message)))}
     {pending ? <>
       <MessageBubble msg={{ id: "guest-pending", role: "user", text: pending }} actionsEnabled={false} />
       <TypingDots />

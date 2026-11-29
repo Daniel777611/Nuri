@@ -8,6 +8,7 @@ import { ChatAttachmentPreview } from "@/src/uiux48/ChatAttachmentPreview";
 import type { ChatAttachmentAnchor, ChatDraftAttachment } from "@/src/chatAttachments";
 import { CHAT_MAX_ATTACHMENTS, prepareChatAttachment, pickWebChatMediaFiles, releaseChatAttachment, releaseChatPickerAssets } from "@/src/chatMediaInput";
 import { useComposerDockInset } from "@/src/uiux48/useComposerDock";
+import { useReplyReveal } from "@/src/uiux48/useReplyReveal";
 import { FinalChatBubble, FinalText } from "@/src/uiuxfinal/Primitives";
 import { NuriAvatar as SceneAvatar } from "@/src/uiux48/Scene";
 import { useNuriTheme } from "@/src/uiux48/Theme";
@@ -77,6 +78,8 @@ type Msg = {
   transition?: any;
   feedback_rating?: "like" | "dislike" | null;
   reported?: boolean;
+  /** Local presentation identity; never sent to the service or stored. */
+  webRevealKey?: string;
 };
 
 /** `transition.post` on a card marker written when a post notification is opened. */
@@ -341,6 +344,7 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
   // Reply text accumulated from the SSE stream, rendered as a live bubble until
   // the persisted message arrives and replaces it.
   const [streamingText, setStreamingText] = useState("");
+  const webTurnKey = useRef<string | undefined>(undefined);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [feedbackSavingIds, setFeedbackSavingIds] = useState<Set<string>>(new Set());
   const feedbackSavingRef = useRef<Set<string>>(new Set());
@@ -537,6 +541,8 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
       created_at: new Date().toISOString(),
       image_base64: normalizedImage,
     };
+    const revealKey = Platform.OS === "web" ? `web-reply-${optimistic.id}` : undefined;
+    webTurnKey.current = revealKey;
     setMessages((p) => [...p, optimistic]);
 
     setTyping(true);
@@ -565,10 +571,13 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
         res = await api.sendMessage(id, payload);
       }
       if (!current(ticket)) return;
+      const incoming: Msg[] = revealKey ? res.ai_messages.map((message: Msg, index: number) =>
+        message.text ? { ...message, webRevealKey: index === 0 ? revealKey : `${revealKey}-${index}` } : message
+      ) : res.ai_messages;
       setMessages((p) => [
         ...p.filter((m) => m.id !== optimistic.id),
         res.user_message,
-        ...res.ai_messages,
+        ...incoming,
       ]);
       failedSendRef.current = null;
       selectedAttachments.forEach(item => {
@@ -1025,6 +1034,12 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
     else if (action === "mic") void startVoice();
     else composerRef.current?.focus();
   }, [historyLoadState, id]);
+  const liveReply: Msg | null = streamingText && !messages.some(message =>
+    webTurnKey.current && message.webRevealKey === webTurnKey.current
+  ) ? { id: "__streaming__", role: "ai", text: streamingText, webRevealKey: webTurnKey.current } : null;
+  // A single list and the same React key for live/final keeps the existing
+  // bubble's character cursor intact when the server commits the turn.
+  const visibleMessages = liveReply ? [...messages, liveReply] : messages;
   return <>
     {!embedded ? <Stack.Screen options={{ gestureEnabled: !sending }} /> : null}
     <ChatThreadLayout embedded={embedded} scrollRef={scrollRef} dockRef={composerDockRef}
@@ -1051,8 +1066,7 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
       </>}>
       {historyLoadState==="loading"?<View testID="chat-history-loading"><ActivityIndicator /><NuriText secondary>{t("正在加载对话…")}</NuriText></View>:null}
       {historyLoadState==="error"?<Pressable onPress={()=>void load()} style={{minHeight:44}} testID="chat-history-retry"><NuriText>{t("对话未能打开，点此重试")}</NuriText></Pressable>:null}
-      {messages.map(m=><MessageBubble key={m.id} msg={m} actionsEnabled={!m.id.startsWith("tmp-")} feedbackSaving={feedbackSavingIds.has(m.id)} onCopy={copyResponse} onFeedback={rateResponse} onReport={setReportTarget} />)}
-      {streamingText?<MessageBubble msg={{id:"__streaming__",role:"ai",text:streamingText}} actionsEnabled={false} />:null}
+      {visibleMessages.map(m=><MessageBubble key={m.webRevealKey??m.id} msg={m} actionsEnabled={m.id!=="__streaming__"&&!m.id.startsWith("tmp-")} feedbackSaving={feedbackSavingIds.has(m.id)} onCopy={copyResponse} onFeedback={rateResponse} onReport={setReportTarget} />)}
       {typing?<TypingDots />:null}
     </ChatThreadLayout>
   </>;
@@ -1080,6 +1094,7 @@ export function MessageBubble({
   const router = useRouter();
   const { capture } = useAccountScope();
   const isAI = msg.role === "ai";
+  const reveal = useReplyReveal(msg.text, isAI && !!msg.webRevealKey, msg.id === "__streaming__");
   // A featured post NURI brought in from a tapped notification: the marker is
   // also NURI's message, and the post rides on it as a card.
   const post: DailyPostOnMessage | null =
@@ -1133,10 +1148,10 @@ export function MessageBubble({
             contentFit="cover"
           />
         ) : null}
-        {msg.text && !post && !video ? (
+        {reveal.text && !post && !video ? (
           <FinalText style={[styles.bubbleText, {color:palette.ink,fontSize:16,lineHeight:24,fontWeight:"400"}]}>
             {isAI ? (
-              <RichText text={msg.text} />
+              <RichText text={reveal.text} />
             ) : (
               msg.text
             )}
@@ -1167,7 +1182,7 @@ export function MessageBubble({
           <NuriText secondary style={styles.postCardEyebrow}>{t("AI 检索摘要 · 非完整视频摘要")}</NuriText>
           <View style={styles.postCardCta}><NuriText style={styles.postCardCtaText}>{t("查看摘要与来源")}</NuriText><NuriIcon name="arrowRight" /></View>
         </Pressable> : null}
-        {isAI && actionsVisible && actionsEnabled && msg.text && !post && !video ? (
+        {isAI && actionsVisible && actionsEnabled && reveal.complete && msg.text && !post && !video ? (
           <View style={styles.responseActions} testID={`chat-response-actions-${msg.id}`}>
             <Pressable
               onPress={() => onCopy?.(msg)}
