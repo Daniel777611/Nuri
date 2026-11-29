@@ -26,6 +26,8 @@ import { LinearGradient } from "expo-linear-gradient";
 import { Ionicons } from "@expo/vector-icons";
 import { useFocusEffect, useRouter } from "expo-router";
 import { useIsFocused } from "@react-navigation/native";
+import { guestLocale, guestWebEnabled, readGuestChat } from "@/src/guestChat";
+import { guestHistoryCopy } from "@/src/guestHistoryCopy";
 
 import {
   api,
@@ -88,6 +90,10 @@ export default function Home() {
   const insets = useSafeAreaInsets();
   const isHomeFocused = useIsFocused();
   const { width: viewportWidth } = useWindowDimensions();
+  const [hasGuestHistory, setHasGuestHistory] = useState(false);
+  useFocusEffect(useCallback(() => {
+    if (Platform.OS === "web" && guestWebEnabled) setHasGuestHistory(readGuestChat().messages.length > 0);
+  }, [setHasGuestHistory]));
   // Keep the same content geometry as the 402px Figma phone frame. On a real
   // phone the frame shrinks with the viewport; on desktop it remains centered.
   const phoneWidth = Math.min(viewportWidth, FIGMA_FRAME_WIDTH);
@@ -436,6 +442,10 @@ export default function Home() {
       <NuriAvatar /><FinalText size={20} secondary style={{lineHeight:28,fontWeight:"500",flex:1}}>{en?`Welcome, ${nickname}!`:t("欢迎，{nickname}！",{nickname})}</FinalText>
       <CurrentUserAvatarAction path="/" displayName={nickname} photoURL={avatarUrl} testID="home-settings" />
     </View>
+    {hasGuestHistory ? <Pressable accessibilityRole="button" onPress={() => router.push("/guest-history")} testID="home-guest-history"
+      style={{ alignSelf: "center", paddingHorizontal: 18, paddingVertical: 12, borderRadius: 22, backgroundColor: "#f6e0dc" }}>
+      <NuriText>{guestHistoryCopy[guestLocale(locale)].entry}</NuriText>
+    </Pressable> : null}
     <NuriKeyboardFrame>
       <View style={{flex:1,minHeight:0}} >
         <View style={{height:156}}>

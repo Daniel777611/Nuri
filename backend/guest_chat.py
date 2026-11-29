@@ -11,7 +11,7 @@ import secrets
 import time
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
@@ -53,6 +53,16 @@ class GuestTurn(BaseModel):
     age_months: int | None = Field(default=None, ge=0, le=216)
     history: list[Turn] = Field(default_factory=list, max_length=8)
     text: str = Field(min_length=1, max_length=600)
+
+
+class ArchiveMessage(Turn):
+    text: str = Field(min_length=1, max_length=2_000)
+
+
+class GuestArchive(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    consent_version: Literal[1]
+    messages: list[ArchiveMessage] = Field(min_length=1, max_length=60)
 
 
 def _digest(secret: str, key: str) -> str:
@@ -101,14 +111,19 @@ def _scheme(request: Request) -> str:
     return "https" if os.getenv("VERCEL") == "1" else request.url.scheme
 
 
-async def _read_turn(request: Request) -> GuestTurn:
+async def _read_json(request: Request, limit: int) -> bytearray:
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
         raise HTTPException(415, "json_required")
     raw = bytearray()
     async for chunk in request.stream():
-        if len(raw) + len(chunk) > MAX_BODY:
+        if len(raw) + len(chunk) > limit:
             raise HTTPException(413, "message_too_long")
         raw.extend(chunk)
+    return raw
+
+
+async def _read_turn(request: Request) -> GuestTurn:
+    raw = await _read_json(request, MAX_BODY)
     try:
         turn = GuestTurn.model_validate_json(raw)
         if not turn.text.strip():
@@ -183,3 +198,75 @@ async def guest_chat(request: Request) -> JSONResponse:
         result.set_cookie(COOKIE_NAME, cookie, max_age=COOKIE_AGE, httponly=True,
                           secure=_scheme(request) == "https", samesite="strict", path="/api/guest")
     return result
+
+
+def make_history_router(require_user):
+    """Importer data is ordinary user-owned history, never an AI or profile write."""
+    routes = APIRouter(prefix="/api/guest/history")
+
+    def database():
+        client = runtime.get_supabase()
+        if not client:
+            raise HTTPException(503, "guest_history_unavailable")
+        return client
+
+    @routes.get("")
+    async def list_archives(uid: str = Depends(require_user)):
+        try:
+            result = await run_in_threadpool(
+                lambda: database().table("guest_chat_imports").select("digest,created_at,messages")
+                .eq("user_id", uid).order("created_at", desc=True).limit(5).execute()
+            )
+        except Exception as exc:
+            log.warning("guest history unavailable: %s", type(exc).__name__)
+            raise HTTPException(503, "guest_history_unavailable") from None
+        return JSONResponse({"archives": result.data or []}, headers={"Cache-Control": "no-store"})
+
+    @routes.post("")
+    async def save_archive(request: Request, uid: str = Depends(require_user)):
+        if os.getenv("NURI_WEB_GUEST_CHAT_ENABLED") != "1":
+            raise HTTPException(404, "guest_disabled")
+        if not _same_origin(request):
+            raise HTTPException(403, "guest_origin")
+        raw = await _read_json(request, 180_000)
+        try:
+            archive = GuestArchive.model_validate_json(raw)
+            messages = [item.model_dump() for item in archive.messages]
+            if any(not item["text"].strip() for item in messages):
+                raise ValueError("blank message")
+            canonical = json.dumps(messages, ensure_ascii=False, separators=(",", ":")).encode()
+        except (ValidationError, ValueError):
+            raise HTTPException(422, "invalid_guest_history") from None
+        if len(canonical) > 156_000:
+            raise HTTPException(413, "message_too_long")
+        try:
+            result = await run_in_threadpool(lambda: database().rpc("archive_guest_chat", {
+                "p_user_id": uid, "p_digest": hashlib.sha256(canonical).hexdigest(), "p_messages": messages,
+            }).execute())
+        except Exception as exc:
+            log.warning("guest history import unavailable: %s", type(exc).__name__)
+            raise HTTPException(503, "guest_history_unavailable") from None
+        status = result.data
+        if status in ("saved", "exists"):
+            return JSONResponse({"imported": True}, headers={"Cache-Control": "no-store"})
+        if status == "full":
+            raise HTTPException(409, "guest_history_full")
+        if status == "invalid":
+            raise HTTPException(422, "invalid_guest_history")
+        raise HTTPException(503, "guest_history_unavailable")
+
+    @routes.delete("/{digest}")
+    async def delete_archive(digest: str, request: Request, uid: str = Depends(require_user)):
+        if not _same_origin(request):
+            raise HTTPException(403, "guest_origin")
+        if not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise HTTPException(404, "guest_history_missing")
+        try:
+            await run_in_threadpool(lambda: database().table("guest_chat_imports").delete()
+                                    .eq("user_id", uid).eq("digest", digest).execute())
+        except Exception as exc:
+            log.warning("guest history delete unavailable: %s", type(exc).__name__)
+            raise HTTPException(503, "guest_history_unavailable") from None
+        return JSONResponse({"deleted": True}, headers={"Cache-Control": "no-store"})
+
+    return routes

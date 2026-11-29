@@ -2,7 +2,7 @@ import json
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient
 
 from backend import guest_chat
@@ -101,3 +101,58 @@ async def test_provider_request_has_no_retry_or_stored_response_and_caps_output(
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
+
+
+def test_import_requires_current_account_and_explicit_chat_only_payload(monkeypatch):
+    monkeypatch.delenv("VERCEL", raising=False)
+    monkeypatch.setenv("NURI_WEB_GUEST_CHAT_ENABLED", "1")
+    answer = AsyncMock()
+    database = Mock()
+    database.rpc.return_value.execute.return_value.data = "saved"
+    monkeypatch.setattr(guest_chat.runtime, "get_supabase", lambda: database)
+    monkeypatch.setattr(guest_chat, "_answer", answer)
+
+    def authorized_account(authorization: str = Header("")):
+        if authorization != "Bearer local-fixture":
+            raise HTTPException(401, "sign_in_required")
+        return "fixture-account"
+
+    app = FastAPI()
+    app.include_router(guest_chat.make_history_router(authorized_account))
+    body = {"consent_version": 1, "messages": [{"role": "user", "text": "How can we choose books?"}]}
+    auth = {**ORIGIN, "authorization": "Bearer local-fixture"}
+    with TestClient(app, base_url=ORIGIN["origin"]) as client:
+        assert client.post("/api/guest/history", json=body, headers=ORIGIN).status_code == 401
+        assert client.post("/api/guest/history", json=body, headers={**auth, "origin": "https://elsewhere.test"}).status_code == 403
+        assert client.post("/api/guest/history", json={**body, "age_months": 20}, headers=auth).status_code == 422
+        assert client.post("/api/guest/history", json={**body, "user_id": "other-account"}, headers=auth).status_code == 422
+        database.rpc.assert_not_called()
+        assert client.post("/api/guest/history", json=body, headers=auth).json() == {"imported": True}
+        rpc_args = database.rpc.call_args.args
+        assert rpc_args[0] == "archive_guest_chat"
+        assert rpc_args[1]["p_user_id"] == "fixture-account"
+        assert rpc_args[1]["p_messages"] == body["messages"]
+        database.rpc.return_value.execute.return_value.data = "exists"
+        assert client.post("/api/guest/history", json=body, headers=auth).json() == {"imported": True}
+        assert database.rpc.call_args.args == rpc_args
+    answer.assert_not_called()
+
+
+def test_saved_guest_history_is_always_scoped_to_authenticated_account(monkeypatch):
+    database = Mock()
+    query = database.table.return_value
+    query.select.return_value.eq.return_value.order.return_value.limit.return_value.execute.return_value.data = []
+    monkeypatch.setattr(guest_chat.runtime, "get_supabase", lambda: database)
+    monkeypatch.delenv("VERCEL", raising=False)
+    app = FastAPI()
+    app.include_router(guest_chat.make_history_router(lambda: "owner"))
+    digest = "b" * 64
+    with TestClient(app, base_url=ORIGIN["origin"]) as client:
+        listed = client.get("/api/guest/history")
+        assert listed.json() == {"archives": []}
+        assert listed.headers["cache-control"] == "no-store"
+        query.select.return_value.eq.assert_called_once_with("user_id", "owner")
+        removed = client.delete(f"/api/guest/history/{digest}", headers=ORIGIN)
+        assert removed.json() == {"deleted": True}
+        query.delete.return_value.eq.assert_called_once_with("user_id", "owner")
+        query.delete.return_value.eq.return_value.eq.assert_called_once_with("digest", digest)

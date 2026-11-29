@@ -6308,6 +6308,7 @@ async def update_privacy(body: PrivacySettings, uid: str = Depends(_req_uid)):
     return settings
 
 _PRIVACY_WIPE_USER_TABLES = (
+    "guest_chat_imports",
     # Removing the session first cascades through chat_messages and all
     # normalized inputs linked to that conversation, including chat photos.
     "chat_sessions",
@@ -7143,6 +7144,7 @@ async def internal_push_test_accounts(authorization: Optional[str] = Header(defa
 # ── Mount /api router ─────────────────────────────────────────────────────────
 app.include_router(api)
 app.include_router(guest_chat.router)
+app.include_router(guest_chat.make_history_router(_req_uid))
 app.include_router(community.build_router(_req_uid))
 
 # ── Legacy RAG routes: static & health ─────────────────────────────────────────
