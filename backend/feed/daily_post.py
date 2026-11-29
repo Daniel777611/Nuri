@@ -1540,13 +1540,6 @@ async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[
     store = DailyPostStore(sb)
 
     try:
-        profile, children = await family_store.load_profile(user_id)
-    except Exception:
-        return {**base, "state": "unavailable"}
-    nickname = str(profile.get("nickname") or "").strip()
-    audience = "mom" if profile.get("parent_role") == "mom" else "parent"
-
-    try:
         row = await anyio.to_thread.run_sync(lambda: store.load(user_id, day))
     except Exception as exc:
         if _table_missing(exc):
@@ -1555,6 +1548,12 @@ async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[
 
     pulled = bool(row and is_blocked(row.get("source_url") or (row.get("card") or {}).get("source_url") or ""))
     if row and row.get("status") == "ready" and row.get("card") and not pulled:
+        try:
+            profile = await family_store.load_parent_profile(user_id)
+        except family_store.ProfileStorageUnavailable:
+            return {**base, "state": "unavailable"}
+        nickname = str(profile.get("nickname") or "").strip()
+        audience = "mom" if profile.get("parent_role") == "mom" else "parent"
         row = await ensure_locale(user_id, row, locale, translate=True)
         return {**base, "state": "ready", "card": public_card(row, audience=audience, nickname=nickname, locale=locale)}
 
@@ -1563,6 +1562,13 @@ async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[
         if wait is not None:
             state = "pending" if row.get("status") == "pending" else "empty"
             return {**base, "state": state, "retry_after_s": 5 if state == "pending" else wait}
+    try:
+        profile, children = await family_store.load_profile(user_id)
+    except Exception:
+        return {**base, "state": "unavailable"}
+    nickname = str(profile.get("nickname") or "").strip()
+    audience = "mom" if profile.get("parent_role") == "mom" else "parent"
+
     try:
         if row:
             claimed = await anyio.to_thread.run_sync(lambda: store.claim_existing(row, now))
@@ -1630,7 +1636,7 @@ async def get_card(user_id: str, row_id: str, locale: Optional[str] = None, *, t
     if is_blocked(row.get("source_url") or row["card"].get("source_url") or ""):
         return None
     try:
-        profile, _children = await family_store.load_profile(user_id)
+        profile = await family_store.load_parent_profile(user_id)
     except Exception:
         profile = {}
     audience = "mom" if profile.get("parent_role") == "mom" else "parent"

@@ -491,8 +491,11 @@ def world(monkeypatch):
     monkeypatch.setattr(runtime, "get_supabase", lambda: db)
     monkeypatch.setattr(dp, "enabled", lambda: True)
 
-    async def fake_profile(_uid):
-        return {"nickname": "Momo", "parent_role": "mom", "top_concerns": ["food"]}, [
+    async def fake_parent(_uid):
+        return {"nickname": "Momo", "parent_role": "mom", "top_concerns": ["food"]}
+
+    async def fake_profile(uid):
+        return await fake_parent(uid), [
             {"nickname": "小满", "birth_date": "2025-03-05"}
         ]
 
@@ -516,6 +519,7 @@ def world(monkeypatch):
         return dp.validate_pick(_pick(), candidates)
 
     monkeypatch.setattr(family_store, "load_profile", fake_profile)
+    monkeypatch.setattr(family_store, "load_parent_profile", fake_parent)
     monkeypatch.setattr(feed_signals, "load_recent_main_chat", fake_chat)
     monkeypatch.setattr(dp, "conversation_plan", fake_conversation_plan)
     monkeypatch.setattr(dp, "find_candidates", fake_find)

@@ -33,6 +33,7 @@ Table of contents (search for the "── name ──" marker to jump to a secti
 """
 
 import asyncio, hmac, io, json, logging, os, secrets, time, uuid, hashlib, random, re
+from base64 import urlsafe_b64decode, urlsafe_b64encode
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta, date, time as dt_time
 from typing import List, Literal, NamedTuple, Optional, Sequence, get_args
@@ -3961,6 +3962,7 @@ async def _memory_recovery_message(
     uid: str,
     session: dict,
     visible_messages: list[dict],
+    verify_full_history: bool = False,
 ) -> Optional[dict]:
     """Build a transparent recovery card when only memory summaries survived.
 
@@ -3974,6 +3976,13 @@ async def _memory_recovery_message(
 
     if any(message.get("role") == "user" for message in visible_messages):
         return None
+    if verify_full_history:
+        parent_message = await anyio.to_thread.run_sync(
+            lambda: sb.table("chat_messages").select("id")
+            .eq("session_id", session["id"]).eq("role", "user").limit(1).execute()
+        )
+        if parent_message.data:
+            return None
 
     result = await anyio.to_thread.run_sync(
         lambda: sb.table("user_memories")
@@ -3992,6 +4001,17 @@ async def _memory_recovery_message(
         for message in visible_messages
         if message.get("id")
     }
+    if verify_full_history:
+        source_ids = {
+            str(row["source_id"]) for row in (result.data or [])
+            if row.get("source_id") and str(row["source_id"]) not in current_message_ids
+        }
+        if source_ids:
+            surviving = await anyio.to_thread.run_sync(
+                lambda: sb.table("chat_messages").select("id")
+                .eq("session_id", session["id"]).in_("id", sorted(source_ids)).execute()
+            )
+            current_message_ids.update(str(row["id"]) for row in (surviving.data or []))
     orphan_rows = [
         row
         for row in (result.data or [])
@@ -4714,6 +4734,54 @@ async def delete_session(session_id: str, uid: str = Depends(_req_uid)):
 # its *latest* messages from the screen.
 CHAT_HISTORY_MAX_ROWS = 1000
 CHAT_HISTORY_PAGE_MAX = 200
+# Leave headroom under the function response ceiling for the wrapper,
+# annotations and the optional recovery card. A row always travels whole.
+CHAT_HISTORY_PAGE_BYTES = 3_800_000
+
+
+def _encode_history_cursor(row: dict) -> str:
+    values = json.dumps([str(row["created_at"]), str(row["id"])], separators=(",", ":"))
+    return urlsafe_b64encode(values.encode()).decode().rstrip("=")
+
+
+def _decode_history_cursor(cursor: str) -> tuple[str, str]:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,512}", cursor):
+        raise HTTPException(422, "Invalid chat history cursor")
+    try:
+        data = json.loads(urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+        created_at, message_id = data
+        if (not isinstance(data, list) or not isinstance(created_at, str)
+                or not isinstance(message_id, str) or not 1 <= len(message_id) <= 128
+                or any(ord(character) < 32 for character in message_id)):
+            raise ValueError
+        timestamp = core_temporal.parse_created_at(created_at)
+        if timestamp is None:
+            raise ValueError
+    except (ValueError, TypeError, OverflowError, UnicodeError):
+        raise HTTPException(422, "Invalid chat history cursor") from None
+    # Quote the values for PostgREST's logical filter grammar.
+    return json.dumps(timestamp.isoformat()), json.dumps(message_id, ensure_ascii=False)
+
+
+def _sized_chat_history_page(rows: list[dict]) -> tuple[list[dict], int]:
+    page: list[dict] = []
+    consumed = 0
+    total = 0
+    for row in rows:
+        message = _public_chat_message(row)
+        if message is not None:
+            try:
+                message = _chat_user_message_for_client(message)
+            except core_image_input.InvalidChatImage:
+                message["image_base64"] = None
+            # Serialize once for the exact byte budget, including photo batches.
+            size = len(json.dumps(message, ensure_ascii=False, default=str).encode("utf-8"))
+            if page and total + size > CHAT_HISTORY_PAGE_BYTES:
+                break
+            total += size
+            page.append(message)
+        consumed += 1
+    return list(reversed(page)), consumed
 
 
 @api.get("/chat/sessions/{session_id}/messages")
@@ -4722,33 +4790,54 @@ async def get_messages(
     uid: str = Depends(_req_uid),
     limit: Optional[int] = None,
     before: Optional[str] = None,
+    page_size: Optional[int] = None,
+    history_cursor: Optional[str] = None,
 ):
     """Return the transcript oldest-to-newest.
 
     Without ``limit`` this is the legacy shape (a bare list, newest 1000 rows).
     With ``limit`` it is one page — the newest ``limit`` rows older than
     ``before`` (a ``created_at``) — as ``{"messages": [...], "has_more": bool}``.
+    The current client opts in with ``page_size`` and follows the opaque
+    ``next_cursor``. Stable keys preserve equal timestamps and byte bounds
+    move older media to a subsequent page instead of removing it.
     """
     sb = _require_chat_storage()
     session = await _load_owned_session(session_id, uid, sb)
-    paged = limit is not None
-    page_size = max(1, min(int(limit), CHAT_HISTORY_PAGE_MAX)) if paged else CHAT_HISTORY_MAX_ROWS
+    keyset = page_size is not None
+    paged = keyset or limit is not None
+    row_limit = max(1, min(int(page_size if keyset else limit), CHAT_HISTORY_PAGE_MAX)) if paged else CHAT_HISTORY_MAX_ROWS
+    if history_cursor is not None and not keyset:
+        raise HTTPException(422, "Chat history cursor requires page_size")
+    history_key = _decode_history_cursor(history_cursor) if history_cursor is not None else None
 
     def _read_page():
         query = sb.table("chat_messages").select("*").eq("session_id", session_id)
-        if before:
+        if history_key is not None:
+            stamp, message_id = history_key
+            query = query.or_(f"created_at.lt.{stamp},and(created_at.eq.{stamp},id.lt.{message_id})")
+        elif before and not keyset:
             query = query.lt("created_at", before)
         # One extra row tells whether anything older is left.
-        return query.order("created_at", desc=True).limit(page_size + 1).execute()
+        query = query.order("created_at", desc=True)
+        if keyset:
+            query = query.order("id", desc=True)
+        return query.limit(row_limit + 1).execute()
 
+    next_cursor = None
     try:
         res = await anyio.to_thread.run_sync(_read_page)
         raw_rows = list(res.data or [])
-        has_more = len(raw_rows) > page_size
-        raw_rows = list(reversed(raw_rows[:page_size]))
-        visible_messages = _bound_chat_history_images(
-            _visible_chat_messages(raw_rows)
-        )
+        if keyset:
+            visible_messages, consumed = _sized_chat_history_page(raw_rows[:row_limit])
+            has_more = len(raw_rows) > consumed
+            if has_more:
+                next_cursor = _encode_history_cursor(raw_rows[consumed - 1])
+        else:
+            has_more = len(raw_rows) > row_limit
+            visible_messages = _bound_chat_history_images(
+                _visible_chat_messages(list(reversed(raw_rows[:row_limit])))
+            )
     except Exception as e:
         _raise_chat_storage_error("message history load", e)
 
@@ -4795,14 +4884,20 @@ async def get_messages(
     # turn successfully loaded, durable chat_messages into an empty screen.
     # Keep the primary transcript available and log the augmentation failure
     # without exposing account identifiers or memory contents. It is about the
-    # whole conversation, so it only rides on a page that holds all of it.
+    # whole conversation. A partial first page verifies the rest of the
+    # conversation only when its visible messages have no parent turn.
     try:
-        recovery = None if (before or has_more) else await _memory_recovery_message(
-            sb,
-            uid=uid,
-            session=session,
-            visible_messages=visible_messages,
-        )
+        if keyset and history_cursor is None:
+            recovery = await _memory_recovery_message(
+                sb, uid=uid, session=session, visible_messages=visible_messages,
+                verify_full_history=has_more,
+            )
+        elif not keyset and not before and not has_more:
+            recovery = await _memory_recovery_message(
+                sb, uid=uid, session=session, visible_messages=visible_messages,
+            )
+        else:
+            recovery = None
     except Exception as exc:
         logger.warning(
             "chat_memory_recovery_context_failed",
@@ -4819,6 +4914,8 @@ async def get_messages(
         )
         recovery = None
     messages = ([recovery] if recovery else []) + visible_messages
+    if keyset:
+        return {"messages": messages, "next_cursor": next_cursor}
     if paged:
         return {"messages": messages, "has_more": has_more}
     return messages
