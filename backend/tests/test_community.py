@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
+from collections import OrderedDict
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -586,6 +588,121 @@ def test_reply_visibility_and_comment_threads(env):
         "action": "close", "confirmed": True, "client_request_id": "close-0002", "items": [{"question_id": qid}]}))
     err(env.call("u_ann", "POST", ben_thread, json={"body": "再问", "client_message_id": "cm-b-0003"}),
         409, "QUESTION_CLOSED")
+
+
+@pytest.fixture
+def bottle_translation(env, monkeypatch):
+    monkeypatch.setattr(runtime, "alpha_features_available", lambda: True)
+    monkeypatch.setattr(community, "AI_MATCHING", False)
+    monkeypatch.setattr(community, "AI_MODEL", "gpt-5-mini")
+    monkeypatch.setattr(community, "_bottle_translation_cache", OrderedDict())
+    for uid in ("u_ann", "u_ben", "u_cat"):
+        make_profile(env, uid)
+    question_id = ok(ask(env, "u_ann"), 201)["question"]["question_id"]
+
+    def reply(uid, text):
+        delivery_id = _delivery(env, uid)[0]["delivery_id"]
+        return ok(env.call(uid, "POST", f"/question-deliveries/{delivery_id}/responses", json={
+            "body": text, "language": "zh-CN", "client_request_id": f"translation-fixture-{uid}",
+        }), 201)["reply"]["reply_id"]
+
+    def translate(uid, ids, **overrides):
+        return env.call(uid, "POST", f"/questions/{question_id}/reply-translations", json={
+            "item_ids": ids, "target_language": "zh-CN",
+            "ai_consent_version": community.NURI_AI_CONSENT_VERSION, **overrides,
+        })
+
+    return SimpleNamespace(question_id=question_id, reply=reply, translate=translate)
+
+
+def test_translate_bottle_replies_uses_reader_target_keeps_original_and_checks_visibility(
+    env, bottle_translation, monkeypatch,
+):
+    bottle = bottle_translation
+    english = "We prepared a few portions ahead."
+    chinese = "我们每天准备一点。"
+    ben = bottle.reply("u_ben", english)
+    cat = bottle.reply("u_cat", chinese)
+    calls = []
+
+    async def complete(site, uid, system, text, **options):
+        assert site == "community.translate_bottle_replies"
+        assert options["response_format"]["type"] == "json_schema"
+        assert options["reasoning_effort"] == "minimal"
+        assert options["store"] is False
+        texts = json.loads(text)
+        calls.append((uid, texts))
+        translations = {
+            "Simplified Chinese": {english: "我们提前准备了几份。", chinese: None},
+            "Traditional Chinese": {english: "我們提前準備了幾份。", chinese: "我們每天準備一點。"},
+        }
+        language = next(language for language in translations if language in system)
+        return json.dumps({"texts": [translations[language][entry] for entry in texts]})
+
+    monkeypatch.setattr(community, "_complete", complete)
+    owner = bottle.translate("u_ann", [ben, cat, ben])
+    assert owner.headers["Cache-Control"] == "private, no-store"
+    assert ok(owner) == {"target_language": "zh-CN", "translations": {ben: "我们提前准备了几份。"}}
+    assert len(calls) == 1 and set(calls[0][1]) == {english, chinese}
+    assert ok(bottle.translate("u_ann", [cat, ben])) == owner.json()
+    assert len(calls) == 1
+    traditional = ok(bottle.translate("u_ann", [ben, cat], target_language="zh-TW"))
+    assert traditional["translations"] == {ben: "我們提前準備了幾份。", cat: "我們每天準備一點。"}
+
+    replies = ok(env.call("u_ann", "GET", f"/questions/{bottle.question_id}/replies"))["items"]
+    assert {item["reply_id"]: item["body"] for item in replies} == {ben: english, cat: chinese}
+    assert ok(bottle.translate("u_ben", [ben, cat]))["translations"] == {ben: "我们提前准备了几份。"}
+    assert calls[-1] == ("u_ben", [english])
+    err(bottle.translate("u_eve", [ben]), 404, "NOT_FOUND_OR_NOT_ACCESSIBLE")
+    err(bottle.translate("u_ann", [ben], ai_consent_version="old"), 403, "CONSENT_REQUIRED")
+    err(bottle.translate("u_ann", [ben] * 9), 422, "VALIDATION_FAILED")
+    err(bottle.translate("u_ann", [ben], target_language="xx"), 422, "VALIDATION_FAILED")
+    assert len(calls) == 3
+
+    ok(env.call("u_ann", "PATCH", "/preferences", json={"auto_translate_messages": False, "expected_version": 0}))
+    assert ok(bottle.translate("u_ann", [ben]))["translations"] == {}
+    assert len(calls) == 3
+    monkeypatch.setattr(runtime, "alpha_features_available", lambda: False)
+    err(bottle.translate("u_ann", [ben]), 404, "NOT_FOUND_OR_NOT_ACCESSIBLE")
+
+
+def test_translate_bottle_comment_scopes_and_retries_provider_error(env, bottle_translation, monkeypatch):
+    bottle = bottle_translation
+    ben = bottle.reply("u_ben", "We tried a routine.")
+    cat = bottle.reply("u_cat", "我们试过。")
+    spanish = "¿Cuándo lo preparaste?"
+    french = "Merci pour votre conseil."
+
+    def post_comment(thread_id, body):
+        return ok(env.call("u_ann", "POST", f"/questions/{bottle.question_id}/reply-threads/{thread_id}/comments",
+                           json={"body": body, "client_message_id": f"comment-{thread_id}"}), 201)["comment"]["comment_id"]
+
+    nested = post_comment(ben, spanish)
+    all_thread = post_comment("all", french)
+    calls = []
+
+    async def complete(_site, _uid, system, text, **_options):
+        assert "English" in system
+        texts = json.loads(text)
+        calls.append(texts)
+        if len(calls) == 1:
+            return '{"texts":[]}'
+        translations = {spanish: "When did you prepare it?", french: "Thank you for your advice."}
+        return json.dumps({"texts": [translations[entry] for entry in texts]})
+
+    monkeypatch.setattr(community, "_complete", complete)
+    err(bottle.translate("u_cat", [nested], thread_id=ben, target_language="en"), 404, "NOT_FOUND_OR_NOT_ACCESSIBLE")
+    assert ok(bottle.translate("u_cat", [nested], thread_id=cat, target_language="en"))["translations"] == {}
+    assert calls == []
+    err(bottle.translate("u_ben", [nested, all_thread], thread_id=ben, target_language="en"),
+        503, "STORAGE_OR_SERVICE_UNAVAILABLE")
+    original = ok(env.call("u_ben", "GET", f"/questions/{bottle.question_id}/reply-threads/{ben}/comments"))
+    assert original["items"][0]["body"] == spanish
+    translated = ok(bottle.translate("u_ben", [nested, all_thread], thread_id=ben, target_language="en"))
+    assert translated["translations"] == {nested: "When did you prepare it?"}
+    translated = ok(bottle.translate("u_ben", [nested, all_thread], thread_id="all", target_language="en"))
+    assert translated["translations"] == {all_thread: "Thank you for your advice."}
+    assert calls == [[spanish], [spanish], [french]]
 
 
 # ── P15–P19 Relationships ────────────────────────────────────────────────────

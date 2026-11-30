@@ -47,6 +47,7 @@
 | P12 RESPONSE | POST /question-deliveries/{delivery_id}/responses | `body, language, anonymous, expected_version, client_request_id`；每条投递只能回答一次 |
 | P13 REPLIES_READ | GET /questions/{id}/replies | 提问者看到全部回复，回答者只看到自己的；附带 `all_thread` |
 | P14 COMMENTS | GET/POST /questions/{id}/reply-threads/{thread_id}/comments | `thread_id=all` 或 reply_id；POST 需 `body, language, client_message_id` |
+| Alpha 漂流瓶回复翻译 | POST /questions/{id}/reply-translations | `target_language, ai_consent_version, item_ids[≤8], thread_id?`；传 `thread_id` 时翻译该线程中可见的评论，否则翻译可见的主回复；返回 `{target_language, translations: {id:译文}}`，同语言条目不返回译文 |
 | P15 INVITATIONS | GET /invitations（`direction=received\|sent`, `state`）；POST /invitations `{target_parent_id, client_request_id}` | 发出后只是 pending；双方互发会合并成一个联系 |
 | P16 INVITATION_DECISION | POST /invitations/{id}/decisions `{decision: accept\|decline, expected_version, client_request_id}` | 只有接收者能处理 |
 | P17 RELATION_LIST | GET /me/contacts | `q` 按显示名搜索；返回 relationship_id、conversation_id |
@@ -93,7 +94,7 @@
 - **D09 关系**：只有建立联系后才能聊天；交叉邀请会合并；不能取消已发出的邀请（UI 没有这个功能）。
 - **D10 屏蔽**：屏蔽会断开联系、取消待处理邀请、锁定双方之间等待中的问题、撤回 AI。已有消息保留，但会话变为只读。对方看到的结果与“已断开”或“不存在”一样。
 - **D11/D12 AI 授权**：按用途分开（`conversation_notes` / `translation`）。告知版本是 `COMMUNITY_AI_NOTICE_VERSION`。（会议 D12：所有内容都可以）双方同意后，授权覆盖整段对话，包括同意之前的消息（`effective_from_seq` 为 0）；告知文案和版本随之更新为 `2026-11-06.1`。撤回、屏蔽、断开都会让 epoch+1。目前没有实际的 AI 记录或整理任务。
-- **D13 润色、翻译、转写**：都要求客户端传入与 `NURI_AI_CONSENT_VERSION`（默认 `2026-10-01.1`，即 app 的 aiConsent 版本）一致的值。翻译对方的消息时，还需要该会话 `translation` 用途双方都已同意。
+- **D13 润色、翻译、转写**：都要求客户端传入与 `NURI_AI_CONSENT_VERSION`（默认 `2026-10-01.1`，即 app 的 aiConsent 版本）一致的值。翻译对方的私聊消息时，还需要该会话 `translation` 用途双方都已同意。Alpha 漂流瓶回复翻译另遵循阅读者的自动翻译设置和原有回复可见范围，只向模型发送回复正文，原文可独立读取。
 - **D14 媒体（会议：语音是转写）**：语音只做转写：录音转成文字放进输入框，可编辑，不存音频，也不会自动发送。图片只接受 JPEG/PNG/WebP，每张 ≤2.5 MB（App 先压到最长边 1600），App 每条消息发一张，接口允许最多 9 张。暂不支持视频和音频消息。
 - **D15 通知**：写入 `notification_events`（type=chat，kind=`community_*`），按业务事件去重。家长关闭“家长消息通知”或屏蔽了对方时不推送。锁屏文案统一为不含内容的泛化提示。
 - **D16 分页**：见通用约定。
