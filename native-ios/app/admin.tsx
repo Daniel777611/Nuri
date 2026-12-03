@@ -26,7 +26,6 @@ const BACKEND = process.env.EXPO_PUBLIC_BACKEND_URL
   : "";
 
 // ── Admin password gate ───────────────────────────────────────────────────────
-const EXPECTED_KEY = process.env.EXPO_PUBLIC_ADMIN_KEY || "";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 type StyleRule = {
@@ -72,6 +71,7 @@ export default function AdminPage() {
   const [key, setKey] = useState("");
   const [authed, setAuthed] = useState(false);
   const [error, setError] = useState("");
+  const [gateLoading, setGateLoading] = useState(false);
 
   // NURI 规则文档（#fix 聊天指令自动写入，也支持在这里直接改）
   const [rules, setRules] = useState<StyleRule[]>([]);
@@ -104,29 +104,43 @@ export default function AdminPage() {
   // ── Auth persistence ──────────────────────────────────────────────────────
   useEffect(() => {
     if (Platform.OS === "web" && typeof window !== "undefined") {
-      const saved = localStorage.getItem("admin_key");
-      if (saved && (EXPECTED_KEY === "" || saved === EXPECTED_KEY)) {
-        setKey(saved);
-        setAuthed(true);
-      }
+      // Avoid embedding the admin secret in the public Expo bundle. Also
+      // remove the old persistent browser copy on first load.
+      localStorage.removeItem("admin_key");
+      const saved = sessionStorage.getItem("admin_key");
+      if (!saved) return;
+      fetch(`${BACKEND}/admin/session`, { headers: { "x-admin-key": saved } })
+        .then((res) => {
+          if (!res.ok) throw new Error("session expired");
+          setKey(saved);
+          setAuthed(true);
+        })
+        .catch(() => sessionStorage.removeItem("admin_key"));
     }
   }, []);
 
-  const login = () => {
-    if (EXPECTED_KEY && key !== EXPECTED_KEY) {
-      setError("密码错误");
-      return;
-    }
-    if (Platform.OS === "web" && typeof window !== "undefined") {
-      localStorage.setItem("admin_key", key);
-    }
+  const login = async () => {
+    if (!key || gateLoading) return;
+    setGateLoading(true);
     setError("");
-    setAuthed(true);
+    try {
+      const res = await fetch(`${BACKEND}/admin/session`, { headers: { "x-admin-key": key } });
+      if (!res.ok) throw new Error(res.status === 403 ? "管理员密码错误" : "验证服务暂不可用");
+      if (Platform.OS === "web" && typeof window !== "undefined") {
+        sessionStorage.setItem("admin_key", key);
+      }
+      setAuthed(true);
+    } catch (e: any) {
+      setError(String(e?.message || e));
+    } finally {
+      setGateLoading(false);
+    }
   };
 
   const logout = () => {
     if (Platform.OS === "web" && typeof window !== "undefined") {
       localStorage.removeItem("admin_key");
+      sessionStorage.removeItem("admin_key");
     }
     setAuthed(false);
     setKey("");
@@ -333,8 +347,8 @@ export default function AdminPage() {
             autoFocus
           />
           {error ? <Text style={styles.errorText}>{error}</Text> : null}
-          <Pressable style={styles.gateBtn} onPress={login}>
-            <Text style={styles.gateBtnText}>登录</Text>
+          <Pressable style={styles.gateBtn} onPress={login} disabled={gateLoading}>
+            <Text style={styles.gateBtnText}>{gateLoading ? "验证中…" : "登录"}</Text>
           </Pressable>
         </View>
       </SafeAreaView>

@@ -19,7 +19,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { api, apiErrorDetail, auth, isAuthError } from "@/src/api";
 import { savePendingVerification } from "@/src/authFlow";
 import { useT, translate } from "@/src/i18n";
-import { safeNotificationRoute } from "@/src/nativePushRuntime";
+import { safeNotificationReturnRoute } from "@/src/nativePushRuntime";
 import { colors, radius, spacing, type } from "@/src/theme";
 import GoogleSignInButton from "@/src/components/GoogleSignInButton";
 
@@ -27,8 +27,7 @@ export default function Login() {
   const { generation, capture, current, isMounted } = useAccountScope();
   const router = useRouter();
   const { returnTo } = useLocalSearchParams<{ returnTo?: string | string[] }>();
-  const notificationReturn = safeNotificationRoute(returnTo);
-  const safeReturnTo = notificationReturn && /^\/notifications\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(notificationReturn) ? notificationReturn : null;
+  const safeReturnTo = safeNotificationReturnRoute(returnTo);
   const headerHeight = useHeaderHeight();
   const { t, locale, setLocale } = useT();
   const [email, setEmail] = useState("");

@@ -1,0 +1,203 @@
+// Run after `npx expo export --platform web`: node --test scripts/test-admin-usage-web.mjs
+// Optional NURI_ADMIN_TEST_SCREENSHOTS is a directory for synthetic evidence images.
+import assert from 'node:assert/strict';
+import { mkdir, readdir, readFile, stat } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { extname, resolve, sep } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { chromium, expect } from '@playwright/test';
+
+const dist = process.env.NURI_ADMIN_TEST_DIST || fileURLToPath(new URL('../dist/', import.meta.url));
+const key = 'synthetic-admin-key';
+const day = '2026-12-01';
+const previousDay = '2026-11-30';
+const timestamp = (date) => `${date}T16:00:00Z`;
+const person = (n, date = day) => ({
+  id: `fixture-${n}`, email: `fixture-${n}@example.invalid`, nickname: `Fixture ${n}`,
+  created_at: timestamp(date), verified: n % 2 === 1,
+});
+const push = (id, category, date, delivery_status, title, opened_at = null) => ({
+  id, user_id: 'fixture-1', user: 'Fixture 1', email: 'fixture-1@example.invalid',
+  category, title, body: `${title} synthetic body.`, scheduled_at: timestamp(date),
+  sent_at: ['accepted', 'partial'].includes(delivery_status) ? timestamp(date) : null,
+  opened_at, open_source: opened_at ? 'system_push' : null,
+  system_push_opened_at: opened_at,
+  status: delivery_status === 'rejected' ? 'failed' : 'sent',
+  delivery_status, platforms: delivery_status === 'rejected' ? [] : [id === 'video' ? 'fcm' : 'apns'],
+});
+
+function overview(params) {
+  const count = Number(params.get('days'));
+  const days = Array.from({ length: count }, (_, i) =>
+    new Date(Date.parse(day) - (count - 1 - i) * 86_400_000).toISOString().slice(0, 10));
+  return {
+    tz: params.get('tz'), days, tracking_since: timestamp(previousDay),
+    visits_available: true, truncated: [],
+    testers: { total: 22, unverified: 10, internal: 0, active_today: 1, chatted_today: 0, active_in_window: 1, new_in_window: 22 },
+    daily: days.map((d) => ({ day: d, active_users: Number(d === day), chatting_users: 0,
+      turns: 0, online_seconds: 0, visits: 0, new_users: d === day ? 11 : Number(d === previousDay) })),
+    hours: { turns: Array(24).fill(0), visits: Array(24).fill(0) },
+    users: [{ ...person(1), is_internal: false, days_active: 1, days_chatted: 0, turns: 0,
+      online_seconds: 0, visits: 0, last_seen_at: null,
+      by_day: { [day]: { turns: 0, online_seconds: 0, visits: 0, first_seen: null, last_seen: null,
+        features: { daily_article: { open: 2, source_click: 1 }, daily_video: { screen_view: 3 }, nearby_activity: { open: 1 }, community: { chat_start: 1 } } } } }],
+    registrations: [
+      { day, users: Array.from({ length: 21 }, (_, i) => person(i + 1)) },
+      { day: previousDay, users: [person(22, previousDay)] },
+    ],
+    feature_tracking_since: timestamp(previousDay),
+    pushes_available: true,
+    push_tracking_since: timestamp(day),
+    pushes: [
+      push('article', 'article', day, 'accepted', 'Fixture article', timestamp(day)),
+      push('video', 'youtube_video', day, 'partial', 'Fixture video'),
+      push('nearby', 'nearby_activity', previousDay, 'accepted', 'Fixture nearby activity'),
+      push('rejected', 'other', previousDay, 'rejected', 'Fixture rejected push'),
+    ],
+    topics: { categories: [], top: [], labelled_turns: 0, unlabelled_turns: 0 },
+  };
+}
+
+const mockResponses = {
+  '/admin/session': {}, '/admin/style-rules': { rules: [] }, '/admin/fix-reviewers': { reviewers: [] },
+  '/admin/quota': { config: { turns: { basic: 15, plus: 40 }, tokens_per_turn: 1000 }, enforced: false, overrides: [] },
+  '/admin/usage/quota': { current: null, incidents: [], truncated: [] },
+  '/admin/usage/costs': { configured: false },
+  '/admin/chat-feedback': { totals: { all: 0, like: 0, dislike: 0, training_eligible: 0 }, rows: [] },
+  '/admin/community-reports': { rows: [] },
+};
+const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.ttf': 'font/ttf', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
+
+async function serveFixture() {
+  await stat(resolve(dist, 'index.html'));
+  const failures = [];
+  const calls = [];
+  const server = createServer(async (request, response) => {
+    try {
+      const { pathname, searchParams } = new URL(request.url, 'http://127.0.0.1');
+      if (pathname.startsWith('/admin/')) {
+        calls.push({ pathname, params: Object.fromEntries(searchParams), key: request.headers['x-admin-key'] });
+        const result = pathname === '/admin/usage/overview' ? overview(searchParams) : mockResponses[pathname];
+        if (request.method !== 'GET' || !result) throw new Error(`Unexpected mock request: ${request.method} ${pathname}`);
+        const allowed = request.headers['x-admin-key'] === key;
+        response.writeHead(allowed ? 200 : 403, { 'content-type': 'application/json' });
+        response.end(JSON.stringify(allowed ? result : { detail: 'Invalid synthetic key' }));
+      } else {
+        const file = resolve(dist, `.${pathname === '/admin' ? '/index.html' : decodeURIComponent(pathname)}`);
+        if (!file.startsWith(`${resolve(dist)}${sep}`)) throw new Error(`Outside fixture paths: ${pathname}`);
+        const body = await readFile(file);
+        response.writeHead(200, { 'content-type': mime[extname(file)] ?? 'application/octet-stream' });
+        response.end(body);
+      }
+    } catch (error) {
+      failures.push(String(error));
+      response.writeHead(500).end('Synthetic fixture error');
+    }
+  });
+  await new Promise((done, reject) => server.listen(0, '127.0.0.1', done).once('error', reject));
+  return { origin: `http://127.0.0.1:${server.address().port}`, calls, failures, close: () => server.close() };
+}
+
+const viewports = { desktop: { width: 1440, height: 1000 }, phone: { width: 390, height: 844 } };
+
+for (const [name, viewport] of Object.entries(viewports)) {
+  test(`admin analytics with synthetic data at ${name} width`, { timeout: 45_000 }, async (t) => {
+    const fixture = await serveFixture();
+    t.after(() => fixture.close());
+    const browser = await chromium.launch({ channel: process.env.NURI_E2E_BROWSER_CHANNEL || 'chrome' });
+    t.after(() => browser.close());
+    const context = await browser.newContext({ viewport, timezoneId: 'America/Chicago', hasTouch: name === 'phone', serviceWorkers: 'block' });
+    const remote = [];
+    const fontDir = resolve(dist, 'assets/node_modules/@expo/vector-icons/build/vendor/react-native-vector-icons/Fonts');
+    const fontFiles = await readdir(fontDir);
+    await context.route('**/*', async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin === fixture.origin) return route.continue();
+      // Match Expo's web CDN alias to the identical asset bundled by the local export.
+      const font = url.origin === 'https://cdn.jsdelivr.net' &&
+        url.pathname.match(/^\/npm\/@expo\/vector-icons@[\d.]+\/build\/vendor\/react-native-vector-icons\/Fonts\/([\w]+)\.ttf$/)?.[1];
+      const file = font && fontFiles.find((name) => name.startsWith(`${font}.`) && name.endsWith('.ttf'));
+      if (file) return route.fulfill({ path: resolve(fontDir, file), contentType: 'font/ttf', headers: { 'access-control-allow-origin': fixture.origin } });
+      remote.push(route.request().url());
+      return route.abort();
+    });
+    const page = await context.newPage();
+    const runtimeErrors = [];
+    page.on('pageerror', (error) => runtimeErrors.push(error.message));
+    const shot = async (target, section) => {
+      const dir = process.env.NURI_ADMIN_TEST_SCREENSHOTS;
+      if (!dir) return;
+      await mkdir(dir, { recursive: true });
+      await target.screenshot({ path: resolve(dir, `admin-usage-${name}-${section}.png`) });
+    };
+
+    await page.goto(`${fixture.origin}/admin`);
+    const dashboard = page.getByTestId('usage-dashboard');
+    await expect(dashboard).toHaveCount(0);
+    await page.getByPlaceholder('管理员密码').fill('fixture-denied');
+    await page.getByText('登录', { exact: true }).click();
+    await expect(page.getByText('管理员密码错误')).toBeVisible();
+    await page.getByPlaceholder('管理员密码').fill(key);
+    await page.getByText('登录', { exact: true }).click();
+    const registrations = page.getByTestId('usage-registrations');
+    const registration = page.getByTestId('usage-registration-detail');
+    await expect(registration).toContainText('21 位新增注册');
+    await expect(registration).toContainText('邮箱已验证');
+    await expect(registration).toContainText('邮箱待验证');
+    await registration.getByRole('button', { name: '下一页' }).click();
+    await expect(registration).toContainText('fixture-21@example.invalid');
+    await expect(registration).not.toContainText('fixture-1@example.invalid');
+    await registrations.getByRole('button', { name: '11/30 1 人', exact: true }).click();
+    await expect(registration).toContainText('fixture-22@example.invalid');
+    await shot(registrations, 'registrations');
+
+    await dashboard.getByRole('button', { name: '最近 30 天' }).click();
+    await expect(dashboard.getByText('近 30 天活跃', { exact: true })).toBeVisible();
+    await dashboard.getByRole('button', { name: '北京' }).click();
+    await expect.poll(() => fixture.calls.some(({ pathname, params, key: sent }) => pathname === '/admin/usage/overview' &&
+      params.days === '30' && params.tz === 'Asia/Shanghai' && params.include_internal === 'false' && sent === key)).toBe(true);
+    await expect(registration).toContainText('12/1 00:00');
+    await dashboard.getByRole('button', { name: '美西' }).click();
+    await expect(registration).toContainText('11/30 08:00');
+    await dashboard.getByRole('button', { name: '含内部账号' }).click();
+    await expect.poll(() => fixture.calls.some(({ params }) => params.include_internal === 'true')).toBe(true);
+
+    await dashboard.getByRole('button', { name: `Fixture 1 ${day} 记录到功能动作` }).click();
+    const activity = page.getByTestId('usage-feature-activity');
+    await expect(activity).toContainText('每日文章：打开 2 · 点来源 1');
+    await expect(activity).toContainText('YouTube 视频：浏览 3');
+    await expect(activity).toContainText('附近活动：打开 1');
+    await expect(activity).toContainText('社区：发起对话 1');
+    await shot(page.getByTestId('usage-cell-detail'), 'features');
+
+    const pushes = page.getByTestId('usage-push-activity');
+    await pushes.getByRole('button', { name: /推送通知明细/ }).click();
+    const pushRows = pushes.getByTestId('usage-push-row');
+    await expect(pushRows).toHaveCount(3);
+    const openedPush = pushRows.filter({ hasText: 'Fixture article' });
+    await expect(openedPush).toContainText(/synthetic body[\s\S]*iOS \/ APNs[\s\S]*系统推送点开[\s\S]*内容打开/);
+    await expect(pushRows.filter({ hasText: 'Fixture video' })).toContainText(/Android \/ FCM[\s\S]*未观察到系统推送点开[\s\S]*未观察到内容打开/);
+    await expect(pushRows.filter({ hasText: 'Fixture nearby activity' })).toContainText('附近活动');
+    await shot(openedPush, 'opened-push');
+    await pushes.getByRole('button', { name: 'YouTube 视频', exact: true }).click();
+    await expect(pushRows).toHaveCount(1);
+    await expect(pushRows.first()).toContainText('Fixture video');
+    await shot(pushes, 'pushes');
+    await pushes.getByRole('button', { name: '全部类别' }).click();
+    await pushes.getByRole('button', { name: '11/30', exact: true }).click();
+    await expect(pushRows).toHaveCount(1);
+    await expect(pushRows.first()).toContainText('Fixture nearby activity');
+    await pushes.getByRole('button', { name: '含未发送/失败' }).click();
+    await expect(pushRows).toHaveCount(2);
+    await pushes.getByRole('textbox', { name: '搜索推送用户或内容' }).fill('rejected push synthetic body');
+    await expect(pushRows).toHaveCount(1);
+    await expect(pushRows.first()).toContainText('推送服务拒绝');
+
+    const bounds = await pushes.boundingBox();
+    assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= viewport.width + 1, `Push panel overflows ${viewport.width}px`);
+    assert.deepEqual(runtimeErrors, [], 'Unexpected browser runtime errors');
+    assert.deepEqual(fixture.failures, [], 'Unexpected localhost requests');
+    assert.deepEqual(remote, [], 'The browser attempted a non-fixture request');
+  });
+}

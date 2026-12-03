@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -117,6 +118,70 @@ def test_daily_totals():
     assert out["testers"]["active_today"] == 1
     assert out["testers"]["active_in_window"] == 2
     assert out["tracking_since"] == _la(8, 7)
+
+
+def test_registrations_show_real_join_time_and_pending_verification():
+    src = _sources(users=[
+        _user("verified", "v@realmail.com", created_at=_la(10, 8)),
+        _user("pending", "p@realmail.com", created_at=_la(10, 9), email_verified_at=None),
+        _user("internal", "test_1@example.com", created_at=_la(10, 10), is_internal=True),
+    ])
+    out = ud.build_overview(src, days=7, tz=LA, now=NOW)
+    today = out["registrations"][-1]["users"]
+    assert [(u["id"], u["verified"]) for u in today] == [
+        ("pending", False), ("verified", True),
+    ]
+    # The existing tester KPI remains verified-only; registration is not.
+    assert out["daily"][-1]["new_users"] == 1
+    assert all("email_verified_at" not in user for user in today)
+
+
+def test_feature_only_use_is_visible_on_the_actual_local_day():
+    src = _sources(feature_events=[
+        {"user_id": "mom", "feature": "daily_article", "action": "open", "occurred_at": _la(9, 23, 58)},
+        {"user_id": "mom", "feature": "daily_article", "action": "source_click", "occurred_at": _la(10, 0, 2)},
+        {"user_id": "mom", "feature": "daily_video", "action": "screen_view", "occurred_at": _la(10, 0, 3)},
+        {"user_id": "bot", "feature": "daily_video", "action": "open", "occurred_at": _la(10, 1)},
+    ])
+    out = ud.build_overview(src, days=7, tz=LA, now=NOW)
+    mom = next(u for u in out["users"] if u["id"] == "mom")
+    assert mom["by_day"]["2026-09-09"]["features"]["daily_article"] == {"open": 1}
+    assert mom["by_day"]["2026-09-10"]["features"] == {
+        "daily_article": {"source_click": 1}, "daily_video": {"screen_view": 1},
+    }
+    assert all(u["id"] != "bot" for u in out["users"])
+
+
+def test_pushes_are_one_row_per_notification_and_provider_acceptance_is_not_open():
+    article = {"id": "p1", "user_id": "mom", "title": "今天的文章", "body": "给你看看",
+               "data": {"kind": "daily_post", "daily_post_id": "card1"},
+               "scheduled_at": _la(10, 8), "status": "partial", "opened_at": _la(10, 10),
+               "full_content": "never return this"}
+    video = {"id": "p2", "user_id": "dad", "title": "今天的视频", "body": "育儿主题",
+             "data": {"kind": "daily_video"}, "scheduled_at": _la(10, 8),
+             "status": "sent", "opened_at": None}
+    nearby = {"id": "p3", "user_id": "mom", "title": "本地活动", "body": "示例",
+              "data": {"kind": "nearby_activity"}, "scheduled_at": _la(10, 7),
+              "status": "queued", "opened_at": None}
+    src = _sources(notification_events=[article, video, nearby], notification_deliveries=[
+        {"event_id": "p1", "device_id": "ios1", "status": "accepted", "sent_at": _la(10, 8, 1)},
+        {"event_id": "p1", "device_id": "android1", "status": "rejected", "sent_at": None},
+        {"event_id": "p2", "device_id": "android1", "status": "accepted", "sent_at": _la(10, 8, 2)},
+    ], push_devices=[{"id": "ios1", "platform": "ios"},
+                     {"id": "android1", "platform": "android"}])
+    out = ud.build_overview(src, days=7, tz=LA, now=NOW)
+    by_id = {p["id"]: p for p in out["pushes"]}
+    assert by_id["p1"]["category"] == "article"
+    assert by_id["p1"]["delivery_status"] == "partial"
+    assert by_id["p1"]["platforms"] == ["ios"]
+    assert by_id["p1"]["sent_at"] == _la(10, 8, 1)
+    assert by_id["p2"]["category"] == "youtube_video"
+    assert by_id["p2"]["opened_at"] is None
+    assert by_id["p3"]["category"] == "nearby_activity"
+    assert by_id["p3"]["delivery_status"] == "not_attempted"
+    assert "full_content" not in by_id["p1"] and "data" not in by_id["p1"]
+    mom = next(u for u in out["users"] if u["id"] == "mom")
+    assert mom["by_day"]["2026-09-10"]["features"]["notifications"]["open"] == 1
 
 
 def test_hours_count_turns_and_visit_starts_by_local_hour():
@@ -323,9 +388,17 @@ def test_two_incidents_are_separate_periods_newest_first():
 
 def test_quota_route(monkeypatch):
     db = _DB()
+    # The route uses the real current date, unlike the pure aggregation tests
+    # above that intentionally freeze NOW to 2026-09-10.
+    recent = datetime.now(timezone.utc) - timedelta(minutes=10)
     db.tables = {
-        "chat_turn_logs": [_turn(0), _turn(1, "fallback", QUOTA_ERR)],
-        "llm_call_logs": [_call(0, "chat.reply", 400)],
+        "chat_turn_logs": [
+            {"created_at": recent.isoformat(), "status": "ok", "error": None},
+            {"created_at": (recent + timedelta(minutes=1)).isoformat(),
+             "status": "fallback", "error": QUOTA_ERR},
+        ],
+        "llm_call_logs": [{"created_at": recent.isoformat(), "call_site": "chat.reply",
+                           "total_tokens": 400, "status": "ok", "error": None}],
     }
     monkeypatch.setattr(runtime, "get_supabase", lambda: db)
     monkeypatch.setattr(main, "ADMIN_KEY", "k")
@@ -350,7 +423,8 @@ class _Query:
     def insert(self, row): self._op, self._payload = "insert", row; return self
     def update(self, patch): self._op, self._payload = "update", patch; return self
     def eq(self, c, v): self._filters.append(lambda r: r.get(c) == v); return self
-    def gte(self, c, v): self._filters.append(lambda r: str(r.get(c)) >= v); return self
+    def in_(self, c, values): self._filters.append(lambda r: r.get(c) in values); return self
+    def gte(self, c, v): self._filters.append(lambda r: r.get(c) is not None and str(r[c]) >= v); return self
     def order(self, c, desc=False, **_k): self._order.append((c, desc)); return self
     def limit(self, n, **_k): self._limit = n; return self
     def range(self, a, b): self._range = (a, b); return self
@@ -438,6 +512,59 @@ def test_heartbeat_route_needs_a_token_and_returns_the_visit(monkeypatch):
     assert len(db.tables["user_visits"]) == 1
 
 
+def test_feature_event_requires_auth_and_records_only_fixed_server_fields(monkeypatch):
+    db = _seeded_db()
+    monkeypatch.setattr(runtime, "get_supabase", lambda: db)
+    client = TestClient(main.app)
+    url = "/api/activity/feature-event"
+    body = {"feature": "daily_article", "action": "screen_view", "platform": "ios"}
+    assert client.post(url, json=body).status_code == 401
+    headers = {"Authorization": f"Bearer {main._make_token('mom')}"}
+    assert client.post(url, json={**body, "feature": "private-route"}, headers=headers).status_code == 422
+    res = client.post(url, json={**body, "target_id": "ignored"}, headers=headers)
+    assert res.status_code == 202 and res.json() == {"recorded": True}
+    assert db.tables["user_feature_events"] == [
+        {"user_id": "mom", "feature": "daily_article", "action": "screen_view",
+         "platform": "ios", "target_id": None},
+    ]
+
+
+def test_existing_card_event_is_counted_only_after_ownership_check(monkeypatch):
+    db = _seeded_db()
+    monkeypatch.setattr(runtime, "get_supabase", lambda: db)
+    marker = AsyncMock(return_value=True)
+    monkeypatch.setattr(main.feed_daily_post, "record_event", marker)
+    client = TestClient(main.app)
+    headers = {"Authorization": f"Bearer {main._make_token('mom')}"}
+    url = "/api/feed/daily-post/card-1/events"
+    assert client.post(url, json={"event": "open"}, headers=headers).status_code == 202
+    assert db.tables["user_feature_events"][0]["target_id"] == "card-1"
+    marker.return_value = False
+    assert client.post(url, json={"event": "open"}, headers=headers).json() == {"recorded": False}
+    assert len(db.tables["user_feature_events"]) == 1
+
+
+@pytest.mark.parametrize("prefix,feature", [
+    ("dailypost:", "daily_article"), ("dailyvideo:", "daily_video"),
+])
+def test_real_card_chat_button_records_chat_start_once(monkeypatch, prefix, feature):
+    db = _seeded_db()
+    monkeypatch.setattr(runtime, "get_supabase", lambda: db)
+    monkeypatch.setattr(main, "_existing_session_for", AsyncMock(return_value={"id": "s-mom", "user_id": "mom"}))
+    monkeypatch.setattr(main, "_ensure_initial_greeting", AsyncMock())
+    monkeypatch.setattr(main, "_append_card_marker", AsyncMock())
+    card_module = main.feed_daily_post if feature == "daily_article" else main.feed_daily_video
+    monkeypatch.setattr(card_module, "marker_fields", AsyncMock(return_value={"title": "card", "context": "topic"}))
+    monkeypatch.setattr(card_module, "record_event", AsyncMock(return_value=True))
+    headers = {"Authorization": f"Bearer {main._make_token('mom')}"}
+    res = TestClient(main.app).post("/api/chat/sessions", json={"card_id": prefix + "card-1"}, headers=headers)
+    assert res.status_code == 200
+    assert db.tables["user_feature_events"] == [{
+        "user_id": "mom", "feature": feature, "action": "chat_start",
+        "platform": None, "target_id": "card-1",
+    }]
+
+
 def test_heartbeat_before_the_migration_tells_the_client_to_stop(monkeypatch):
     monkeypatch.setattr(runtime, "get_supabase", lambda: _DB(missing={"user_visits"}))
     headers = {"Authorization": f"Bearer {main._make_token('mom')}"}
@@ -509,6 +636,60 @@ def test_overview_route_needs_the_admin_key_and_answers(monkeypatch):
     assert body["users"][0]["turns"] == 1  # the ai message is not a turn
     assert body["visits_available"] is True
     assert client.get("/admin/usage/overview?tz=Mars/Base", headers={"x-admin-key": "k"}).status_code == 400
+
+
+def test_admin_key_is_verified_by_the_server_before_dashboard_access(monkeypatch):
+    monkeypatch.setattr(main, "ADMIN_KEY", "server-only-key")
+    client = TestClient(main.app)
+    assert client.get("/admin/session").status_code == 403
+    assert client.get("/admin/session", headers={"x-admin-key": "wrong"}).status_code == 403
+    assert client.get("/admin/session", headers={"x-admin-key": "server-only-key"}).json() == {"ok": True}
+
+
+def test_admin_responses_are_private_even_on_denial(monkeypatch):
+    monkeypatch.setattr(main, "ADMIN_KEY", "server-only-key")
+    client = TestClient(main.app)
+    for response in (
+        client.get("/admin/session"),
+        client.get("/admin/session", headers={"x-admin-key": "server-only-key"}),
+    ):
+        assert response.headers["cache-control"] == "private, no-store"
+        assert response.headers["vary"] == "x-admin-key"
+
+
+def test_older_pushes_opened_or_retried_today_stay_in_today_window():
+    db = _seeded_db()
+    db.tables["notification_events"] = [
+        {"id": "opened-today", "user_id": "mom", "title": "old article", "body": "a",
+         "data": {"kind": "daily_post"}, "status": "sent", "scheduled_at": _la(9, 23),
+         "opened_at": _la(10, 8)},
+        {"id": "retried-today", "user_id": "mom", "title": "retry video", "body": "b",
+         "data": {"kind": "daily_video"}, "status": "partial", "scheduled_at": _la(9, 22),
+         "opened_at": None},
+        {"id": "system-open-today", "user_id": "mom", "title": "old care", "body": "c",
+         "data": {"kind": "care"}, "status": "sent", "scheduled_at": _la(9, 21),
+         "opened_at": _la(9, 21, 10), "open_source": "inbox",
+         "system_push_opened_at": _la(10, 10)},
+    ]
+    db.tables["notification_deliveries"] = [
+        {"event_id": "opened-today", "device_id": "ios", "status": "accepted",
+         "sent_at": _la(9, 23, 1), "created_at": _la(9, 23, 1)},
+        {"event_id": "retried-today", "device_id": "ios", "status": "accepted",
+         "sent_at": _la(10, 9), "created_at": _la(10, 9)},
+    ]
+    db.tables["push_devices"] = [{"id": "ios", "platform": "ios", "created_at": _la(9, 20)}]
+    sources = ud.fetch_sources(db, datetime.fromisoformat(_la(10, 0)))
+    assert {event["id"] for event in sources.notification_events or []} == {
+        "opened-today", "retried-today", "system-open-today",
+    }
+    out = ud.build_overview(sources, days=1, tz=LA, now=NOW)
+    assert {push["id"] for push in out["pushes"]} == {
+        "opened-today", "retried-today", "system-open-today",
+    }
+    assert next(p for p in out["pushes"] if p["id"] == "retried-today")["delivery_status"] == "partial"
+    mom = next(user for user in out["users"] if user["id"] == "mom")
+    assert mom["by_day"]["2026-09-10"]["features"]["notifications"]["open"] == 1
+    assert mom["by_day"]["2026-09-10"]["features"]["notifications"]["system_push_open"] == 1
 
 
 def test_overview_works_before_the_presence_table_exists(monkeypatch):

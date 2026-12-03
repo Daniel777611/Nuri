@@ -8,7 +8,7 @@ const output = ts.transpileModule(source, {
 }).outputText;
 const module = { exports: {} };
 new Function("module", "exports", output)(module, module.exports);
-const { NativePushRuntime, parseNativeToken, safeNotificationRoute } = module.exports;
+const { NativePushRuntime, parseNativeToken, safeNotificationRoute, safeNotificationReturnRoute } = module.exports;
 
 function loadTypeScript(relative, dependencies) {
   const code = ts.transpileModule(readFileSync(new URL(relative, import.meta.url), "utf8"), {
@@ -95,6 +95,10 @@ for (const route of ["https://nurifam.app/notifications/12345678", "/notificatio
   assert.equal(safeNotificationRoute(route), null);
 }
 assert.equal(safeNotificationRoute(notification), notification);
+assert.equal(safeNotificationReturnRoute(`${notification}?entrypoint=system_push`), `${notification}?entrypoint=system_push`);
+assert.equal(safeNotificationReturnRoute(`${notification}?entrypoint=inbox`), `${notification}?entrypoint=inbox`);
+assert.equal(safeNotificationReturnRoute(`${notification}?x=1`), null);
+assert.equal(safeNotificationReturnRoute(`${notification}?entrypoint=system_push&next=https://evil.invalid`), null);
 
 // Native storage and reminder ownership are lab-only, even if these bridge
 // sources were accidentally compiled into a build with the original app ID.
@@ -174,7 +178,7 @@ assert.equal(safeNotificationRoute(notification), notification);
   assert.equal(calls.length, 0);
   runtime.setNavigationReady(true);
   runtime.receiveRoute(notification);
-  assert.deepEqual(calls, [["route", notification]]);
+  assert.deepEqual(calls, [["route", `${notification}?entrypoint=system_push`]]);
   runtime.setNavigationReady(false);
   runtime.receiveRoute("/notifications/87654321");
   await runtime.setSession(null);
@@ -584,7 +588,7 @@ assert.match(api, /publishSession\(null\)/);
     assert.equal(ordinaryValues.get(client.PUSH_INSTALLATION_KEY), state.installationId);
     fresh.setNavigationReady(true);
     fresh.receiveRoute(notification);
-    assert.deepEqual(routes, [["new", notification]]);
+    assert.deepEqual(routes, [["new", `${notification}?entrypoint=system_push`]]);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -744,7 +748,7 @@ assert.match(api, /publishSession\(null\)/);
   pathname = "/";
   render();
   await tick();
-  assert.deepEqual(routes, [notification]);
+  assert.deepEqual(routes, [`${notification}?entrypoint=system_push`]);
   nativeState = { ...state, permissionStatus: "denied" };
   stateListener(nativeState);
   await tick();

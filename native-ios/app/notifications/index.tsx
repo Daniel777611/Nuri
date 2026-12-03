@@ -30,7 +30,7 @@ export function NotificationHistory(){
     {status==="loading"&&!items.length?<InlineState busy message={c("正在加载…","Loading…")}/>:null}
     {status==="error"?<InlineState message={c("暂时无法读取通知记录。请稍后重试。","Notification history could not be loaded. Please retry.")} action={c("重试","Retry")} onPress={()=>{setStatus("loading");void load();}}/>:null}
     {status==="ready"&&!items.length?<InlineState message={c("还没有收到推送。Nuri发来的提醒和每日精选会出现在这里。","No notifications yet. Nuri's check-ins and daily picks will appear here.")}/>:null}
-    {items.map(item=><MenuRow key={item.id} density="list" label={item.title} detail={item.body+"\n"+(Number.isNaN(Date.parse(item.sent_at))?"":new Date(item.sent_at).toLocaleString(locale))} onPress={()=>router.push(("/notifications/"+encodeURIComponent(item.id)) as never)} testID={"notification-"+item.id}/>)}
+    {items.map(item=><MenuRow key={item.id} density="list" label={item.title} detail={item.body+"\n"+(Number.isNaN(Date.parse(item.sent_at))?"":new Date(item.sent_at).toLocaleString(locale))} onPress={()=>router.push(("/notifications/"+encodeURIComponent(item.id)+"?entrypoint=inbox") as never)} testID={"notification-"+item.id}/>)}
     <FinalButton secondary label={c("管理通知","Manage notifications")} onPress={()=>router.push("/notification-settings")}/>
   </ScrollView></FinalSurface></View>;
 }

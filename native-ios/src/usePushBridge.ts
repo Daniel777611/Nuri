@@ -198,7 +198,7 @@ export function usePushBridge() {
       const route = safeNotificationRoute(
         (event as CustomEvent<{ route?: unknown }>).detail?.route,
       );
-      if (route) router.push(route as never);
+      if (route) router.push(`${route}?entrypoint=system_push` as never);
     };
 
     window.addEventListener("nuri:apns-token", onToken);

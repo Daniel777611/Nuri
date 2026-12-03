@@ -20,7 +20,10 @@ import { safeNotificationRoute } from "@/src/nativePushRuntime";
 type LoadState = { kind: "loading" } | { kind: "missing" } | { kind: "error" };
 
 export default function NotificationScreen() {
-  const { id } = useLocalSearchParams<{ id: string | string[] }>();
+  const { id, entrypoint } = useLocalSearchParams<{
+    id: string | string[];
+    entrypoint?: string | string[];
+  }>();
   const router = useRouter();
   const { t } = useT();
   const [state, setState] = useState<LoadState>({ kind: "loading" });
@@ -33,7 +36,8 @@ export default function NotificationScreen() {
     const request = ++requestSequenceRef.current;
     const revision = sessionRevisionRef.current;
     const requestIsCurrent = () => mountedRef.current && requestSequenceRef.current === request && sessionRevisionRef.current === revision;
-    const notificationRoute = typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? safeNotificationRoute(`/notifications/${id}`) : null;
+    const notificationRoute = typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? safeNotificationRoute(`/notifications/${id}`) : null;
+    const source = entrypoint === "system_push" || entrypoint === "inbox" ? entrypoint : "unknown";
     if (!notificationRoute) {
       setState({ kind: "missing" });
       return;
@@ -43,7 +47,7 @@ export default function NotificationScreen() {
     try {
       token = await auth.getToken();
       if (!requestIsCurrent()) return;
-      const { session_id } = await api.openNotification(id as string);
+      const { session_id } = await api.openNotification(id as string, source);
       const currentToken = await auth.getToken();
       if (!requestIsCurrent() || currentToken !== token) return;
       // Replace, not push: going back from the conversation should not land
@@ -54,12 +58,14 @@ export default function NotificationScreen() {
       const currentToken = await auth.getToken();
       if (!requestIsCurrent() || currentToken !== token) return;
       if (isAuthError(err)) {
-        router.replace({ pathname: "/login", params: { returnTo: notificationRoute } });
+        router.replace({ pathname: "/login", params: {
+          returnTo: source === "unknown" ? notificationRoute : `${notificationRoute}?entrypoint=${source}`,
+        } });
         return;
       }
       setState(err instanceof ApiError && err.status === 404 ? { kind: "missing" } : { kind: "error" });
     }
-  }, [id, router]);
+  }, [id, entrypoint, router]);
 
   useEffect(() => {
     mountedRef.current = true;

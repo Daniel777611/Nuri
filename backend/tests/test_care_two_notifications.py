@@ -220,29 +220,63 @@ class _OpenDb:
     def __init__(self, event: dict):
         self.event = event
         self.messages: dict[str, dict] = {}
+        self.open_writes: list[dict] = []
+        self.message_write_error = None
+        self.fail_open_write = False
 
     def table(self, name):
         db = self
 
         class _T:
+            def __init__(self):
+                self.filters = []
+                self.insert = None
+                self.patch = None
+
             def select(self, *_a, **_k):
                 return self
 
-            def eq(self, *_a):
+            def eq(self, key, value):
+                self.filters.append(lambda row: row.get(key) == value)
+                return self
+
+            def is_(self, key, value):
+                assert value == "null"
+                self.filters.append(lambda row: row.get(key) is None)
                 return self
 
             def limit(self, *_a):
                 return self
 
             def upsert(self, row, **_k):
-                self._row = row
+                self.insert = row
+                return self
+
+            def update(self, patch):
+                self.patch = patch
                 return self
 
             def execute(self):
-                if name == "chat_messages":
-                    db.messages.setdefault(self._row["id"], self._row)
+                if self.insert is not None:
+                    assert name == "chat_messages"
+                    if db.message_write_error == "before":
+                        raise RuntimeError("mock chat write failure")
+                    db.messages.setdefault(self.insert["id"], self.insert)
+                    if db.message_write_error == "after":
+                        raise RuntimeError("mock chat readback required")
                     return SimpleNamespace(data=[])
-                return SimpleNamespace(data=[db.event])
+
+                rows = db.messages.values() if name == "chat_messages" else [db.event]
+                matched = [row for row in rows if all(test(row) for test in self.filters)]
+                if self.patch is not None:
+                    assert name == "notification_events"
+                    assert db.messages, "opening cannot be written before the chat marker"
+                    if db.fail_open_write:
+                        raise RuntimeError("mock timestamp unavailable")
+                    for row in matched:
+                        db.open_writes.append(self.patch)
+                        row.update(self.patch)
+                return SimpleNamespace(data=matched)
 
         return _T()
 
@@ -276,9 +310,10 @@ def opened(monkeypatch):
 
     client = TestClient(main.app)
 
-    def tap(uid="u1", notification_id="ev-1"):
+    def tap(uid="u1", notification_id="ev-1", entrypoint=None):
+        headers = {"Authorization": f"Bearer {main._make_token(uid)}"} if uid else {}
         return client.post(f"/api/notifications/{notification_id}/open",
-                           headers={"Authorization": f"Bearer {main._make_token(uid)}"})
+                           headers=headers, params={"entrypoint": entrypoint} if entrypoint else None)
 
     state["tap"] = tap
     return state
@@ -293,6 +328,8 @@ def test_a_tapped_care_line_is_nuris_own_message(opened):
     assert message["role"] == "ai"
     assert message["text"] == "最近的睡前节奏辛苦了。"
     assert message["transition"] is None
+    assert opened["db"].open_writes == [{"opened_at": opened["db"].event["opened_at"],
+                                         "open_source": "unknown"}]
 
 
 def test_a_tapped_post_brings_the_card_and_its_context(opened):
@@ -337,16 +374,75 @@ def test_a_notification_from_before_the_split_keeps_its_care_line(opened):
     assert message["transition"]["post"]["id"] == "post-1"
 
 
-def test_a_second_tap_adds_nothing(opened):
-    opened["tap"]()
-    opened["tap"]()
+def test_a_second_tap_adds_nothing(opened, monkeypatch):
+    first_at = "2026-12-01T17:19:20+00:00"
+    monkeypatch.setattr(main, "_now", lambda: first_at)
+    assert opened["tap"]().status_code == 200
+    monkeypatch.setattr(main, "_now", lambda: "2026-12-01T18:19:20+00:00")
+    assert opened["tap"]().status_code == 200
     assert len(opened["db"].messages) == 1
+    assert opened["db"].event["opened_at"] == first_at
+    assert len(opened["db"].open_writes) == 1
+
+
+def test_history_open_is_not_misreported_as_system_push(opened):
+    assert opened["tap"](entrypoint="inbox").status_code == 200
+    assert opened["db"].event["open_source"] == "inbox"
+    assert opened["db"].event.get("system_push_opened_at") is None
+    assert opened["tap"](entrypoint="system_push").status_code == 200
+    assert opened["db"].event["open_source"] == "inbox"  # first content open is stable
+    assert opened["db"].event["system_push_opened_at"]
+    assert len(opened["db"].messages) == 1
+
+
+def test_invalid_entrypoint_does_not_write_an_open(opened):
+    assert opened["tap"](entrypoint="forged").status_code == 422
+    assert opened["db"].open_writes == []
+
+
+def test_an_unauthenticated_tap_cannot_mark_an_open(opened):
+    assert opened["tap"](uid=None).status_code == 401
+    assert opened["db"].messages == {}
+    assert opened["db"].open_writes == []
 
 
 def test_someone_elses_notification_is_a_404(opened):
     response = opened["tap"](uid="u2")
     assert response.status_code == 404
     assert opened["db"].messages == {}
+    assert opened["db"].open_writes == []
+
+
+def test_an_unconfirmed_chat_write_does_not_count_as_an_open(opened):
+    opened["db"].message_write_error = "before"
+    assert opened["tap"]().status_code == 503
+    assert opened["db"].messages == {}
+    assert opened["db"].open_writes == []
+
+
+def test_a_chat_marker_confirmed_by_readback_counts_as_an_open(opened):
+    opened["db"].message_write_error = "after"
+    assert opened["tap"]().status_code == 200
+    assert len(opened["db"].messages) == 1
+    assert len(opened["db"].open_writes) == 1
+
+
+def test_a_timestamp_error_does_not_block_opening_or_lose_retries(opened):
+    opened["db"].fail_open_write = True
+    assert opened["tap"]().status_code == 200
+    assert len(opened["db"].messages) == 1
+    assert opened["db"].open_writes == []
+    opened["db"].fail_open_write = False
+    assert opened["tap"]().status_code == 200
+    assert len(opened["db"].messages) == 1
+    assert len(opened["db"].open_writes) == 1
+
+
+def test_a_community_event_is_not_marked_as_a_push_open(opened):
+    opened["db"].event = _event(data={"kind": "community_question"})
+    assert opened["tap"]().status_code == 403
+    assert opened["db"].messages == {}
+    assert opened["db"].open_writes == []
 
 
 def test_someone_elses_post_is_a_404(monkeypatch):

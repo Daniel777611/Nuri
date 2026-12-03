@@ -143,6 +143,7 @@ class _Cell:
     visits: int = 0
     first_seen: Optional[datetime] = None
     last_seen: Optional[datetime] = None
+    features: dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
 
     def touch(self, moment: datetime) -> None:
         if self.first_seen is None or moment < self.first_seen:
@@ -150,17 +151,20 @@ class _Cell:
         if self.last_seen is None or moment > self.last_seen:
             self.last_seen = moment
 
-    def as_dict(self, tz: ZoneInfo) -> dict:
+    def as_dict(self, tz: ZoneInfo, *, include_features: bool = False) -> dict:
         def clock(moment: Optional[datetime]) -> Optional[str]:
             return moment.astimezone(tz).strftime("%H:%M") if moment else None
 
-        return {
+        result = {
             "turns": self.turns,
             "online_seconds": self.online_seconds,
             "visits": self.visits,
             "first_seen": clock(self.first_seen),
             "last_seen": clock(self.last_seen),
         }
+        if include_features:
+            result["features"] = {feature: dict(actions) for feature, actions in sorted(self.features.items())}
+        return result
 
 
 @dataclass
@@ -180,6 +184,13 @@ class Sources:
     daily_videos: Optional[list[dict]] = None
     #: chat_turn_logs rows in the window where the router asked for a search.
     search_turns: list[dict] = field(default_factory=list)
+    #: Authenticated, server-timestamped screen and content actions. None if
+    #: the migration is not installed; [] means installed but no observations.
+    feature_events: Optional[list[dict]] = None
+    #: Notification events and transport attempts. None if unavailable.
+    notification_events: Optional[list[dict]] = None
+    notification_deliveries: Optional[list[dict]] = None
+    push_devices: Optional[list[dict]] = None
 
 
 def build_overview(
@@ -241,12 +252,61 @@ def build_overview(
         cell.touch(last)
         hours_visits[started.astimezone(tz).hour] += 1
 
+    if src.feature_events is not None:
+        for event in src.feature_events:
+            uid = event.get("user_id")
+            moment = parse_ts(event.get("occurred_at"))
+            feature, action = str(event.get("feature") or ""), str(event.get("action") or "")
+            if uid not in counted or not moment or moment < since or not feature or not action:
+                continue
+            key = day_of(moment)
+            if key in in_window:
+                cell = cells[uid][key]
+                cell.features[feature][action] += 1
+                cell.touch(moment)
+
+    # A notification open is a distinct server-observed action. It is not the
+    # same as tapping its article/video card or merely viewing the inbox.
+    for event in src.notification_events or []:
+        uid = event.get("user_id")
+        moment = parse_ts(event.get("opened_at"))
+        if uid in counted and moment and moment >= since:
+            key = day_of(moment)
+            if key in in_window:
+                cell = cells[uid][key]
+                cell.features["notifications"]["open"] += 1
+                cell.touch(moment)
+        system_moment = parse_ts(event.get("system_push_opened_at"))
+        if uid in counted and system_moment and system_moment >= since:
+            key = day_of(system_moment)
+            if key in in_window:
+                cell = cells[uid][key]
+                cell.features["notifications"]["system_push_open"] += 1
+                cell.touch(system_moment)
+
+    registrations = {key: {"day": key, "users": []} for key in day_keys}
+    for user in src.users:
+        if not include_internal and is_internal(user):
+            continue
+        joined = parse_ts(user.get("created_at"))
+        if not joined:
+            continue
+        key = day_of(joined)
+        if key in registrations:
+            registrations[key]["users"].append({
+                "id": user["id"], "email": user.get("email") or "",
+                "nickname": user.get("nickname") or "",
+                "created_at": joined.isoformat(), "verified": is_verified(user),
+            })
+    for row in registrations.values():
+        row["users"].sort(key=lambda u: u["created_at"], reverse=True)
+
     daily = []
     for key in day_keys:
         day_cells = [(uid, by_day[key]) for uid, by_day in cells.items() if key in by_day]
         daily.append({
             "day": key,
-            "active_users": sum(1 for _uid, c in day_cells if c.turns or c.visits),
+            "active_users": sum(1 for _uid, c in day_cells if c.turns or c.visits or c.features),
             "chatting_users": sum(1 for _uid, c in day_cells if c.turns),
             "turns": sum(c.turns for _uid, c in day_cells),
             "online_seconds": sum(c.online_seconds for _uid, c in day_cells),
@@ -260,7 +320,7 @@ def build_overview(
     users_out = []
     for uid, user in counted.items():
         by_day = cells.get(uid, {})
-        active_days = [k for k, c in by_day.items() if c.turns or c.visits]
+        active_days = [k for k, c in by_day.items() if c.turns or c.visits or c.features]
         last_seen = max((c.last_seen for c in by_day.values() if c.last_seen), default=None)
         users_out.append({
             "id": uid,
@@ -274,7 +334,10 @@ def build_overview(
             "online_seconds": sum(c.online_seconds for c in by_day.values()),
             "visits": sum(c.visits for c in by_day.values()),
             "last_seen_at": last_seen.isoformat() if last_seen else None,
-            "by_day": {k: c.as_dict(tz) for k, c in sorted(by_day.items())},
+            "by_day": {k: c.as_dict(
+                tz, include_features=src.feature_events is not None or src.notification_events is not None,
+            )
+                       for k, c in sorted(by_day.items())},
         })
     users_out.sort(key=lambda u: (-u["days_active"], -u["turns"], -u["online_seconds"], u["email"] or ""))
 
@@ -309,6 +372,17 @@ def build_overview(
     ]
     today = daily[-1]
     return {
+        "registrations": list(registrations.values()),
+        "feature_tracking_since": min(
+            (str(e["occurred_at"]) for e in src.feature_events or [] if e.get("occurred_at")),
+            default=None,
+        ),
+        "push_tracking_since": min(
+            (str(e["opened_at"]) for e in src.notification_events or [] if e.get("opened_at")),
+            default=None,
+        ),
+        "pushes_available": src.notification_events is not None,
+        "pushes": build_push_rows(src, counted),
         "daily_posts": summarize_daily_posts(src.daily_posts, counted, day_keys),
         "search_usage": summarize_search_usage(src, day_keys, day_of, test_emails),
         "tz": str(tz.key),
@@ -336,6 +410,83 @@ def build_overview(
             "unlabelled_turns": unlabelled,
         },
     }
+
+
+# ── Push attempts and observed opens ─────────────────────────────────────────
+
+def _push_category(event: dict) -> str:
+    data = event.get("data") or {}
+    kind = str(data.get("kind") or "")
+    if kind == "daily_post" or data.get("daily_post_id"):
+        return "article"
+    if kind == "daily_video" or data.get("daily_video_id"):
+        return "youtube_video"
+    if kind == "nearby_activity":
+        return "nearby_activity"
+    if kind.startswith("community_"):
+        return "community"
+    if kind == "care":
+        return "care"
+    return "other"
+
+
+def build_push_rows(src: Sources, counted: dict) -> list[dict]:
+    """One notification per row, not one device attempt per row.
+
+    APNs/FCM `accepted` proves the provider accepted a request, not delivery to
+    the phone. `opened_at` is written only by the authenticated open route;
+    absence is unknown, especially for notifications sent before tracking.
+    """
+    if src.notification_events is None:
+        return []
+    devices = {d.get("id"): d.get("platform") for d in src.push_devices or []}
+    deliveries: dict[str, list[dict]] = defaultdict(list)
+    for delivery in src.notification_deliveries or []:
+        deliveries[str(delivery.get("event_id"))].append(delivery)
+    result = []
+    for event in src.notification_events:
+        uid = event.get("user_id")
+        if uid not in counted:
+            continue
+        attempts = deliveries.get(str(event.get("id")), [])
+        accepted = [d for d in attempts if d.get("status") == "accepted"]
+        if accepted and event.get("status") == "partial":
+            # A device transport can fail before a delivery row is written.
+            # The event's final partial state is stronger evidence than the
+            # incomplete set of recorded attempts.
+            delivery_status = "partial"
+        elif accepted and len(accepted) == len(attempts):
+            delivery_status = "accepted"
+        elif accepted:
+            delivery_status = "partial"
+        elif attempts:
+            delivery_status = "rejected"
+        else:
+            delivery_status = "not_attempted"
+        sent_times = [d["sent_at"] for d in accepted if d.get("sent_at")]
+        user = counted[uid]
+        result.append({
+            "id": event.get("id"), "user_id": uid,
+            "user": user.get("nickname") or user.get("email") or "",
+            "email": user.get("email") or "",
+            "category": _push_category(event),
+            "title": event.get("title") or "", "body": event.get("body") or "",
+            "scheduled_at": event.get("scheduled_at"),
+            "sent_at": min(sent_times) if sent_times else None,
+            "last_sent_at": max(sent_times) if sent_times else None,
+            "opened_at": event.get("opened_at"),
+            "open_source": event.get("open_source"),
+            "system_push_opened_at": event.get("system_push_opened_at"),
+            "status": event.get("status") or "",
+            "delivery_status": delivery_status,
+            "platforms": sorted({str(devices.get(d.get("device_id"))) for d in accepted
+                                 if devices.get(d.get("device_id"))}),
+        })
+    result.sort(key=lambda row: max((moment for moment in (
+        row.get("last_sent_at"), row.get("system_push_opened_at"),
+        row.get("opened_at"), row.get("scheduled_at"),
+    ) if moment), default=""), reverse=True)
+    return result
 
 
 # ── Daily post cards ─────────────────────────────────────────────────────────
@@ -492,6 +643,43 @@ def _table_missing(exc: Exception) -> bool:
     )
 
 
+def record_feature_event(sb, *, user_id: str, feature: str, action: str,
+                         platform: Optional[str] = None,
+                         target_id: Optional[str] = None) -> bool:
+    """Record one authenticated action at server time; never store payload text.
+
+    The caller checks ownership of a target before invoking this function.
+    False means telemetry is unavailable and must not be shown as a measured
+    zero in the admin view.
+    """
+    row = {"user_id": user_id, "feature": feature, "action": action,
+           "platform": platform, "target_id": target_id}
+    return bool(sb.table("user_feature_events").insert(row).execute().data)
+
+
+def _fetch_by_event_ids(sb, table: str, columns: str, event_ids: list[str],
+                        truncated: list[str], *, id_column: str = "event_id",
+                        order_column: str = "created_at") -> list[dict]:
+    """Fetch child rows for the actual window's events, not an unrelated day.
+
+    Small ID batches keep PostgREST URLs bounded; one shared cap still applies
+    to the whole source, not to each batch individually.
+    """
+    rows: list[dict] = []
+    for start in range(0, len(event_ids), 100):
+        batch = event_ids[start:start + 100]
+        chunk = _page_through(
+            lambda: sb.table(table).select(columns).in_(id_column, batch).order(order_column),
+            table, truncated,
+        )
+        rows.extend(chunk)
+        if len(rows) >= ROW_CAP:
+            if table not in truncated:
+                truncated.append(table)
+            return rows[:ROW_CAP]
+    return rows
+
+
 def fetch_sources(sb, since: datetime) -> Sources:
     """Read everything the overview needs for activity at or after `since`.
 
@@ -595,12 +783,113 @@ def fetch_sources(sb, since: datetime) -> Sources:
             raise
         search_turns = []
 
+    try:
+        feature_events: Optional[list[dict]] = _page_through(
+            lambda: sb.table("user_feature_events")
+            .select("user_id,feature,action,target_id,platform,occurred_at")
+            .gte("occurred_at", since_iso).order("occurred_at"),
+            "user_feature_events", truncated,
+        )
+    except Exception as exc:
+        if not _table_missing(exc):
+            raise
+        feature_events = None
+
+    notification_columns = (
+        "id,user_id,title,body,data,scheduled_at,status,opened_at,"
+        "open_source,system_push_opened_at"
+    )
+    has_opened_column = True
+    try:
+        scheduled_events: Optional[list[dict]] = _page_through(
+            lambda: sb.table("notification_events")
+            .select(notification_columns)
+            .gte("scheduled_at", since_iso).order("scheduled_at"),
+            "notification_events", truncated,
+        )
+    except Exception as exc:
+        if _table_missing(exc):
+            scheduled_events = None
+        elif "open_source" in str(exc).lower() or "system_push_opened_at" in str(exc).lower():
+            # The second, additive entrypoint migration may land after the
+            # first. Preserve reliable content opens in that short interval.
+            notification_columns = "id,user_id,title,body,data,scheduled_at,status,opened_at"
+            scheduled_events = _page_through(
+                lambda: sb.table("notification_events").select(notification_columns)
+                .gte("scheduled_at", since_iso).order("scheduled_at"),
+                "notification_events", truncated,
+            )
+        elif "opened_at" in str(exc).lower() or "42703" in str(exc):
+            # While the migration is being rolled out, dispatch history still
+            # renders; unknown opens must not be displayed as confirmed zero.
+            has_opened_column = False
+            notification_columns = "id,user_id,title,body,data,scheduled_at,status"
+            scheduled_events = _page_through(
+                lambda: sb.table("notification_events")
+                .select(notification_columns)
+                .gte("scheduled_at", since_iso).order("scheduled_at"),
+                "notification_events", truncated,
+            )
+        else:
+            raise
+
+    notification_deliveries: Optional[list[dict]] = None
+    push_devices: Optional[list[dict]] = None
+    notification_events: Optional[list[dict]] = scheduled_events
+    if scheduled_events is not None:
+        # An older push may be opened today, or retried today after being
+        # scheduled in a previous window. Include those original messages in
+        # the ledger, instead of silently losing today's actual activity.
+        opened_events = _page_through(
+            lambda: sb.table("notification_events").select(notification_columns)
+            .gte("opened_at", since_iso).order("opened_at"),
+            "notification_events", truncated,
+        ) if has_opened_column else []
+        system_opened_events = _page_through(
+            lambda: sb.table("notification_events").select(notification_columns)
+            .gte("system_push_opened_at", since_iso).order("system_push_opened_at"),
+            "notification_events", truncated,
+        ) if "system_push_opened_at" in notification_columns else []
+        recent_attempts = _page_through(
+            lambda: sb.table("notification_deliveries").select("event_id,created_at")
+            .gte("created_at", since_iso).order("created_at"),
+            "notification_deliveries", truncated,
+        )
+        known = {str(e["id"]) for e in [*scheduled_events, *opened_events, *system_opened_events] if e.get("id")}
+        retry_ids = list(dict.fromkeys(
+            str(d["event_id"]) for d in recent_attempts
+            if d.get("event_id") and str(d["event_id"]) not in known
+        ))
+        retried_events = _fetch_by_event_ids(
+            sb, "notification_events", notification_columns, retry_ids, truncated,
+            id_column="id", order_column="scheduled_at",
+        ) if retry_ids else []
+        notification_events = list({str(e["id"]): e for e in
+                                    [*scheduled_events, *opened_events, *system_opened_events, *retried_events]
+                                    if e.get("id")}.values())
+        ids = [str(e["id"]) for e in notification_events if e.get("id")]
+        notification_deliveries = _fetch_by_event_ids(
+            sb, "notification_deliveries", "event_id,device_id,status,sent_at,created_at",
+            ids, truncated,
+        ) if ids else []
+        try:
+            push_devices = _page_through(
+                lambda: sb.table("push_devices").select("id,platform").order("created_at"),
+                "push_devices", truncated,
+            )
+        except Exception as exc:
+            if not _table_missing(exc):
+                raise
+            push_devices = []
+
     return Sources(
         users=users, sessions=sessions, user_messages=user_messages,
         visits=visits, turn_topics=turn_topics,
         visits_available=visits_available, tracking_since=tracking_since,
         truncated=truncated, daily_posts=daily_posts, daily_videos=daily_videos,
-        search_turns=search_turns,
+        search_turns=search_turns, feature_events=feature_events,
+        notification_events=notification_events,
+        notification_deliveries=notification_deliveries, push_devices=push_devices,
     )
 
 

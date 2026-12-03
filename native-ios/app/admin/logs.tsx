@@ -2,7 +2,7 @@ import { NuriTextInput } from "@/src/keyboard/AppKeyboard";
 // Chat turn performance log viewer.
 //
 // Standalone from admin.tsx so the wide table and paging state don't crowd it,
-// but it shares the same `admin_key` in localStorage, so signing in on either
+// but it shares the same `admin_key` in sessionStorage, so signing in on either
 // page covers both. Served at /admin/logs, which needs the explicit rewrite in
 // vercel.json — /admin/(.*) otherwise goes to the Python function.
 import { useCallback, useEffect, useState } from "react";
@@ -24,7 +24,6 @@ import { colors, radius, spacing } from "@/src/theme";
 const BACKEND = process.env.EXPO_PUBLIC_BACKEND_URL
   ? process.env.EXPO_PUBLIC_BACKEND_URL.replace(/\/api$/, "")
   : "";
-const EXPECTED_KEY = process.env.EXPO_PUBLIC_ADMIN_KEY || "";
 const PAGE_SIZE = 25;
 
 type Stat = { count: number; avg: number | null; p50: number | null; p95: number | null; max: number | null };
@@ -143,6 +142,7 @@ export default function AdminLogs() {
   const [key, setKey] = useState("");
   const [authed, setAuthed] = useState(false);
   const [gateError, setGateError] = useState("");
+  const [gateLoading, setGateLoading] = useState(false);
 
   const [summary, setSummary] = useState<Summary | null>(null);
   const [spend, setSpend] = useState<Spend | null>(null);
@@ -166,24 +166,35 @@ export default function AdminLogs() {
 
   useEffect(() => {
     if (Platform.OS === "web" && typeof window !== "undefined") {
-      const saved = localStorage.getItem("admin_key");
-      if (saved && (EXPECTED_KEY === "" || saved === EXPECTED_KEY)) {
-        setKey(saved);
-        setAuthed(true);
-      }
+      localStorage.removeItem("admin_key");
+      const saved = sessionStorage.getItem("admin_key");
+      if (!saved) return;
+      fetch(`${BACKEND}/admin/session`, { headers: { "x-admin-key": saved } })
+        .then((res) => {
+          if (!res.ok) throw new Error("session expired");
+          setKey(saved);
+          setAuthed(true);
+        })
+        .catch(() => sessionStorage.removeItem("admin_key"));
     }
   }, []);
 
-  const login = () => {
-    if (EXPECTED_KEY && key !== EXPECTED_KEY) {
-      setGateError("密码错误");
-      return;
-    }
-    if (Platform.OS === "web" && typeof window !== "undefined") {
-      localStorage.setItem("admin_key", key);
-    }
+  const login = async () => {
+    if (!key || gateLoading) return;
+    setGateLoading(true);
     setGateError("");
-    setAuthed(true);
+    try {
+      const res = await fetch(`${BACKEND}/admin/session`, { headers: { "x-admin-key": key } });
+      if (!res.ok) throw new Error(res.status === 403 ? "管理员密码错误" : "验证服务暂不可用");
+      if (Platform.OS === "web" && typeof window !== "undefined") {
+        sessionStorage.setItem("admin_key", key);
+      }
+      setAuthed(true);
+    } catch (e: any) {
+      setGateError(String(e?.message || e));
+    } finally {
+      setGateLoading(false);
+    }
   };
 
   const call = useCallback(
@@ -263,8 +274,8 @@ export default function AdminLogs() {
             style={styles.gateInput}
           />
           {gateError ? <Text style={styles.errorText}>{gateError}</Text> : null}
-          <Pressable onPress={login} style={styles.gateBtn}>
-            <Text style={styles.gateBtnText}>进入</Text>
+          <Pressable onPress={login} style={styles.gateBtn} disabled={gateLoading}>
+            <Text style={styles.gateBtnText}>{gateLoading ? "验证中…" : "进入"}</Text>
           </Pressable>
         </View>
       </SafeAreaView>

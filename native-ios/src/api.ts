@@ -158,6 +158,11 @@ export type RecommendationEventName =
   | "not_relevant"
   | "content_refresh";
 
+export type ActivityPlatform = "web" | "ios" | "android";
+export type ActivityFeature =
+  | "home" | "chat" | "daily_article" | "daily_video" | "community" | "nearby_activity"
+  | "tasks" | "library" | "family" | "profile" | "notifications" | "other";
+
 /** Why a parent reports an AI reply (POST .../messages/{id}/report). */
 export type ChatReportReason = "harmful" | "offensive" | "misleading" | "other";
 
@@ -644,7 +649,10 @@ export function apiErrorDetail(err: unknown): string {
 }
 
 // ── Fetch wrapper: attaches bearer token, applies a timeout ─────────────────
+const FEATURE_EVENT_PATH = "/activity/feature-event";
+
 function logRequestFailure(path: string, init: RequestInit | undefined, started: number, error: unknown) {
+  if (path === FEATURE_EVENT_PATH) return; // Best effort, including before the backend rolls out.
   // Deliberately no URL/query, identifiers, body, headers, token or Error.message.
   const route = path.split("?")[0];
   const operation = route === "/auth/me" ? "identity" : route === "/chat/main/preview" ? "chat-preview"
@@ -1150,8 +1158,8 @@ export const api = {
     return deactivatePushInstallation(installationId, token || "");
   },
   listNotifications: (limit = 30) => req<{ items: NotificationHistoryItem[] }>(`/notifications?limit=${Math.max(1, Math.min(100, Math.trunc(Number.isFinite(limit) ? limit : 30)))}`),
-  openNotification: (id: string) =>
-    req<OpenedNotification>(`/notifications/${encodeURIComponent(id)}/open`, { method: "POST" }),
+  openNotification: (id: string, entrypoint: "system_push" | "inbox" | "unknown" = "unknown") =>
+    req<OpenedNotification>(`/notifications/${encodeURIComponent(id)}/open${entrypoint === "unknown" ? "" : `?entrypoint=${entrypoint}`}`, { method: "POST" }),
   getNotificationPreferences: () => req<NotificationPreferences>("/notifications/preferences"),
   setNotificationPreferences: (patch: Partial<NotificationPreferences>) =>
     req<NotificationPreferences>("/notifications/preferences", {method:"PATCH",body:JSON.stringify(patch)}),
@@ -1232,6 +1240,13 @@ export const api = {
     platform: "web" | "ios" | "android";
   }): Promise<{ visit_id: string | null; disabled: boolean }> =>
     req(`/activity/heartbeat`, { method: "POST", body: JSON.stringify(b), keepalive: true }, 10000),
+  // The caller captures the token before dispatch so a screen viewed by one
+  // account cannot be reported using a different account's session.
+  featureScreenView: (feature: ActivityFeature, platform: ActivityPlatform, sessionToken: string) =>
+    req<unknown>(FEATURE_EVENT_PATH, {
+      method: "POST",
+      body: JSON.stringify({ feature, action: "screen_view", platform }),
+    }, 4000, sessionToken),
 
   // ── Auth ──────────────────────────────────────────────────────────────────
   // Register returns no token: it mails a code, and verifyEmail trades the

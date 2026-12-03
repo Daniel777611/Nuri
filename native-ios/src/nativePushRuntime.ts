@@ -66,6 +66,19 @@ export function safeNotificationRoute(route: unknown): string | null {
   return /^[0-9a-f-]{8,64}$/i.test(id) ? route : null;
 }
 
+/** Login may return to a validated notification route plus one fixed source
+ * marker. Keep this separate from the stricter native-payload route guard. */
+export function safeNotificationReturnRoute(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const [path, query, extra] = value.split("?");
+  if (extra) return null;
+  const safe = safeNotificationRoute(path);
+  if (!safe || !/^\/notifications\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(safe)) return null;
+  if (!query) return safe;
+  return query === "entrypoint=system_push" || query === "entrypoint=inbox"
+    ? `${safe}?${query}` : null;
+}
+
 type RuntimeDependencies = {
   register: (device: PushDeviceRegistration, session: string) => Promise<unknown>;
   deactivate: (installationId: string, session: string) => Promise<unknown>;
@@ -159,7 +172,7 @@ export class NativePushRuntime {
     this.pendingRoute = null;
     this.pendingForLogin = false;
     this.lastOpened = { route, time: (this.deps.now || Date.now)() };
-    this.deps.openRoute(route);
+    this.deps.openRoute(`${route}?entrypoint=system_push`);
   }
 
   sync(): Promise<void> {

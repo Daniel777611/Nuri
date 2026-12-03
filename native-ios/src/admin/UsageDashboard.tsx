@@ -12,6 +12,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from "react-native";
 
@@ -19,12 +20,14 @@ import { colors, radius, spacing } from "@/src/theme";
 import { Collapsible, Note } from "./AdminParts";
 
 // ── Types (mirror backend/usage_dashboard.py build_overview) ────────────────
+type FeatureActions = Partial<Record<"screen_view" | "open" | "system_push_open" | "source_click" | "chat_start", number>>;
 type DayCell = {
   turns: number;
   online_seconds: number;
   visits: number;
   first_seen: string | null;
   last_seen: string | null;
+  features?: Record<string, FeatureActions>;
 };
 type UsageUser = {
   id: string;
@@ -49,6 +52,28 @@ type Daily = {
   visits: number;
   new_users: number;
 };
+type RegistrationDay = {
+  day: string;
+  users: { id: string; email: string | null; nickname: string; created_at: string; verified: boolean }[];
+};
+type PushRow = {
+  id: string;
+  user_id: string;
+  user: string;
+  email: string | null;
+  category: string;
+  title: string;
+  body: string;
+  scheduled_at: string | null;
+  sent_at: string | null;
+  last_sent_at?: string | null;
+  opened_at: string | null;
+  open_source?: "system_push" | "inbox" | "unknown" | null;
+  system_push_opened_at?: string | null;
+  status: string;
+  delivery_status: "accepted" | "partial" | "rejected" | "not_attempted";
+  platforms: string[];
+};
 type Overview = {
   tz: string;
   days: string[];
@@ -67,6 +92,11 @@ type Overview = {
   daily: Daily[];
   hours: { turns: number[]; visits: number[] };
   users: UsageUser[];
+  registrations?: RegistrationDay[];
+  feature_tracking_since?: string | null;
+  pushes?: PushRow[];
+  pushes_available?: boolean;
+  push_tracking_since?: string | null;
   daily_posts?: DailyPosts;
   search_usage?: SearchUsage;
   topics: {
@@ -235,6 +265,18 @@ function fmtWhen(iso: string | null, tz: string): string {
   }
 }
 
+function calendarDay(iso: string, tz: string): string | null {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit",
+    }).formatToParts(new Date(iso));
+    const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+    return values.year && values.month && values.day ? [values.year, values.month, values.day].join("-") : null;
+  } catch {
+    return null;
+  }
+}
+
 // ── Component ────────────────────────────────────────────────────────────────
 export default function UsageDashboard({ adminKey, backend }: { adminKey: string; backend: string }) {
   const localTz = useMemo(browserTz, []);
@@ -366,7 +408,9 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
   }, [localTz]);
 
   const today = data?.daily[data.daily.length - 1];
-  const selectedUser = selected ? data?.users.find((u) => u.id === selected.userId) : undefined;
+  const selectedUser = selected && data?.days.includes(selected.day)
+    ? data.users.find((u) => u.id === selected.userId)
+    : undefined;
   const selectedCell = selectedUser && selected ? selectedUser.by_day[selected.day] : undefined;
 
   return (
@@ -484,10 +528,12 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
             />
           </View>
 
+          <RegistrationsSection data={data} />
+
           {/* ── Per-tester matrix ── */}
           <Text style={styles.sectionTitle}>每位测试者 · 每天</Text>
           <Text style={styles.hint}>
-            格子里的数字是当天对话轮数；灰格 = 上线了但没对话；空格 = 没来。点格子看当天在线时长和上线时间。
+            数字是当天对话轮数，灰格是有访问但没对话，点号表示仅记录到功能动作，空格表示未观察到活动。点格子查看当天详情。
           </Text>
           <Legend />
           <Matrix
@@ -504,7 +550,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
               <Text style={styles.detailTitle}>
                 {selectedUser.nickname || selectedUser.email} · {fmtDay(selected.day)}
               </Text>
-              {selectedCell ? (
+              {selectedCell && (selectedCell.turns > 0 || selectedCell.visits > 0) ? (
                 <Text style={styles.detailText}>
                   对话 {selectedCell.turns} 轮 · 在线 {fmtDuration(selectedCell.online_seconds)} ·{" "}
                   {selectedCell.visits} 次访问
@@ -513,10 +559,18 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
                     : ""}
                 </Text>
               ) : (
-                <Text style={styles.detailText}>这天没有来。</Text>
+                <Text style={styles.detailText}>没有观察到对话或访问记录。</Text>
               )}
+              <FeatureActivity
+                features={selectedCell?.features}
+                day={selected.day}
+                trackingSince={data.feature_tracking_since}
+                tz={data.tz}
+              />
             </View>
           ) : null}
+
+          <PushActivity data={data} />
 
           {/* ── The daily card: built, opened, used ── */}
           <View style={styles.panelBlock} testID="usage-daily-posts">
@@ -716,7 +770,7 @@ const CHART_H = 96;
 /** Single-series columns from one baseline. The newest column is labelled;
  *  any other column's value shows on hover (web) or tap. */
 function ColumnChart({
-  title, values, labels, format, detail, labelFor, bare, peakByDefault,
+  title, values, labels, format, detail, labelFor, bare, peakByDefault, selectedIndex, onSelectIndex,
 }: {
   title?: string;
   values: number[];
@@ -728,14 +782,17 @@ function ColumnChart({
   /** Caption the tallest column instead of the newest one when nothing is
    *  hovered — for a distribution, where "latest" means nothing. */
   peakByDefault?: boolean;
+  selectedIndex?: number;
+  onSelectIndex?: (index: number) => void;
 }) {
   const [hover, setHover] = useState<number | null>(null);
   const max = Math.max(1, ...values);
   const resting = peakByDefault ? values.indexOf(Math.max(...values)) : values.length - 1;
-  const shown = hover ?? resting;
-  const every = values.length > 20 ? Math.ceil(values.length / 8) : values.length > 10 ? 2 : 1;
-  const axisLabel = (i: number) => (labels[i].includes("-") ? fmtDay(labels[i]) : labels[i]);
-  const caption = `${hover === null && peakByDefault ? "高峰 " : ""}${
+  const focus = hover !== null && hover < values.length ? hover : selectedIndex;
+  const shown = focus ?? resting;
+  const every = values.length > 20 ? Math.ceil(values.length / 8) : 1;
+  const axisLabel = (i: number) => (labels[i]?.includes("-") ? fmtDay(labels[i]) : labels[i] ?? "");
+  const caption = `${focus === undefined && peakByDefault ? "高峰 " : ""}${
     labelFor ? labelFor(shown) : axisLabel(shown)
   }：${format(values[shown] ?? 0)}${detail ? ` · ${detail(shown)}` : ""}`;
 
@@ -754,29 +811,293 @@ function ColumnChart({
               style={styles.slot}
               onHoverIn={() => setHover(i)}
               onHoverOut={() => setHover(null)}
-              onPress={() => setHover((cur) => (cur === i ? null : i))}
+              onPress={() => {
+                if (onSelectIndex) onSelectIndex(i);
+                else setHover((cur) => (cur === i ? null : i));
+              }}
+              accessibilityRole="button"
+              accessibilityState={onSelectIndex ? { selected: selectedIndex === i } : undefined}
               accessibilityLabel={`${labelFor ? labelFor(i) : axisLabel(i)} ${format(v)}`}
             >
               <View
                 style={[
                   styles.column,
-                  { height: h, backgroundColor: MARK, opacity: hover === null || hover === i ? 1 : 0.45 },
+                  { height: h, backgroundColor: MARK, opacity: focus === undefined || focus === i ? 1 : 0.45 },
                 ]}
               />
             </Pressable>
           );
         })}
       </View>
-      <View style={styles.axis}>
-        {values.map((_, i) => (
-          <Text key={i} style={styles.axisText} numberOfLines={1}>
-            {i % every === (values.length - 1) % every ? axisLabel(i) : ""}
-          </Text>
-        ))}
-      </View>
+      {values.length > 10 ? (
+        <View style={styles.axis}>
+          <Text style={[styles.axisTick, { textAlign: "left" }]}>{axisLabel(0)}</Text>
+          <Text style={[styles.axisTick, { textAlign: "center" }]}>{axisLabel(Math.floor((values.length - 1) / 2))}</Text>
+          <Text style={[styles.axisTick, { textAlign: "right" }]}>{axisLabel(values.length - 1)}</Text>
+        </View>
+      ) : (
+        <View style={styles.axis}>
+          {values.map((_, i) => (
+            <Text key={i} style={styles.axisText} numberOfLines={1}>
+              {i % every === (values.length - 1) % every ? axisLabel(i) : ""}
+            </Text>
+          ))}
+        </View>
+      )}
     </>
   );
   return bare ? <View>{body}</View> : <View style={styles.panel}>{body}</View>;
+}
+
+const FEATURE_LABELS = {
+  daily_article: "每日文章",
+  daily_video: "YouTube 视频",
+  nearby_activity: "附近活动",
+  community: "社区",
+  other: "其他",
+  home: "首页",
+  chat: "对话",
+  tasks: "任务",
+  library: "知识库",
+  family: "家庭资料",
+  profile: "个人资料",
+  notifications: "通知内容（含历史）",
+} as const;
+const PRIMARY_FEATURES = new Set<string>(["daily_article", "daily_video", "nearby_activity", "community", "other"]);
+const ACTION_LABELS = [
+  ["screen_view", "浏览"], ["open", "打开"], ["system_push_open", "系统推送点击"],
+  ["source_click", "点来源"], ["chat_start", "发起对话"],
+] as const;
+
+function hasFeatureActivity(features?: DayCell["features"]): boolean {
+  return Object.values(features ?? {}).some((actions) =>
+    ACTION_LABELS.some(([key]) => (actions?.[key] ?? 0) > 0),
+  );
+}
+
+function FeatureActivity({
+  features, day, trackingSince, tz,
+}: {
+  features?: DayCell["features"];
+  day: string;
+  trackingSince?: string | null;
+  tz: string;
+}) {
+  const firstDay = trackingSince ? calendarDay(trackingSince, tz) : null;
+  const empty = !firstDay ? "没有可用统计" : day < firstDay ? "早于本窗口首条功能记录" : "未观察到动作";
+  return (
+    <View style={styles.detailGroup} testID="usage-feature-activity">
+      <Text style={styles.detailTitle}>当天功能动作</Text>
+      {trackingSince ? (
+        <Text style={styles.hint}>本窗口最早的功能记录：{fmtWhen(trackingSince, tz)}。无记录不代表未使用。</Text>
+      ) : (
+        <Text style={styles.hint}>暂无已知统计起始时间。未接入的功能无法统计。</Text>
+      )}
+      {Object.entries(FEATURE_LABELS).map(([key, label]) => {
+        const actions = ACTION_LABELS.flatMap(([action, name]) => {
+          const count = features?.[key]?.[action] ?? 0;
+          return count > 0 ? [`${key === "notifications" && action === "open" ? "内容打开" : name} ${count}`] : [];
+        });
+        if (!actions.length && !PRIMARY_FEATURES.has(key)) return null;
+        return (
+          <Text key={key} style={styles.detailText}>
+            {label}：{actions.length ? actions.join(" · ") : key === "nearby_activity"
+              ? "未观察到记录；未接入时不可统计"
+              : empty}
+          </Text>
+        );
+      })}
+    </View>
+  );
+}
+
+const DETAIL_PAGE_SIZE = 20;
+
+function DetailPager({ page, pages, onPage }: { page: number; pages: number; onPage: (page: number) => void }) {
+  if (pages < 2) return null;
+  return (
+    <View style={styles.detailPager}>
+      {page > 0 ? <Chip small label="上一页" active={false} onPress={() => onPage(page - 1)} /> : null}
+      <Text style={styles.postMeta}>第 {page + 1} / {pages} 页</Text>
+      {page < pages - 1 ? <Chip small label="下一页" active={false} onPress={() => onPage(page + 1)} /> : null}
+    </View>
+  );
+}
+
+function RegistrationsSection({ data }: { data: Overview }) {
+  const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const rows = data.registrations;
+  const counts = new Map(rows?.map((row) => [row.day, row.users]));
+  const activeDay = selectedDay && data.days.includes(selectedDay) ? selectedDay : data.days[data.days.length - 1];
+  if (!activeDay) return null;
+  const users = counts.get(activeDay) ?? [];
+  return (
+    <View style={styles.panelBlock} testID="usage-registrations">
+      <ColumnChart
+        bare
+        title="每日新增注册"
+        values={data.daily.map((d) => rows ? counts.get(d.day)?.length ?? 0 : d.new_users)}
+        labels={data.days}
+        format={(v) => `${v} 人`}
+        selectedIndex={data.days.indexOf(activeDay)}
+        onSelectIndex={(index) => setSelectedDay(data.days[index])}
+      />
+      <Text style={styles.hint}>
+        {rows ? "按账号创建日期统计。点日期查看注册时间与邮箱验证状态。" : "后端暂未提供注册明细；图表只显示已验证账号数。"}
+      </Text>
+      {rows ? <RegistrationList key={activeDay} day={activeDay} users={users} tz={data.tz} /> : null}
+    </View>
+  );
+}
+
+function RegistrationList({ day, users, tz }: { day: string; users: RegistrationDay["users"]; tz: string }) {
+  const [page, setPage] = useState(0);
+  const pages = Math.ceil(users.length / DETAIL_PAGE_SIZE);
+  const visiblePage = Math.max(0, Math.min(page, pages - 1));
+  return (
+    <View testID="usage-registration-detail">
+      <Text style={styles.detailTitle}>{day} · {users.length} 位新增注册</Text>
+      {!users.length ? <Text style={styles.detailText}>没有新增注册记录。</Text> : null}
+      {users.slice(visiblePage * DETAIL_PAGE_SIZE, (visiblePage + 1) * DETAIL_PAGE_SIZE).map((u) => (
+        <View key={u.id} style={styles.postRow}>
+          <Text style={styles.name}>{u.nickname || u.email || u.id}</Text>
+          {u.nickname && u.email ? <Text selectable style={styles.postMeta}>{u.email}</Text> : null}
+          <Text style={styles.detailText}>
+            注册时间：{fmtWhen(u.created_at, tz)} · {u.verified ? "邮箱已验证" : "邮箱待验证"}
+          </Text>
+        </View>
+      ))}
+      <DetailPager page={visiblePage} pages={pages} onPage={setPage} />
+    </View>
+  );
+}
+
+const PUSH_DELIVERY_LABELS: Record<PushRow["delivery_status"], string> = {
+  accepted: "推送服务已接受",
+  partial: "推送服务部分接受",
+  rejected: "推送服务拒绝",
+  not_attempted: "未记录发送尝试",
+};
+const PUSH_PLATFORMS: Record<string, string> = {
+  ios: "iOS / APNs", android: "Android / FCM", apns: "iOS / APNs", fcm: "Android / FCM",
+};
+const PUSH_CATEGORIES: Record<string, string> = {
+  article: "文章", youtube_video: "YouTube 视频", nearby_activity: "附近活动",
+  care: "NURI 关怀", community: "社区", other: "其他",
+};
+
+function PushActivity({ data }: { data: Overview }) {
+  const [page, setPage] = useState(0);
+  const [day, setDay] = useState("all");
+  const [category, setCategory] = useState("all");
+  const [query, setQuery] = useState("");
+  const [showAllStatuses, setShowAllStatuses] = useState(false);
+  const rows = data.pushes ?? [];
+  const categories = [...new Set(rows.map((row) => row.category))];
+  const filteredRows = rows.filter((row) => {
+    if (!showAllStatuses && row.delivery_status !== "accepted" && row.delivery_status !== "partial") return false;
+    if (day !== "all" && ![
+      row.sent_at, row.last_sent_at, row.opened_at, row.system_push_opened_at,
+      row.sent_at ? null : row.scheduled_at,
+    ].some((when) => when && calendarDay(when, data.tz) === day)) return false;
+    if (category !== "all" && row.category !== category) return false;
+    const needle = query.trim().toLowerCase();
+    return !needle || [row.user, row.email, row.title, row.body].some((value) =>
+      (value || "").toLowerCase().includes(needle),
+    );
+  });
+  const pages = Math.ceil(filteredRows.length / DETAIL_PAGE_SIZE);
+  const visiblePage = Math.max(0, Math.min(page, pages - 1));
+  return (
+    <Collapsible
+      title="推送通知明细"
+      summary={data.pushes_available
+        ? `服务商接受 ${rows.filter((row) => row.delivery_status === "accepted" || row.delivery_status === "partial").length} 条`
+        : "数据暂不可用"}
+      testID="usage-push-activity"
+    >
+      <Text style={styles.hint}>APNs / FCM 接受推送不等于设备送达。系统推送点击与在 App 通知历史中打开分开记录；未观察到不等于用户没有看过。</Text>
+      {!categories.includes("nearby_activity") ? (
+        <Text style={styles.hint}>当前未接入附近活动推送；这里不把未接入当成 0 次打开。</Text>
+      ) : null}
+      {data.push_tracking_since ? (
+        <Text style={styles.hint}>本窗口最早的打开记录：{fmtWhen(data.push_tracking_since, data.tz)}。</Text>
+      ) : null}
+      {data.pushes_available ? (
+        <>
+          <TextInput
+            value={query}
+            onChangeText={(value) => { setQuery(value); setPage(0); }}
+            placeholder="搜索用户、标题或推送正文"
+            accessibilityLabel="搜索推送用户或内容"
+            style={styles.pushSearch}
+          />
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.pushFilters}>
+            <View style={styles.filterRow}>
+              <Chip small label="全部日期" active={day === "all"} onPress={() => { setDay("all"); setPage(0); }} />
+              {data.days.slice().reverse().map((value) => (
+                <Chip key={value} small label={fmtDay(value)} active={day === value}
+                  onPress={() => { setDay(value); setPage(0); }} />
+              ))}
+            </View>
+          </ScrollView>
+          <View style={styles.filterRow}>
+            <Chip small label="已接受" active={!showAllStatuses}
+              onPress={() => { setShowAllStatuses(false); setPage(0); }} />
+            <Chip small label="含未发送/失败" active={showAllStatuses}
+              onPress={() => { setShowAllStatuses(true); setPage(0); }} />
+            <Chip small label="全部类别" active={category === "all"}
+              onPress={() => { setCategory("all"); setPage(0); }} />
+            {categories.map((value) => (
+              <Chip key={value} small label={PUSH_CATEGORIES[value] ?? value} active={category === value}
+                onPress={() => { setCategory(value); setPage(0); }} />
+            ))}
+          </View>
+          <Text style={styles.hint}>筛选后 {filteredRows.length} 条；日期筛选包含发送与打开动作，旧推送在新一天被点开时也会出现。</Text>
+        </>
+      ) : null}
+      {!data.pushes_available ? (
+        <Text style={styles.detailText}>推送统计来源暂不可用。</Text>
+      ) : !filteredRows.length ? (
+        <Text style={styles.detailText}>当前筛选条件下没有推送记录。</Text>
+      ) : (
+        <>
+          {filteredRows.slice(visiblePage * DETAIL_PAGE_SIZE, (visiblePage + 1) * DETAIL_PAGE_SIZE).map((row) => {
+            const platforms = [...new Set(row.platforms.map((platform) =>
+              PUSH_PLATFORMS[platform.toLowerCase()] ?? "平台未知",
+            ))].join("、");
+            const accepted = row.delivery_status === "accepted" || row.delivery_status === "partial";
+            return (
+              <View key={row.id} style={styles.postRow} testID="usage-push-row">
+                <Text style={styles.detailTitle}>{row.title || "（无标题）"}</Text>
+                {row.body ? <Text selectable style={styles.detailText}>{row.body}</Text> : null}
+                <Text style={styles.postMeta}>
+                  {row.user || row.email || "未知账号"}{row.email && row.email !== row.user ? ` (${row.email})` : ""}
+                  {row.category ? ` · ${PUSH_CATEGORIES[row.category] ?? row.category}` : ""}
+                </Text>
+                <Text style={styles.detailText}>
+                  排程：{fmtWhen(row.scheduled_at, data.tz)} · 首次接受时间：{fmtWhen(row.sent_at, data.tz)}
+                  {row.last_sent_at && row.last_sent_at !== row.sent_at ? ` · 最近接受：${fmtWhen(row.last_sent_at, data.tz)}` : ""}
+                </Text>
+                <Text style={styles.detailText}>
+                  {PUSH_DELIVERY_LABELS[row.delivery_status] ?? "接收状态未知"}
+                  {platforms ? ` · 已接受平台：${platforms}` : accepted ? " · 已接受平台未知" : ""}
+                  {row.status ? ` · 任务状态：${row.status}` : ""}
+                </Text>
+                <Text style={styles.detailText}>
+                  {row.system_push_opened_at
+                    ? `系统推送点开：${fmtWhen(row.system_push_opened_at, data.tz)}`
+                    : "未观察到系统推送点开"}
+                  {row.opened_at ? ` · 内容打开：${fmtWhen(row.opened_at, data.tz)}（${row.open_source === "inbox" ? "通知历史" : row.open_source === "system_push" ? "系统推送" : "来源未确认"}）` : " · 未观察到内容打开"}
+                </Text>
+              </View>
+            );
+          })}
+          <DetailPager page={visiblePage} pages={pages} onPage={setPage} />
+        </>
+      )}
+    </Collapsible>
+  );
 }
 
 function Legend() {
@@ -856,28 +1177,31 @@ function Matrix({
             </Text>
             {data.days.map((d) => {
               const cell = u.by_day[d];
-              const active = !!cell && (cell.turns > 0 || cell.visits > 0);
+              const present = !!cell && (cell.turns > 0 || cell.visits > 0);
+              const hasFeatures = hasFeatureActivity(cell?.features);
               const bin = cell && cell.turns ? binFor(cell.turns) : -1;
-              const fill = bin >= 0 ? RAMP[bin] : active ? PRESENT_ONLY : "transparent";
+              const fill = bin >= 0 ? RAMP[bin] : present ? PRESENT_ONLY : "transparent";
               const isSelected = selected?.userId === u.id && selected.day === d;
               return (
                 <Pressable
                   key={d}
                   onPress={() => onSelect(u.id, d)}
                   style={styles.cellHit}
-                  accessibilityLabel={`${u.email} ${d} ${cell ? `${cell.turns} 轮` : "未活跃"}`}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: isSelected }}
+                  accessibilityLabel={`${u.nickname || u.email} ${d} ${present ? `${cell.turns} 轮` : hasFeatures ? "记录到功能动作" : "未观察到活动"}`}
                 >
                   <View
                     style={[
                       styles.cell,
                       { backgroundColor: fill },
-                      !active && styles.cellEmpty,
+                      !present && styles.cellEmpty,
                       isSelected && styles.cellSelected,
                     ]}
                   >
                     {cell && cell.turns ? (
                       <Text style={[styles.cellText, bin >= 3 && { color: "#fff" }]}>{cell.turns}</Text>
-                    ) : null}
+                    ) : !present && hasFeatures ? <Text style={styles.cellText}>·</Text> : null}
                   </View>
                 </Pressable>
               );
@@ -1283,6 +1607,7 @@ const styles = StyleSheet.create({
   column: { width: "70%", maxWidth: 24, borderTopLeftRadius: 4, borderTopRightRadius: 4 },
   axis: { flexDirection: "row", marginTop: 3 },
   axisText: { flex: 1, fontSize: 9, color: INK_MUTED, textAlign: "center" },
+  axisTick: { flex: 1, fontSize: 9, color: INK_MUTED },
 
   sectionTitle: { fontSize: 13, fontWeight: "700", color: INK_SECONDARY, marginTop: spacing.sm },
   hint: { fontSize: 12, color: INK_MUTED, marginTop: 2, marginBottom: spacing.sm },
@@ -1326,6 +1651,17 @@ const styles = StyleSheet.create({
   },
   detailTitle: { fontSize: 13, fontWeight: "700", color: INK },
   detailText: { fontSize: 12, color: INK, marginTop: 4 },
+  detailGroup: { marginTop: spacing.md },
+  detailPager: {
+    flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "flex-end",
+    gap: spacing.sm, marginTop: spacing.sm,
+  },
+  pushSearch: {
+    borderWidth: 1, borderColor: colors.border, borderRadius: radius.md,
+    color: INK, backgroundColor: colors.surface, paddingHorizontal: spacing.sm,
+    paddingVertical: 8, marginVertical: spacing.sm, fontSize: 13,
+  },
+  pushFilters: { marginBottom: spacing.sm },
 
   hbarRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginVertical: 3 },
   hbarLabel: { width: 64, fontSize: 12, color: INK },

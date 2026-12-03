@@ -422,9 +422,10 @@ async def _protect_personalized_feed_cache(request: Request, call_next):
         re.search(r"/feed/[^/]+/(?:detail|research)$", path)
     )
     is_private_chat = path.startswith("/api/chat/")
-    if is_private_feed or is_private_chat:
+    is_private_admin = path.startswith(("/admin/", "/api/admin/"))
+    if is_private_feed or is_private_chat or is_private_admin:
         response.headers["Cache-Control"] = "private, no-store"
-        response.headers["Vary"] = "Authorization"
+        response.headers["Vary"] = "x-admin-key" if is_private_admin else "Authorization"
     return response
 api = APIRouter(prefix="/api")
 
@@ -1683,6 +1684,11 @@ class DailyPostEventIn(BaseModel):
 async def daily_post_event(row_id: str, body: DailyPostEventIn, uid: str = Depends(_req_uid)):
     """First open / tap-through / chat of today's card, for the dashboard."""
     recorded = await feed_daily_post.record_event(uid, row_id, body.event)
+    if recorded and body.event != "chat":
+        await _record_feature_usage(
+            uid, "daily_article", body.event,
+            target_id=row_id,
+        )
     return {"recorded": recorded}
 
 
@@ -1727,6 +1733,11 @@ async def get_daily_video_summary(
 @api.post("/feed/daily-video/{row_id}/events", status_code=status.HTTP_202_ACCEPTED)
 async def daily_video_event(row_id: str, body: DailyPostEventIn, uid: str = Depends(_req_uid)):
     recorded = await feed_daily_video.record_event(uid, row_id, body.event)
+    if recorded and body.event != "chat":
+        await _record_feature_usage(
+            uid, "daily_video", body.event,
+            target_id=row_id,
+        )
     return {"recorded": recorded}
 
 
@@ -3229,6 +3240,46 @@ class HeartbeatIn(BaseModel):
     platform: Optional[Literal["web", "ios", "android"]] = None
 
 
+class FeatureEventIn(BaseModel):
+    # Fixed categories only; no arbitrary path, content, or family data.
+    feature: Literal[
+        "home", "chat", "daily_article", "daily_video", "community",
+        "nearby_activity", "tasks", "library", "family", "profile",
+        "notifications", "other",
+    ]
+    action: Literal["screen_view"] = "screen_view"
+    platform: Literal["web", "ios", "android"]
+
+
+async def _record_feature_usage(uid: str, feature: str, action: str,
+                                *, platform: Optional[str] = None,
+                                target_id: Optional[str] = None) -> bool:
+    """Telemetry must never break the parent's requested app action."""
+    sb = _get_supabase()
+    if not sb:
+        return False
+    try:
+        return await anyio.to_thread.run_sync(
+            lambda: usage_dashboard.record_feature_event(
+                sb, user_id=uid, feature=feature, action=action,
+                platform=platform, target_id=target_id,
+            )
+        )
+    except Exception as exc:
+        logger.warning("feature_usage_failed", extra={
+            "event": "feature_usage_failed", "error_type": type(exc).__name__,
+        })
+        return False
+
+
+@api.post("/activity/feature-event", status_code=status.HTTP_202_ACCEPTED)
+async def activity_feature_event(body: FeatureEventIn, uid: str = Depends(_req_uid)):
+    """Record a signed-in user's screen entry at server time, without URL/PII."""
+    return {"recorded": await _record_feature_usage(
+        uid, body.feature, body.action, platform=body.platform,
+    )}
+
+
 @api.post("/activity/heartbeat")
 async def activity_heartbeat(body: HeartbeatIn, uid: str = Depends(_req_uid)):
     """One beat a minute while the app is open and in use; feeds the online
@@ -4617,11 +4668,13 @@ async def start_session(body: StartChatRequest, uid: str = Depends(_req_uid)):
     # A daily post card lives in one parent's row, not the shared catalogue:
     # it opens only for its owner, and brings its title and context with it.
     marker_extra: Optional[dict] = None
+    card_tracking: Optional[tuple[str, str]] = None
     if body.card_id and body.card_id.startswith(feed_daily_post.CARD_ID_PREFIX):
         marker_extra = await feed_daily_post.marker_fields(uid, body.card_id)
         if marker_extra is None:
             body = body.model_copy(update={"card_id": None})
         else:
+            card_tracking = ("daily_article", body.card_id[len(feed_daily_post.CARD_ID_PREFIX):])
             await feed_daily_post.record_event(
                 uid, body.card_id[len(feed_daily_post.CARD_ID_PREFIX):], "chat",
             )
@@ -4630,6 +4683,7 @@ async def start_session(body: StartChatRequest, uid: str = Depends(_req_uid)):
         if marker_extra is None:
             body = body.model_copy(update={"card_id": None})
         else:
+            card_tracking = ("daily_video", body.card_id[len(feed_daily_video.CARD_ID_PREFIX):])
             await feed_daily_video.record_event(
                 uid, body.card_id[len(feed_daily_video.CARD_ID_PREFIX):], "chat",
             )
@@ -4644,6 +4698,8 @@ async def start_session(body: StartChatRequest, uid: str = Depends(_req_uid)):
         # every card had a session of its own.
         if body.card_id:
             await _append_card_marker(existing["id"], body.card_id, marker_extra)
+        if card_tracking:
+            await _record_feature_usage(uid, card_tracking[0], "chat_start", target_id=card_tracking[1])
         return existing
 
     card_id = body.card_id
@@ -4678,6 +4734,8 @@ async def start_session(body: StartChatRequest, uid: str = Depends(_req_uid)):
                 await _ensure_initial_greeting(winner, uid, wait_for_peer=True)
                 if body.card_id:
                     await _append_card_marker(winner["id"], body.card_id, marker_extra)
+                if card_tracking:
+                    await _record_feature_usage(uid, card_tracking[0], "chat_start", target_id=card_tracking[1])
                 return winner
         except HTTPException:
             pass
@@ -4686,6 +4744,8 @@ async def start_session(body: StartChatRequest, uid: str = Depends(_req_uid)):
     await _ensure_initial_greeting(session, uid)
     if body.card_id:
         await _append_card_marker(session["id"], body.card_id, marker_extra)
+    if card_tracking:
+        await _record_feature_usage(uid, card_tracking[0], "chat_start", target_id=card_tracking[1])
 
     return session
 
@@ -6755,7 +6815,9 @@ async def read_notification(notification_id: str, uid: str = Depends(_req_uid)):
 
 
 @api.post("/notifications/{notification_id}/open")
-async def open_notification(notification_id: str, uid: str = Depends(_req_uid)):
+async def open_notification(notification_id: str,
+                            entrypoint: Literal["system_push", "inbox", "unknown"] = "unknown",
+                            uid: str = Depends(_req_uid)):
     """Carry a tapped notification into the conversation, and say where it is.
 
     A tap lands in the one NURI conversation, with NURI having spoken:
@@ -6841,7 +6903,7 @@ async def open_notification(notification_id: str, uid: str = Depends(_req_uid)):
         }
 
     message = {
-        "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"nuri:notification-open:{notification_id}")),
+        "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"nuri:notification-open:{row['id']}")),
         "session_id": session["id"],
         "role": "ai", "text": text, "quick_replies": [],
         "transition": transition,
@@ -6857,6 +6919,25 @@ async def open_notification(notification_id: str, uid: str = Depends(_req_uid)):
         if not await _chat_row_by_id(chat_sb, "chat_messages", message["id"],
                                      session_id=session["id"]):
             _raise_chat_storage_error("notification message insert", e)
+
+    # A request is only an open once the chat marker exists. The guarded update
+    # preserves the first timestamp across retries, including concurrent taps.
+    try:
+        await anyio.to_thread.run_sync(
+            lambda: sb.table("notification_events").update({
+                "opened_at": _now(), "open_source": entrypoint,
+            })
+            .eq("id", row["id"]).eq("user_id", uid).is_("opened_at", "null").execute()
+        )
+        if entrypoint == "system_push":
+            await anyio.to_thread.run_sync(
+                lambda: sb.table("notification_events").update({"system_push_opened_at": _now()})
+                .eq("id", row["id"]).eq("user_id", uid)
+                .is_("system_push_opened_at", "null").execute()
+            )
+    except Exception as exc:
+        # Telemetry must not block navigation into the now-durable conversation.
+        logger.warning("notification open timestamp unavailable: %s", type(exc).__name__)
 
     return {
         "session_id": session["id"],
@@ -7253,6 +7334,12 @@ async def ask(req: AskRequest):
     return {"answer": answer, "chunks": chunks, "scores": scores}
 
 # ── Admin endpoints ───────────────────────────────────────────────────────────
+
+@app.get("/admin/session")
+async def admin_session(_: None = Depends(_require_admin)):
+    """Validate a typed admin key server-side; never bundle it in the app."""
+    return {"ok": True}
+
 
 @app.get("/admin/books")
 async def admin_list_books(_: None = Depends(_require_admin)):

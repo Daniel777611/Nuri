@@ -11,7 +11,8 @@ import { useEffect, useRef } from "react";
 import { AppState, Platform } from "react-native";
 import { usePathname } from "expo-router";
 
-import { api, auth } from "./api";
+import { api, auth, type ActivityFeature } from "./api";
+import { shellKind } from "./nativeShell";
 import { isPreviewMode } from "./preview-api";
 
 const BEAT_MS = 60_000;
@@ -20,11 +21,59 @@ const WEB_IDLE_MS = 5 * 60_000;
 // minute later — but not more often than this.
 const MIN_GAP_MS = 15_000;
 
+// Expo's pathname omits route groups and query parameters. Use only the first
+// segment to choose a fixed category; never send a route, ID or query string.
+const NON_FEATURE_SCREENS = new Set([
+  "admin", "login", "onboarding", "register", "verify-email", "forgot-password", "welcome",
+  "preview", "source-preview", "uiux48-gallery",
+]);
+
+export function featureForPathname(pathname: string): ActivityFeature | null {
+  if (!pathname.startsWith("/")) return null;
+  const segment = pathname.split("/", 2)[1];
+  if (NON_FEATURE_SCREENS.has(segment) || segment.startsWith("guest-")) return null;
+  switch (segment) {
+    case "": return "home";
+    case "chat": case "chats": return "chat";
+    case "daily-post": return "daily_article";
+    case "daily-video": return "daily_video";
+    case "community": return "community";
+    case "nearby-activity": case "nearby-activities": return "nearby_activity";
+    case "task": case "tasks": return "tasks";
+    case "detail": case "knowledge": case "library": case "saved": return "library";
+    case "child": case "family": case "growth-calendar": return "family";
+    case "profile": return "profile";
+    case "notification-settings": case "notifications": return "notifications";
+    default: return "other";
+  }
+}
+
 export function useActivityHeartbeat() {
   const pathname = usePathname() || "";
   // Someone reading the dashboard is not a parent using the app.
   const onAdmin = pathname.startsWith("/admin");
   const beatRef = useRef<(() => void) | null>(null);
+  const lastScreenPath = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (isPreviewMode) return;
+    const screenPath = pathname === "/" ? pathname : pathname.replace(/\/+$/, "");
+    const feature = featureForPathname(screenPath);
+    const platform = shellKind() || Platform.OS;
+    if (!feature || (platform !== "web" && platform !== "ios" && platform !== "android")) {
+      lastScreenPath.current = null;
+      return;
+    }
+    if (lastScreenPath.current === screenPath) return;
+    lastScreenPath.current = screenPath;
+    const generation = auth.getSessionGeneration();
+    // Keep page views separate from heartbeats and content interactions. Don't
+    // cancel a view just because the parent navigates again before storage reads.
+    void auth.getToken().then((token) => {
+      if (!token || generation !== auth.getSessionGeneration()) return;
+      return api.featureScreenView(feature, platform, token);
+    }).catch(() => {});
+  }, [pathname]);
 
   useEffect(() => {
     beatRef.current?.();
@@ -34,7 +83,7 @@ export function useActivityHeartbeat() {
     if (isPreviewMode || onAdmin) return;
 
     const isWeb = Platform.OS === "web" && typeof document !== "undefined";
-    const platform = isWeb ? "web" : Platform.OS === "ios" ? "ios" : "android";
+    const platform = shellKind() || (isWeb ? "web" : Platform.OS === "ios" ? "ios" : "android");
     let visitId: string | null = null;
     let disabled = false;
     let inFlight = false;

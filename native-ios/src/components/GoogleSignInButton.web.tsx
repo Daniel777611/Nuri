@@ -20,7 +20,7 @@ import { apiErrorDetail, auth } from "@/src/api";
 import { useT, translate } from "@/src/i18n";
 import { useAccountScope, useAccountState } from "@/src/useAccountState";
 import { signInWithNativeGoogle, type GoogleStorageFailure } from "@/src/googleSignInSession";
-import { safeNotificationRoute } from "@/src/nativePushRuntime";
+import { safeNotificationReturnRoute } from "@/src/nativePushRuntime";
 import { isNativeShell, shellSignsInWithGoogle } from "@/src/nativeShell.web";
 import { colors, spacing, type } from "@/src/theme";
 
@@ -119,8 +119,7 @@ export default function GoogleSignInButton({ disabled = false, returnTo, acquire
         retryLocalFailure: !!failure,
         obtainCredential,
         navigate: (onboarded) => {
-          const candidate = safeNotificationRoute(returnTo);
-          const notification = candidate && /^\/notifications\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(candidate) ? candidate : null;
+          const notification = safeNotificationReturnRoute(returnTo);
           router.replace(onboarded ? (notification ?? "/(tabs)") as never : "/onboarding");
         },
       });

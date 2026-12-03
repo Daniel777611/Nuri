@@ -4,7 +4,7 @@
 // memory_taxonomy.py and critical_periods.py). Read-only: the split lives in
 // code so the extractor, the calendar and the push ranking agree.
 //
-// Shares `admin_key` in localStorage with /admin. Served at /admin/memory via
+// Shares the short-lived `admin_key` in sessionStorage with /admin. Served at /admin/memory via
 // the explicit rewrite in vercel.json.
 import { useCallback, useEffect, useState } from "react";
 import { ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
@@ -31,7 +31,7 @@ export default function AdminMemoryProfile() {
   const [tab, setTab] = useState<"memory" | "periods">("memory");
 
   useEffect(() => {
-    if (Platform.OS === "web" && typeof window !== "undefined") setKey(localStorage.getItem("admin_key") || "");
+    if (Platform.OS === "web" && typeof window !== "undefined") setKey(sessionStorage.getItem("admin_key") || "");
     else setKey("");
   }, []);
 
