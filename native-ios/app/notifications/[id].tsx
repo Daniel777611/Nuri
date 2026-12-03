@@ -16,6 +16,7 @@ import { api, auth, ApiError, isAuthError } from "@/src/api";
 import { colors, radius, spacing, type } from "@/src/theme";
 import { useT } from "@/src/i18n";
 import { safeNotificationRoute } from "@/src/nativePushRuntime";
+import { shellKind } from "@/src/nativeShell";
 
 type LoadState = { kind: "loading" } | { kind: "missing" } | { kind: "error" };
 
@@ -37,7 +38,11 @@ export default function NotificationScreen() {
     const revision = sessionRevisionRef.current;
     const requestIsCurrent = () => mountedRef.current && requestSequenceRef.current === request && sessionRevisionRef.current === revision;
     const notificationRoute = typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? safeNotificationRoute(`/notifications/${id}`) : null;
-    const source = entrypoint === "system_push" || entrypoint === "inbox" ? entrypoint : "unknown";
+    // Existing WebView shells load the validated /notifications/<id> URL
+    // directly on a cold-start push. In the shell that unmarked route is a
+    // system notification; ordinary browser links remain source-unknown.
+    const source = entrypoint === "system_push" || entrypoint === "inbox"
+      ? entrypoint : shellKind() ? "system_push" : "unknown";
     if (!notificationRoute) {
       setState({ kind: "missing" });
       return;
