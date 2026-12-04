@@ -654,7 +654,7 @@ def test_admin_responses_are_private_even_on_denial(monkeypatch):
         client.get("/admin/session", headers={"x-admin-key": "server-only-key"}),
     ):
         assert response.headers["cache-control"] == "private, no-store"
-        assert response.headers["vary"] == "x-admin-key"
+        assert "x-admin-key" in {name.strip().lower() for name in response.headers["vary"].split(",")}
 
 
 def test_older_pushes_opened_or_retried_today_stay_in_today_window():

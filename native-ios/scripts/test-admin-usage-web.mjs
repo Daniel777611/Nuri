@@ -13,6 +13,22 @@ const key = 'synthetic-admin-key';
 const day = '2026-12-01';
 const previousDay = '2026-11-30';
 const timestamp = (date) => `${date}T16:00:00Z`;
+const fixturePhoto = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=';
+
+function conversationFixture(params) {
+  if (params.get('user_id') !== 'fixture-1') return null;
+  const session = params.get('session_id');
+  if (!session) {
+    return { items: [{ id: 'review-session', title: 'Fixture session', created_at: timestamp(day) }], next_cursor: null };
+  }
+  if (session !== 'review-session') return null;
+  return params.has('cursor')
+    ? { items: [{ id: 'followup', role: 'user', text: 'Fixture follow-up', created_at: timestamp(day), rating: null, image_available: false }], next_cursor: null }
+    : { items: [
+      { id: 'parent-photo', role: 'user', text: 'Fixture question', created_at: timestamp(day), rating: null, image_available: true },
+      { id: 'reply', role: 'ai', text: 'Fixture reply', created_at: timestamp(day), rating: 'like', image_available: false },
+    ], next_cursor: 'fixture-page-two' };
+}
 const person = (n, date = day) => ({
   id: `fixture-${n}`, email: `fixture-${n}@example.invalid`, nickname: `Fixture ${n}`,
   created_at: timestamp(date), verified: n % 2 === 1,
@@ -78,7 +94,13 @@ async function serveFixture() {
       const { pathname, searchParams } = new URL(request.url, 'http://127.0.0.1');
       if (pathname.startsWith('/admin/')) {
         calls.push({ pathname, params: Object.fromEntries(searchParams), key: request.headers['x-admin-key'] });
-        const result = pathname === '/admin/usage/overview' ? overview(searchParams) : mockResponses[pathname];
+        let result = mockResponses[pathname];
+        if (pathname === '/admin/usage/overview') result = overview(searchParams);
+        if (pathname === '/admin/usage/conversations') result = conversationFixture(searchParams);
+        if (pathname === '/admin/usage/conversations/photos' && searchParams.get('user_id') === 'fixture-1'
+          && searchParams.get('session_id') === 'review-session' && searchParams.get('message_id') === 'parent-photo') {
+          result = searchParams.has('index') ? { photo: fixturePhoto } : { thumbnails: [fixturePhoto] };
+        }
         if (request.method !== 'GET' || !result) throw new Error(`Unexpected mock request: ${request.method} ${pathname}`);
         const allowed = request.headers['x-admin-key'] === key;
         response.writeHead(allowed ? 200 : 403, { 'content-type': 'application/json' });
@@ -170,6 +192,28 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await expect(activity).toContainText('附近活动：打开 1');
     await expect(activity).toContainText('社区：发起对话 1');
     await shot(page.getByTestId('usage-cell-detail'), 'features');
+
+    await expect(dashboard.getByTestId('usage-review-user')).toHaveCount(1);
+    assert.ok(!fixture.calls.some(({ pathname }) => pathname.startsWith('/admin/usage/conversations')));
+    await dashboard.getByTestId('usage-review-user').click();
+    const review = page.getByTestId('conversation-review');
+    await expect(review).toBeVisible();
+    await review.getByRole('button', { name: /Fixture session/ }).click();
+    await expect(review).toContainText(/Fixture question[\s\S]*点赞[\s\S]*Fixture reply/);
+    assert.ok(!fixture.calls.some(({ pathname }) => pathname.endsWith('/conversations/photos')));
+    await review.getByRole('button', { name: '查看照片' }).click();
+    await review.getByRole('button', { name: '查看原图 1' }).click();
+    await expect(review.getByLabel('会话照片原图')).toBeVisible();
+    await expect.poll(() => fixture.calls.some(({ pathname, params, key: sent }) =>
+      pathname.endsWith('/conversations/photos') && params.index === '0' && sent === key)).toBe(true);
+    await review.getByRole('button', { name: '下一页' }).click();
+    await expect(review.getByText('Fixture follow-up')).toBeVisible();
+    await review.getByRole('button', { name: '上一页' }).click();
+    await expect(review.getByText('Fixture question')).toBeVisible();
+    await review.getByRole('button', { name: '返回会话列表' }).click();
+    await expect(review.getByText('Fixture session')).toBeVisible();
+    await review.getByRole('button', { name: '关闭' }).click();
+    await expect(review).toHaveCount(0);
 
     const pushes = page.getByTestId('usage-push-activity');
     await pushes.getByRole('button', { name: /推送通知明细/ }).click();

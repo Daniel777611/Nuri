@@ -25,11 +25,15 @@ class Query:
     def in_(self, key, values): self.filters.append(lambda row: row.get(key) in set(values)); return self
     def lt(self, key, value): self.filters.append(lambda row: str(row.get(key) or "") < str(value)); return self
     def or_(self, expression):
-        match = re.fullmatch(r"created_at\.lt\.(.+),and\(created_at\.eq\.\1,id\.lt\.(.+)\)", expression)
+        match = re.fullmatch(r"created_at\.(lt|gt)\.(.+),and\(created_at\.eq\.\2,id\.\1\.(.+)\)", expression)
         assert match, expression
-        stamp, message_id = (json.loads(part) for part in match.groups())
+        direction, stamp_raw, id_raw = match.groups()
+        stamp, message_id = json.loads(stamp_raw), json.loads(id_raw)
         cursor_key = (main.core_temporal.parse_created_at(stamp), message_id)
-        self.filters.append(lambda row: (main.core_temporal.parse_created_at(row.get("created_at")), row["id"]) < cursor_key)
+        def matches_cursor(row):
+            row_key = (main.core_temporal.parse_created_at(row.get("created_at")), row["id"])
+            return row_key < cursor_key if direction == "lt" else row_key > cursor_key
+        self.filters.append(matches_cursor)
         return self
     def order(self, key, desc=False): self.orders.append((key, desc)); return self
     def limit(self, count): self.limit_count = count; return self
@@ -169,6 +173,74 @@ def _photo(color, size):
     with BytesIO() as output:
         Image.new("RGB", size, color).save(output, format="JPEG")
         return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii")
+
+
+def test_admin_review_reads_original_chat_in_order_without_loading_photos(monkeypatch):
+    db = _setup(monkeypatch, 37)
+    db.tables["users"] = [{"id": "u1", "allow_history_training": True}]
+    for row in db.tables["chat_messages"]:
+        row["created_at"] = "2026-01-01T00:00:00Z"
+    db.tables["chat_messages"][1].update(text="Original question", image_base64=_photo("red", (32, 32)))
+    db.tables["chat_messages"][29].update(role="ai", transition={"kind": main._GENERATION_CLAIM_KIND})
+    db.tables["chat_message_feedback"] = [
+        {"user_id": "u1", "session_id": "s1", "message_id": "m002", "rating": "like"},
+        {"user_id": "other", "session_id": "s1", "message_id": "m004", "rating": "dislike"},
+    ]
+    monkeypatch.setattr(main, "ADMIN_KEY", "synthetic-admin-key")
+    client = TestClient(main.app, headers={"x-admin-key": "synthetic-admin-key"})
+    path = "/admin/usage/conversations"
+    listing = client.get(path, params={"user_id": "u1"})
+    assert listing.status_code == 200
+    assert [row["id"] for row in listing.json()["items"]] == ["s1"]
+    assert "no-store" in listing.headers["cache-control"]
+
+    selected = {"user_id": "u1", "session_id": "s1"}
+    first = client.get(path, params=selected)
+    assert first.status_code == 200
+    page_one = first.json()
+    assert page_one["items"][1]["text"] == "Original question"
+    assert page_one["items"][1]["image_available"] is True
+    assert page_one["items"][2]["rating"] == "like"
+    assert page_one["items"][4]["rating"] is None
+    next_page = client.get(path, params={**selected, "cursor": page_one["next_cursor"]})
+    assert next_page.status_code == 200
+    assert next_page.json()["next_cursor"] is None
+    rows = page_one["items"] + next_page.json()["items"]
+    assert [row["id"] for row in rows] == [f"m{i:03d}" for i in range(37) if i != 29]
+    assert all("image_base64" not in columns for table, columns in db.selects if table == "chat_messages")
+
+
+def test_admin_review_permissions_apply_to_text_and_photo_requests(monkeypatch):
+    db = _setup(monkeypatch, 2)
+    db.tables["users"] = [
+        {"id": "u1", "allow_history_training": True},
+        {"id": "u2", "allow_history_training": True},
+    ]
+    red = _photo("red", (32, 32))
+    blue = _photo("blue", (64, 64))
+    db.tables["chat_messages"][1]["image_base64"] = json.dumps([red, blue])
+    monkeypatch.setattr(main, "ADMIN_KEY", "synthetic-admin-key")
+    client = TestClient(main.app)
+    key = {"x-admin-key": "synthetic-admin-key"}
+    path = "/admin/usage/conversations"
+    selected = {"user_id": "u1", "session_id": "s1"}
+    photos = {**selected, "message_id": "m001"}
+    assert client.get(path, params=selected).status_code == 403
+    assert client.get(path + "/photos", params=photos).status_code == 403
+    assert db.selects == []
+    assert client.get(path, params={**selected, "user_id": "u2"}, headers=key).status_code == 404
+    assert client.get(path + "/photos", params={**photos, "user_id": "u2"}, headers=key).status_code == 404
+    assert client.get(path + "/photos", params={**photos, "message_id": "missing"}, headers=key).status_code == 404
+    thumbs = client.get(path + "/photos", params=photos, headers=key)
+    assert len(thumbs.json()["thumbnails"]) == 2
+    assert "no-store" in thumbs.headers["cache-control"]
+    original = client.get(path + "/photos", params={**photos, "index": 1}, headers=key)
+    assert original.json() == {"photo": blue}
+    db.tables["users"][0]["allow_history_training"] = False
+    db.selects.clear()
+    assert client.get(path, params=selected, headers=key).status_code == 403
+    assert client.get(path + "/photos", params=photos, headers=key).status_code == 403
+    assert all(table == "users" for table, _ in db.selects)
 
 
 def test_opt_in_history_has_all_records_links_and_annotations_without_selecting_photo_bytes(monkeypatch):

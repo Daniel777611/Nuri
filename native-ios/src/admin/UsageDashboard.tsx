@@ -18,6 +18,7 @@ import {
 
 import { colors, radius, spacing } from "@/src/theme";
 import { Collapsible, Note } from "./AdminParts";
+import ConversationReview from "./ConversationReview";
 
 // ── Types (mirror backend/usage_dashboard.py build_overview) ────────────────
 type FeatureActions = Partial<Record<"screen_view" | "open" | "system_push_open" | "source_click" | "chat_start", number>>;
@@ -287,6 +288,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [selected, setSelected] = useState<{ userId: string; day: string } | null>(null);
+  const [reviewUser, setReviewUser] = useState<UsageUser | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [hourMode, setHourMode] = useState<"turns" | "visits">("turns");
 
@@ -533,7 +535,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
           {/* ── Per-tester matrix ── */}
           <Text style={styles.sectionTitle}>每位测试者 · 每天</Text>
           <Text style={styles.hint}>
-            数字是当天对话轮数，灰格是有访问但没对话，点号表示仅记录到功能动作，空格表示未观察到活动。点格子查看当天详情。
+            数字是当天对话轮数，灰格是有访问但没对话，点号表示仅记录到功能动作，空格表示未观察到活动。点格子查看当天详情，点「查看问答」打开该账号的会话。
           </Text>
           <Legend />
           <Matrix
@@ -543,6 +545,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
               setSelected((cur) => (cur?.userId === userId && cur.day === day ? null : { userId, day }))
             }
             onToggleInternal={toggleInternal}
+            onReview={setReviewUser}
             togglingId={togglingId}
           />
           {selectedUser && selected ? (
@@ -699,6 +702,17 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
         </>
       ) : !error && loading ? (
         <ActivityIndicator color={MARK} style={{ marginVertical: spacing.lg }} />
+      ) : null}
+      {reviewUser ? (
+        <ConversationReview
+          key={reviewUser.id}
+          adminKey={adminKey}
+          backend={backend}
+          userId={reviewUser.id}
+          userName={reviewUser.nickname || "家长账号"}
+          formatTime={(timestamp) => fmtWhen(timestamp, data?.tz ?? tz)}
+          onClose={() => setReviewUser(null)}
+        />
       ) : null}
     </View>
   );
@@ -1126,12 +1140,13 @@ const STAT_COLS = [
 const CELL = 30;
 
 function Matrix({
-  data, selected, onSelect, onToggleInternal, togglingId,
+  data, selected, onSelect, onToggleInternal, onReview, togglingId,
 }: {
   data: Overview;
   selected: { userId: string; day: string } | null;
   onSelect: (userId: string, day: string) => void;
   onToggleInternal: (u: UsageUser) => void;
+  onReview: (u: UsageUser) => void;
   togglingId: string | null;
 }) {
   if (!data.users.length) {
@@ -1165,6 +1180,11 @@ function Matrix({
               <Text style={styles.email} numberOfLines={1}>
                 {u.email}
               </Text>
+              <Pressable accessibilityRole="button" testID="usage-review-user"
+                accessibilityLabel={"查看问答 " + (u.nickname || u.email)}
+                onPress={() => onReview(u)} style={styles.reviewLink}>
+                <Text style={styles.reviewLinkText}>查看问答</Text>
+              </Pressable>
             </View>
             <Text style={[styles.td, { width: 58 }]}>
               {u.days_active}/{data.days.length}
@@ -1629,6 +1649,8 @@ const styles = StyleSheet.create({
   },
   name: { fontSize: 12, fontWeight: "600", color: INK },
   email: { fontSize: 10, color: INK_MUTED },
+  reviewLink: { alignSelf: "flex-start", paddingVertical: 4, paddingRight: 8 },
+  reviewLinkText: { fontSize: 12, fontWeight: "600", color: INK_SECONDARY, textDecorationLine: "underline" },
   td: { fontSize: 12, color: INK },
   cellHit: { width: CELL, height: CELL, alignItems: "center", justifyContent: "center" },
   // 2px of surface between neighbours comes from the cell being 26 in a 30 slot.

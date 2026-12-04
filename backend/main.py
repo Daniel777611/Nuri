@@ -5047,6 +5047,11 @@ async def get_chat_message_photos(
         raise HTTPException(422, "Invalid chat photo index")
     sb = _require_chat_storage()
     await _load_owned_session(session_id, uid, sb)
+    payload = await _chat_message_photo_payload(sb, session_id, message_id, index)
+    return JSONResponse(payload, headers={"Cache-Control": "private, no-store", "Vary": "Authorization"})
+
+
+async def _chat_message_photo_payload(sb, session_id: str, message_id: str, index: Optional[int]) -> dict:
     try:
         result = await anyio.to_thread.run_sync(
             lambda: sb.table("chat_messages").select("image_base64")
@@ -5064,10 +5069,9 @@ async def get_chat_message_photos(
         raise HTTPException(404, "Chat photo unavailable") from None
     if not photos or (index is not None and index >= len(photos)):
         raise HTTPException(404, "Chat photo unavailable")
-    payload = {"photo": photos[index]} if index is not None else {
+    return {"photo": photos[index]} if index is not None else {
         "thumbnails": await anyio.to_thread.run_sync(core_image_input.chat_photo_thumbnails, photos),
     }
-    return JSONResponse(payload, headers={"Cache-Control": "private, no-store", "Vary": "Authorization"})
 
 
 async def _load_finished_ai_reply(sb, session_id: str, message_id: str) -> dict:
@@ -8187,6 +8191,112 @@ async def admin_usage_overview(
         sources, days=days, tz=zone, now=now, include_internal=include_internal,
         test_emails=push_service.tester_emails(),
     )
+
+
+def _require_review_account(sb, user_id: str) -> None:
+    try:
+        accounts = (sb.table("users").select("allow_history_training")
+                    .eq("id", user_id).limit(1).execute().data or [])
+    except Exception as exc:
+        logger.warning("admin_conversation_preference_unavailable", extra={"error_type": type(exc).__name__})
+        raise HTTPException(503, "Conversation review unavailable") from None
+    if not accounts:
+        raise HTTPException(404, "Account not found")
+    # Honor the existing history opt-out for product-improvement review.
+    if accounts[0].get("allow_history_training") is not True:
+        raise HTTPException(403, "Conversation review unavailable for this account")
+
+
+@app.get("/admin/usage/conversations")
+async def admin_review_conversations(
+    user_id: str = Query(min_length=1, max_length=128),
+    session_id: Optional[str] = Query(default=None, min_length=1, max_length=128),
+    cursor: Optional[str] = Query(default=None, max_length=512),
+    _: None = Depends(_require_admin),
+):
+    """Read one account's chat sessions or one of its transcripts for product review."""
+    sb = _get_supabase()
+    if not sb:
+        raise HTTPException(503, "Conversation review unavailable")
+    cursor_key = _decode_history_cursor(cursor) if cursor is not None else None
+    page_size = 30
+
+    def read_page():
+        sessions = sb.table("chat_sessions").select("id,title,created_at").eq("user_id", user_id)
+        if session_id is None:
+            query = sessions
+        else:
+            if not sessions.eq("id", session_id).limit(1).execute().data:
+                raise HTTPException(404, "Conversation not found")
+            query = sb.table("chat_messages").select("id,role,text,transition,created_at").eq("session_id", session_id)
+            query = query.in_("role", ["user", "ai"])
+
+        newest_first = session_id is None
+        if cursor_key is not None:
+            stamp, row_id = cursor_key
+            compare = "lt" if newest_first else "gt"
+            query = query.or_(f"created_at.{compare}.{stamp},and(created_at.eq.{stamp},id.{compare}.{row_id})")
+        rows = query.order("created_at", desc=newest_first).order("id", desc=newest_first).limit(page_size + 1).execute().data or []
+        next_cursor = _encode_history_cursor(rows[page_size - 1]) if len(rows) > page_size else None
+        rows = rows[:page_size]
+        if not rows:
+            return {"items": [], "next_cursor": None}
+
+        if session_id is None:
+            items = [
+                {"id": row["id"], "created_at": row["created_at"],
+                 "title": row.get("title") or "NURI 对话"}
+                for row in rows
+            ]
+        else:
+            messages = [row for row in rows if not _is_pending_generation_claim(row)]
+            ai_ids = [row["id"] for row in messages if row["role"] == "ai"]
+            parent_ids = [row["id"] for row in messages if row["role"] == "user"]
+            photo_ids = set()
+            if parent_ids:
+                photos = (sb.table("chat_messages").select("id").eq("session_id", session_id)
+                          .in_("id", parent_ids).neq("image_base64", "").execute().data or [])
+                photo_ids = {row["id"] for row in photos}
+            ratings = {}
+            if ai_ids:
+                try:
+                    feedback = (sb.table("chat_message_feedback").select("message_id,rating")
+                                .eq("user_id", user_id).eq("session_id", session_id).in_("message_id", ai_ids)
+                                .execute().data or [])
+                    ratings = {row["message_id"]: row["rating"] for row in feedback}
+                except Exception as exc:
+                    if not _chat_feedback_table_missing(exc):
+                        raise
+            items = [
+                {"id": row["id"], "created_at": row["created_at"], "role": row["role"],
+                 "text": row.get("text") or "", "rating": ratings.get(row["id"]),
+                 "image_available": row["id"] in photo_ids}
+                for row in messages
+            ]
+        return {"items": items, "next_cursor": next_cursor}
+
+    try:
+        await anyio.to_thread.run_sync(_require_review_account, sb, user_id)
+        return await anyio.to_thread.run_sync(read_page)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("admin_conversation_review_failed", extra={"error_type": type(exc).__name__})
+        raise HTTPException(503, "Conversation review unavailable") from None
+
+
+@app.get("/admin/usage/conversations/photos")
+async def admin_review_chat_photos(
+    user_id: str = Query(min_length=1, max_length=128),
+    session_id: str = Query(min_length=1, max_length=128),
+    message_id: str = Query(min_length=1, max_length=128),
+    index: Optional[int] = Query(default=None, ge=0, lt=core_image_input.MAX_BATCH_IMAGES),
+    _: None = Depends(_require_admin),
+):
+    sb = _require_chat_storage()
+    await anyio.to_thread.run_sync(_require_review_account, sb, user_id)
+    await _load_owned_session(session_id, user_id, sb)
+    return await _chat_message_photo_payload(sb, session_id, message_id, index)
 
 
 @app.get("/admin/chat-feedback")
