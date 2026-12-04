@@ -227,9 +227,44 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await expect(review.getByRole('button', { name: '查看原图 1' })).toBeVisible();
     assert.ok(!fixture.calls.some(({ pathname, params }) => pathname.endsWith('/conversations/photos') && params.index));
     await review.getByRole('button', { name: '查看原图 1' }).click();
-    await expect(review.getByLabel('会话照片原图')).toBeVisible();
+    const viewer = page.getByTestId('conversation-photo-viewer');
+    const zoom = viewer.getByTestId('conversation-photo-zoom');
+    await expect(viewer.getByLabel('会话照片原图')).toBeVisible();
+    await expect(zoom).toHaveText('100%');
+    await viewer.getByRole('button', { name: '放大' }).click();
+    await expect(zoom).toHaveText('125%');
+    const transform = viewer.getByTestId('conversation-photo-transform');
+    const originalTransform = await transform.evaluate((element) => getComputedStyle(element).transform);
+    const rect = await viewer.getByTestId('conversation-photo-viewport').boundingBox();
+    assert.ok(rect, 'The full-sized photo viewport must be displayed');
+    const center = { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) };
+    if (name === 'phone') {
+      const cdp = await context.newCDPSession(page);
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [center] });
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove',
+        touchPoints: [{ x: center.x + 25, y: center.y + 35 }] });
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove',
+        touchPoints: [{ x: center.x + 55, y: center.y + 70 }] });
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await cdp.detach();
+    } else {
+      await page.mouse.move(center.x, center.y);
+      await page.mouse.down();
+      await page.mouse.move(center.x + 45, center.y + 65, { steps: 5 });
+      await page.mouse.up();
+    }
+    await expect.poll(() => transform.evaluate((element) => getComputedStyle(element).transform)).not.toBe(originalTransform);
+    await viewer.getByRole('button', { name: '缩小' }).click();
+    await expect(zoom).toHaveText('100%');
+    await viewer.getByRole('button', { name: '放大' }).click();
+    await viewer.getByRole('button', { name: '重置缩放' }).click();
+    await expect(zoom).toHaveText('100%');
     await expect.poll(() => fixture.calls.some(({ pathname, params, key: sent }) =>
       pathname.endsWith('/conversations/photos') && params.index === '0' && sent === key)).toBe(true);
+    if (name === 'desktop') await page.keyboard.press('Escape');
+    else await viewer.getByRole('button', { name: '关闭照片预览' }).click();
+    await expect(viewer).toHaveCount(0);
+    await expect(review.getByRole('button', { name: '查看原图 1' })).toBeVisible();
     const reviewPager = review.getByTestId('conversation-review-pager');
     await expect(reviewPager).toContainText('共 271 条');
     await reviewPager.getByRole('button', { name: '第 3 页' }).click();

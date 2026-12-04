@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, FlatList, Image, Modal, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { colors, radius, spacing } from "@/src/theme";
+import ConversationPhotoViewer from "./ConversationPhotoViewer";
 
 type Message = {
   id: string;
@@ -28,12 +29,19 @@ type ReviewProps = {
   formatTime: (timestamp: string) => string;
   onClose: () => void;
 };
+type PhotoSelection = { sessionId: string; messageId: string; index: number };
+type PhotoAccess = Pick<ReviewProps, "adminKey" | "backend" | "userId"> & Omit<PhotoSelection, "index">;
 
 export default function ConversationReview(props: ReviewProps) {
+  const [photo, setPhoto] = useState<PhotoSelection | null>(null);
+  const closePhoto = () => setPhoto(null);
+
   return (
-    <Modal visible transparent animationType="fade" onRequestClose={props.onClose}>
+    <Modal visible transparent animationType="fade" onRequestClose={photo ? closePhoto : props.onClose}>
       <View style={styles.backdrop}>
-        <View style={styles.panel} testID="conversation-review">
+        <View style={styles.panel} testID="conversation-review" aria-hidden={Boolean(photo)}
+          accessibilityElementsHidden={Boolean(photo)} importantForAccessibility={photo ? "no-hide-descendants" : "auto"}
+          pointerEvents={photo ? "none" : "auto"}>
           <View style={styles.header}>
             <View style={styles.headerTitle}>
               <Text style={styles.title} accessibilityRole="header">问答复盘</Text>
@@ -42,16 +50,18 @@ export default function ConversationReview(props: ReviewProps) {
             <Action label="关闭" onPress={props.onClose} />
           </View>
           <Text style={styles.hint}>仅供授权人员内部复盘。点击照片可查看原图。</Text>
-          <ReviewPage {...props} />
+          <ReviewPage {...props} onOpenPhoto={setPhoto} />
         </View>
+        {photo ? (
+          <ConversationOriginalPhoto adminKey={props.adminKey} backend={props.backend}
+            userId={props.userId} {...photo} onClose={closePhoto} />
+        ) : null}
       </View>
     </Modal>
   );
 }
 
-function ConversationPhotos({ adminKey, backend, userId, sessionId, messageId }:
-  Pick<ReviewProps, "adminKey" | "backend" | "userId"> & { sessionId: string; messageId: string }) {
-  const [index, setIndex] = useState<number | null>(null);
+function useConversationPhotos({ adminKey, backend, userId, sessionId, messageId }: PhotoAccess, index?: number) {
   const [images, setImages] = useState<(string | null)[] | null>(null);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -59,7 +69,7 @@ function ConversationPhotos({ adminKey, backend, userId, sessionId, messageId }:
   useEffect(() => {
     const controller = new AbortController();
     const params = new URLSearchParams({ user_id: userId, session_id: sessionId, message_id: messageId });
-    if (index !== null) params.set("index", String(index));
+    if (index !== undefined) params.set("index", String(index));
     const load = async () => {
       try {
         const response = await fetch(backend + "/admin/usage/conversations/photos?" + params, {
@@ -79,45 +89,55 @@ function ConversationPhotos({ adminKey, backend, userId, sessionId, messageId }:
     return () => controller.abort();
   }, [adminKey, backend, userId, sessionId, messageId, index, attempt]);
 
-  function select(next: number | null) {
-    setIndex(next);
+  function retry() {
     setImages(null);
     setError("");
+    setAttempt((value) => value + 1);
   }
+
+  return { images, error, retry };
+}
+
+function ConversationOriginalPhoto({ index, onClose, ...access }: PhotoAccess & {
+  index: number;
+  onClose: () => void;
+}) {
+  const { images, error, retry } = useConversationPhotos(access, index);
+  const missing = images && !images[0] ? "照片已不可用。" : "";
+  return <ConversationPhotoViewer uri={images?.[0] ?? undefined} error={error || missing} onRetry={retry} onClose={onClose} />;
+}
+
+function ConversationPhotos({ onOpen, ...access }: PhotoAccess & { onOpen: (index: number) => void }) {
+  const { images, error, retry } = useConversationPhotos(access);
 
   return (
     <View style={styles.photos}>
-      {index !== null ? (
-        <View style={styles.photoControls}>
-          <Action label="返回缩略图" onPress={() => select(null)} />
-        </View>
-      ) : null}
       {error ? (
         <View style={styles.status}>
           <Text style={styles.hint} accessibilityRole="alert">{error}</Text>
-          <Action label="重试照片" onPress={() => { setError(""); setAttempt((value) => value + 1); }} />
+          <Action label="重试照片" onPress={retry} />
         </View>
       ) : images ? (
-        !images.length ? <Text style={styles.hint}>照片已不可用。</Text> : index === null ? (
+        images.length ? (
           <View style={styles.photoControls}>
             {images.map((uri, position) => (
               <Pressable key={position} accessibilityRole="button" accessibilityLabel={"查看原图 " + (position + 1)}
-                onPress={() => select(position)}>
+                onPress={() => onOpen(position)}>
                 {uri ? <Image source={{ uri }} resizeMode="cover" style={styles.thumbnail} />
                   : <Text style={styles.hint}>预览原图</Text>}
               </Pressable>
             ))}
           </View>
-        ) : (
-          <Image source={{ uri: images[0] ?? undefined }} resizeMode="contain" style={styles.photo} accessibilityLabel="会话照片原图" />
-        )
+        ) : <Text style={styles.hint}>照片已不可用。</Text>
       ) : <ActivityIndicator accessibilityLabel="正在读取照片" color={colors.brand} />}
     </View>
   );
 }
 
-function ReviewPage({ adminKey, backend, userId, day, tz, formatTime }:
-  Pick<ReviewProps, "adminKey" | "backend" | "userId" | "day" | "tz" | "formatTime">) {
+function ReviewPage({ adminKey, backend, userId, day, tz, formatTime, onOpenPhoto }:
+  Pick<ReviewProps, "adminKey" | "backend" | "userId" | "day" | "tz" | "formatTime"> & {
+    onOpenPhoto: (photo: PhotoSelection) => void;
+  }) {
   const [request, setRequest] = useState<{ page: number; size: PageSize }>({ page: 1, size: 30 });
   const [page, setPage] = useState<Page | null>(null);
   const [loading, setLoading] = useState(true);
@@ -213,7 +233,8 @@ function ReviewPage({ adminKey, backend, userId, day, tz, formatTime }:
             <Text style={styles.messageText}>{message.text || "（无文本）"}</Text>
             {message.image_available ? (
               <ConversationPhotos adminKey={adminKey} backend={backend}
-                userId={userId} sessionId={message.session_id} messageId={message.id} />
+                userId={userId} sessionId={message.session_id} messageId={message.id}
+                onOpen={(index) => onOpenPhoto({ sessionId: message.session_id, messageId: message.id, index })} />
             ) : null}
           </View>
         )}
@@ -335,7 +356,6 @@ const styles = StyleSheet.create({
   photos: { gap: spacing.sm },
   photoControls: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm },
   thumbnail: { width: 88, height: 88, borderRadius: radius.sm },
-  photo: { width: "100%", height: 320, borderRadius: radius.sm },
   status: { alignItems: "flex-start", gap: spacing.sm },
   pager: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", alignItems: "center", gap: spacing.sm },
   pagerGroup: { flexDirection: "row", alignItems: "center", gap: 4 },
