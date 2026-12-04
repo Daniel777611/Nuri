@@ -288,7 +288,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [selected, setSelected] = useState<{ userId: string; day: string } | null>(null);
-  const [reviewUser, setReviewUser] = useState<UsageUser | null>(null);
+  const [review, setReview] = useState<{ userId: string; userName: string; day?: string; tz: string } | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [hourMode, setHourMode] = useState<"turns" | "visits">("turns");
 
@@ -535,7 +535,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
           {/* ── Per-tester matrix ── */}
           <Text style={styles.sectionTitle}>每位测试者 · 每天</Text>
           <Text style={styles.hint}>
-            数字是当天对话轮数，灰格是有访问但没对话，点号表示仅记录到功能动作，空格表示未观察到活动。点格子查看当天详情，点「查看问答」打开该账号的对话记录。
+            点击蓝色数字查看当天问答，点击其他格子查看当天活动。点「查看问答」可以查看该账号的完整对话记录。
           </Text>
           <Legend />
           <Matrix
@@ -545,7 +545,9 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
               setSelected((cur) => (cur?.userId === userId && cur.day === day ? null : { userId, day }))
             }
             onToggleInternal={toggleInternal}
-            onReview={setReviewUser}
+            onReview={(user, day) => setReview({
+              userId: user.id, userName: user.nickname || "家长账号", day, tz: data.tz,
+            })}
             togglingId={togglingId}
           />
           {selectedUser && selected ? (
@@ -703,15 +705,14 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
       ) : !error && loading ? (
         <ActivityIndicator color={MARK} style={{ marginVertical: spacing.lg }} />
       ) : null}
-      {reviewUser ? (
+      {review ? (
         <ConversationReview
-          key={reviewUser.id}
+          key={review.userId + ":" + (review.day ?? "all") + ":" + review.tz}
+          {...review}
           adminKey={adminKey}
           backend={backend}
-          userId={reviewUser.id}
-          userName={reviewUser.nickname || "家长账号"}
-          formatTime={(timestamp) => fmtWhen(timestamp, data?.tz ?? tz)}
-          onClose={() => setReviewUser(null)}
+          formatTime={(timestamp) => fmtWhen(timestamp, review.tz)}
+          onClose={() => setReview(null)}
         />
       ) : null}
     </View>
@@ -1146,7 +1147,7 @@ function Matrix({
   selected: { userId: string; day: string } | null;
   onSelect: (userId: string, day: string) => void;
   onToggleInternal: (u: UsageUser) => void;
-  onReview: (u: UsageUser) => void;
+  onReview: (u: UsageUser, day?: string) => void;
   togglingId: string | null;
 }) {
   if (!data.users.length) {
@@ -1205,7 +1206,7 @@ function Matrix({
               return (
                 <Pressable
                   key={d}
-                  onPress={() => onSelect(u.id, d)}
+                  onPress={() => bin >= 0 ? onReview(u, d) : onSelect(u.id, d)}
                   style={styles.cellHit}
                   accessibilityRole="button"
                   accessibilityState={{ selected: isSelected }}

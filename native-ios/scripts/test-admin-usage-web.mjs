@@ -23,6 +23,11 @@ function conversationFixture(params) {
     { id: 'parent-photo', session_id: 'review-session', role: 'user', text: 'Fixture question', created_at: timestamp(day), rating: null, image_available: true },
   ];
   const earliest = { id: 'earliest', session_id: 'legacy-session', role: 'user', text: 'Fixture earlier question', created_at: timestamp(previousDay), rating: null, image_available: false };
+  if (params.has('day')) {
+    if (params.get('day') !== previousDay || params.get('tz') !== 'America/Los_Angeles'
+      || params.get('page') !== '1' || pageSize !== 30) return null;
+    return { items: [earliest], total: 1, page: 1, page_size: pageSize, snapshot: timestamp(day) };
+  }
   if (!params.has('page')) {
     const start = Number(params.get('cursor') || 0);
     if (pageSize !== 100 || ![0, 100, 200].includes(start)) return null;
@@ -65,9 +70,10 @@ function overview(params) {
     daily: days.map((d) => ({ day: d, active_users: Number(d === day), chatting_users: 0,
       turns: 0, online_seconds: 0, visits: 0, new_users: d === day ? 11 : Number(d === previousDay) })),
     hours: { turns: Array(24).fill(0), visits: Array(24).fill(0) },
-    users: [{ ...person(1), is_internal: false, days_active: 1, days_chatted: 0, turns: 0,
+    users: [{ ...person(1), is_internal: false, days_active: 2, days_chatted: 1, turns: 2,
       online_seconds: 0, visits: 0, last_seen_at: null,
-      by_day: { [day]: { turns: 0, online_seconds: 0, visits: 0, first_seen: null, last_seen: null,
+      by_day: { [previousDay]: { turns: 2, online_seconds: 0, visits: 0, first_seen: null, last_seen: null },
+        [day]: { turns: 0, online_seconds: 0, visits: 0, first_seen: null, last_seen: null,
         features: { daily_article: { open: 2, source_click: 1 }, daily_video: { screen_view: 3 }, nearby_activity: { open: 1 }, community: { chat_start: 1 } } } } }],
     registrations: [
       { day, users: Array.from({ length: 21 }, (_, i) => person(i + 1)) },
@@ -206,12 +212,20 @@ for (const [name, viewport] of Object.entries(viewports)) {
 
     await expect(dashboard.getByTestId('usage-review-user')).toHaveCount(1);
     assert.ok(!fixture.calls.some(({ pathname }) => pathname.startsWith('/admin/usage/conversations')));
-    await dashboard.getByTestId('usage-review-user').click();
     const review = page.getByTestId('conversation-review');
+    await dashboard.getByRole('button', { name: 'Fixture 1 ' + previousDay + ' 2 轮', exact: true }).click();
+    await expect(review.getByText('Fixture 1 · ' + previousDay, { exact: true })).toBeVisible();
+    await expect(review.getByText('Fixture earlier question')).toBeVisible();
+    await expect(review.getByText('Fixture reply')).toHaveCount(0);
+    await expect.poll(() => fixture.calls.some(({ pathname, params }) => pathname === '/admin/usage/conversations'
+      && params.day === previousDay && params.tz === 'America/Los_Angeles')).toBe(true);
+    await review.getByRole('button', { name: '关闭' }).click();
+
+    await dashboard.getByTestId('usage-review-user').click();
     await expect(review).toBeVisible();
     await expect(review).toContainText(/点赞[\s\S]*Fixture reply[\s\S]*Fixture question/);
-    assert.ok(!fixture.calls.some(({ pathname }) => pathname.endsWith('/conversations/photos')));
-    await review.getByRole('button', { name: '查看照片' }).click();
+    await expect(review.getByRole('button', { name: '查看原图 1' })).toBeVisible();
+    assert.ok(!fixture.calls.some(({ pathname, params }) => pathname.endsWith('/conversations/photos') && params.index));
     await review.getByRole('button', { name: '查看原图 1' }).click();
     await expect(review.getByLabel('会话照片原图')).toBeVisible();
     await expect.poll(() => fixture.calls.some(({ pathname, params, key: sent }) =>

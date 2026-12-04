@@ -33,7 +33,16 @@ class Query:
         return self
     def neq(self, key, value): self.filters.append(lambda row: row.get(key) not in (None, value)); return self
     def in_(self, key, values): self.filters.append(lambda row: row.get(key) in set(values)); return self
-    def lt(self, key, value): self.filters.append(lambda row: str(row.get(key) or "") < str(value)); return self
+    def lt(self, key, value):
+        assert key == "created_at"
+        end = main.core_temporal.parse_created_at(value)
+        self.filters.append(lambda row: main.core_temporal.parse_created_at(row.get(key)) < end)
+        return self
+    def gte(self, key, value):
+        assert key == "created_at"
+        start = main.core_temporal.parse_created_at(value)
+        self.filters.append(lambda row: main.core_temporal.parse_created_at(row.get(key)) >= start)
+        return self
     def lte(self, key, value):
         assert key == "created_at"
         end = main.core_temporal.parse_created_at(value)
@@ -324,6 +333,37 @@ def test_admin_review_numbered_pages_count_only_visible_messages(monkeypatch):
     assert [row["id"] for row in earlier["items"]] == [f"m{i:03d}" for i in range(70, -1, -1)]
     assert client.get(path, params={**params, "page": 999}).json()["page"] == 2
     assert client.get(path, params={**params, "page": 1, "page_size": 201}).status_code == 422
+
+
+def test_admin_review_filters_day_in_the_heatmap_timezone_for_both_paging_modes(monkeypatch):
+    db = _setup(monkeypatch, 6)
+    db.tables["users"] = [{"id": "u1", "allow_history_training": True}]
+    # The local day includes both occurrences of 1:30 a.m. when the clock falls back.
+    timestamps = [
+        "2025-11-02T04:59:59Z", "2025-11-02T05:00:00Z", "2025-11-02T06:30:00Z",
+        "2025-11-02T07:30:00Z", "2025-11-03T05:59:59Z", "2025-11-03T06:00:00Z",
+    ]
+    for row, stamp in zip(db.tables["chat_messages"], timestamps):
+        row["created_at"] = stamp
+    monkeypatch.setattr(main, "ADMIN_KEY", "synthetic-admin-key")
+    client = TestClient(main.app, headers={"x-admin-key": "synthetic-admin-key"})
+    path = "/admin/usage/conversations"
+    params = {
+        "user_id": "u1", "timeline": "true", "day": "2025-11-02",
+        "tz": "America/Chicago", "page_size": 2,
+    }
+    first = client.get(path, params={**params, "page": 1, "snapshot": "2025-11-04T00:00:00Z"}).json()
+    assert first["total"] == 4
+    assert [row["id"] for row in first["items"]] == ["m004", "m003"]
+    second = client.get(path, params={**params, "page": 2, "snapshot": first["snapshot"]}).json()
+    assert [row["id"] for row in second["items"]] == ["m002", "m001"]
+
+    current = client.get(path, params=params).json()
+    assert [row["id"] for row in current["items"]] == ["m004", "m003"]
+    earlier = client.get(path, params={**params, "cursor": current["next_cursor"]}).json()
+    assert [row["id"] for row in earlier["items"]] == ["m002", "m001"]
+    assert earlier["next_cursor"] is None
+    assert client.get(path, params={**params, "tz": "invalid-zone"}).status_code == 422
 
 
 def test_opt_in_history_has_all_records_links_and_annotations_without_selecting_photo_bytes(monkeypatch):

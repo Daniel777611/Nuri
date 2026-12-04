@@ -8166,11 +8166,17 @@ def _require_review_account(sb, user_id: str) -> None:
         raise HTTPException(403, "Conversation review unavailable for this account")
 
 
-def _review_timeline_query(sb, user_id: str, columns: str, snapshot: Optional[datetime], *, count_only: bool = False):
+def _review_timeline_query(
+    sb, user_id: str, columns: str, snapshot: Optional[datetime], *,
+    day_window: Optional[tuple[datetime, datetime]] = None, count_only: bool = False,
+):
     query = (sb.table("chat_messages")
              .select(columns + ",chat_sessions!inner(user_id)",
                      count="exact" if count_only else None, head=count_only)
              .eq("chat_sessions.user_id", user_id).in_("role", ["user", "ai"]))
+    if day_window is not None:
+        start, end = day_window
+        query = query.gte("created_at", start.isoformat()).lt("created_at", end.isoformat())
     if snapshot is not None:
         # Use the same visibility predicate for the total and for paged results.
         query = query.lte("created_at", snapshot.isoformat()).or_(
@@ -8185,6 +8191,8 @@ async def admin_review_conversations(
     session_id: Optional[str] = Query(default=None, min_length=1, max_length=128),
     cursor: Optional[str] = Query(default=None, max_length=512),
     timeline: bool = False,
+    day: Optional[date] = None,
+    tz: str = Query(default="America/Los_Angeles", max_length=128),
     page: Optional[int] = Query(default=None, ge=1),
     page_size: int = Query(default=30, ge=1, le=200),
     snapshot: Optional[datetime] = None,
@@ -8193,6 +8201,18 @@ async def admin_review_conversations(
     """Read the account's timeline, or the older session-based admin view."""
     if timeline and session_id is not None:
         raise HTTPException(422, "The account timeline does not take a session ID")
+    day_window = None
+    if day is not None:
+        if not timeline:
+            raise HTTPException(422, "A day filter requires an account timeline")
+        try:
+            zone = ZoneInfo(tz)
+            day_window = (
+                usage_dashboard.window_start_utc(day, zone),
+                usage_dashboard.window_start_utc(day + timedelta(days=1), zone),
+            )
+        except (ZoneInfoNotFoundError, ValueError, OverflowError):
+            raise HTTPException(422, "Invalid time zone or day") from None
     if page is not None:
         if not timeline or cursor is not None:
             raise HTTPException(422, "Numbered pages require a timeline without a cursor")
@@ -8214,7 +8234,7 @@ async def admin_review_conversations(
         else:
             columns = "id,session_id,role,text,transition,created_at"
             if timeline:
-                query = _review_timeline_query(sb, user_id, columns, snapshot)
+                query = _review_timeline_query(sb, user_id, columns, snapshot, day_window=day_window)
             else:
                 owned = (sb.table("chat_sessions").select("id").eq("user_id", user_id)
                          .eq("id", session_id).limit(1).execute().data)
@@ -8232,7 +8252,9 @@ async def admin_review_conversations(
         pagination = {}
         next_cursor = None
         if page is not None and snapshot is not None:
-            total = _review_timeline_query(sb, user_id, "id", snapshot, count_only=True).execute().count
+            total = _review_timeline_query(
+                sb, user_id, "id", snapshot, day_window=day_window, count_only=True,
+            ).execute().count
             if total is None:
                 raise HTTPException(503, "Conversation total unavailable")
             page_count = max(1, (total + page_size - 1) // page_size)

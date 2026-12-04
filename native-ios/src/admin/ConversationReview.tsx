@@ -23,6 +23,8 @@ type ReviewProps = {
   backend: string;
   userId: string;
   userName: string;
+  day?: string;
+  tz: string;
   formatTime: (timestamp: string) => string;
   onClose: () => void;
 };
@@ -35,11 +37,11 @@ export default function ConversationReview(props: ReviewProps) {
           <View style={styles.header}>
             <View style={styles.headerTitle}>
               <Text style={styles.title} accessibilityRole="header">问答复盘</Text>
-              <Text numberOfLines={1} style={styles.hint}>{props.userName}</Text>
+              <Text numberOfLines={1} style={styles.hint}>{props.userName}{props.day ? " · " + props.day : ""}</Text>
             </View>
             <Action label="关闭" onPress={props.onClose} />
           </View>
-          <Text style={styles.hint}>仅供授权人员内部复盘。照片按需加载。</Text>
+          <Text style={styles.hint}>仅供授权人员内部复盘。点击照片可查看原图。</Text>
           <ReviewPage {...props} />
         </View>
       </View>
@@ -49,14 +51,12 @@ export default function ConversationReview(props: ReviewProps) {
 
 function ConversationPhotos({ adminKey, backend, userId, sessionId, messageId }:
   Pick<ReviewProps, "adminKey" | "backend" | "userId"> & { sessionId: string; messageId: string }) {
-  const [open, setOpen] = useState(false);
   const [index, setIndex] = useState<number | null>(null);
   const [images, setImages] = useState<(string | null)[] | null>(null);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    if (!open) return;
     const controller = new AbortController();
     const params = new URLSearchParams({ user_id: userId, session_id: sessionId, message_id: messageId });
     if (index !== null) params.set("index", String(index));
@@ -77,7 +77,7 @@ function ConversationPhotos({ adminKey, backend, userId, sessionId, messageId }:
     };
     void load();
     return () => controller.abort();
-  }, [adminKey, backend, userId, sessionId, messageId, open, index, attempt]);
+  }, [adminKey, backend, userId, sessionId, messageId, index, attempt]);
 
   function select(next: number | null) {
     setIndex(next);
@@ -87,11 +87,12 @@ function ConversationPhotos({ adminKey, backend, userId, sessionId, messageId }:
 
   return (
     <View style={styles.photos}>
-      <View style={styles.photoControls}>
-        <Action label={open ? "收起照片" : "查看照片"} onPress={() => { select(null); setOpen(!open); }} />
-        {open && index !== null ? <Action label="返回缩略图" onPress={() => select(null)} /> : null}
-      </View>
-      {open && (error ? (
+      {index !== null ? (
+        <View style={styles.photoControls}>
+          <Action label="返回缩略图" onPress={() => select(null)} />
+        </View>
+      ) : null}
+      {error ? (
         <View style={styles.status}>
           <Text style={styles.hint} accessibilityRole="alert">{error}</Text>
           <Action label="重试照片" onPress={() => { setError(""); setAttempt((value) => value + 1); }} />
@@ -110,13 +111,13 @@ function ConversationPhotos({ adminKey, backend, userId, sessionId, messageId }:
         ) : (
           <Image source={{ uri: images[0] ?? undefined }} resizeMode="contain" style={styles.photo} accessibilityLabel="会话照片原图" />
         )
-      ) : <ActivityIndicator accessibilityLabel="正在读取照片" color={colors.brand} />)}
+      ) : <ActivityIndicator accessibilityLabel="正在读取照片" color={colors.brand} />}
     </View>
   );
 }
 
-function ReviewPage({ adminKey, backend, userId, formatTime }:
-  Pick<ReviewProps, "adminKey" | "backend" | "userId" | "formatTime">) {
+function ReviewPage({ adminKey, backend, userId, day, tz, formatTime }:
+  Pick<ReviewProps, "adminKey" | "backend" | "userId" | "day" | "tz" | "formatTime">) {
   const [request, setRequest] = useState<{ page: number; size: PageSize }>({ page: 1, size: 30 });
   const [page, setPage] = useState<Page | null>(null);
   const [loading, setLoading] = useState(true);
@@ -127,6 +128,10 @@ function ReviewPage({ adminKey, backend, userId, formatTime }:
   useEffect(() => {
     const controller = new AbortController();
     const params = new URLSearchParams({ user_id: userId, timeline: "true" });
+    if (day) {
+      params.set("day", day);
+      params.set("tz", tz);
+    }
     async function read<T>(): Promise<T | null> {
       const response = await fetch(backend + "/admin/usage/conversations?" + params, {
         headers: { "x-admin-key": adminKey },
@@ -179,7 +184,7 @@ function ReviewPage({ adminKey, backend, userId, formatTime }:
     }
     void load();
     return () => controller.abort();
-  }, [adminKey, backend, userId, request, attempt]);
+  }, [adminKey, backend, userId, day, tz, request, attempt]);
 
   function goTo(next: number, size: PageSize) {
     if (size === "all" || request.size === "all") setPage(null);
