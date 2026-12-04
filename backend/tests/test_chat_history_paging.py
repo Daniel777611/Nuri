@@ -18,8 +18,11 @@ class Query:
         self.db, self.table = db, table
         self.filters, self.orders, self.limit_count = [], [], None
         self.columns = "*"
+        self.count_option, self.head, self.page_range = None, False, None
 
-    def select(self, columns): self.columns = columns; return self
+    def select(self, columns, *, count=None, head=False):
+        self.columns, self.count_option, self.head = columns, count, head
+        return self
     def eq(self, key, value):
         if key == "chat_sessions.user_id":
             assert "chat_sessions!inner(user_id)" in self.columns
@@ -31,7 +34,16 @@ class Query:
     def neq(self, key, value): self.filters.append(lambda row: row.get(key) not in (None, value)); return self
     def in_(self, key, values): self.filters.append(lambda row: row.get(key) in set(values)); return self
     def lt(self, key, value): self.filters.append(lambda row: str(row.get(key) or "") < str(value)); return self
+    def lte(self, key, value):
+        assert key == "created_at"
+        end = main.core_temporal.parse_created_at(value)
+        self.filters.append(lambda row: main.core_temporal.parse_created_at(row.get(key)) <= end)
+        return self
     def or_(self, expression):
+        claim_filter = f"role.eq.user,transition->>kind.is.null,transition->>kind.neq.{main._GENERATION_CLAIM_KIND}"
+        if expression == claim_filter:
+            self.filters.append(lambda row: not main._is_pending_generation_claim(row))
+            return self
         match = re.fullmatch(r"created_at\.(lt|gt)\.(.+),and\(created_at\.eq\.\2,id\.\1\.(.+)\)", expression)
         assert match, expression
         direction, stamp_raw, id_raw = match.groups()
@@ -44,17 +56,24 @@ class Query:
         return self
     def order(self, key, desc=False): self.orders.append((key, desc)); return self
     def limit(self, count): self.limit_count = count; return self
+    def range(self, start, end): self.page_range = (start, end + 1); return self
 
     def execute(self):
         self.db.selects.append((self.table, self.columns))
         hits = [row for row in self.db.tables.get(self.table, []) if all(f(row) for f in self.filters)]
+        count = len(hits) if self.count_option == "exact" else None
+        if self.head:
+            return SimpleNamespace(data=[], count=count)
         for key, desc in reversed(self.orders):
             hits.sort(key=lambda row: str(row.get(key) or ""), reverse=desc)
+        if self.page_range is not None:
+            start, stop = self.page_range
+            hits = hits[start:stop]
         if self.limit_count is not None:
             hits = hits[: self.limit_count]
         if self.columns != "*":
             hits = [{key: row.get(key) for key in self.columns.split(",")} for row in hits]
-        return SimpleNamespace(data=[dict(row) for row in hits])
+        return SimpleNamespace(data=[dict(row) for row in hits], count=count)
 
 
 class Database:
@@ -278,6 +297,33 @@ def test_admin_review_timeline_opens_latest_and_reaches_legacy_messages(monkeypa
     earlier = client.get(path, params={**params, "cursor": newest["next_cursor"]}).json()
     assert [row["id"] for row in earlier["items"]] == ["m000"]
     assert earlier["next_cursor"] is None
+
+
+def test_admin_review_numbered_pages_count_only_visible_messages(monkeypatch):
+    db = _setup(monkeypatch, 275)
+    db.tables["users"] = [{"id": "u1", "allow_history_training": True}]
+    db.tables["chat_sessions"].append({"id": "other", "user_id": "u2"})
+    db.tables["chat_messages"][274]["session_id"] = "other"
+    db.tables["chat_messages"][273].update(role="ai", transition={"kind": main._GENERATION_CLAIM_KIND})
+    db.tables["chat_messages"][272]["role"] = "system"
+    db.tables["chat_messages"][271]["created_at"] = "2026-01-03T00:00:00Z"
+    monkeypatch.setattr(main, "ADMIN_KEY", "synthetic-admin-key")
+    client = TestClient(main.app, headers={"x-admin-key": "synthetic-admin-key"})
+    path = "/admin/usage/conversations"
+    params = {"user_id": "u1", "timeline": "true", "page_size": 200, "snapshot": "2026-01-02T00:00:00Z"}
+
+    first = client.get(path, params={**params, "page": 1})
+    assert first.status_code == 200
+    recent = first.json()
+    assert (recent["total"], recent["page"], recent["page_size"]) == (271, 1, 200)
+    assert recent["snapshot"] == "2026-01-02T00:00:00+00:00"
+    assert [row["id"] for row in recent["items"]] == [f"m{i:03d}" for i in range(270, 70, -1)]
+
+    earlier = client.get(path, params={**params, "page": 2}).json()
+    assert (earlier["total"], earlier["page"]) == (271, 2)
+    assert [row["id"] for row in earlier["items"]] == [f"m{i:03d}" for i in range(70, -1, -1)]
+    assert client.get(path, params={**params, "page": 999}).json()["page"] == 2
+    assert client.get(path, params={**params, "page": 1, "page_size": 201}).status_code == 422
 
 
 def test_opt_in_history_has_all_records_links_and_annotations_without_selecting_photo_bytes(monkeypatch):

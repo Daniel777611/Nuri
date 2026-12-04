@@ -8166,22 +8166,46 @@ def _require_review_account(sb, user_id: str) -> None:
         raise HTTPException(403, "Conversation review unavailable for this account")
 
 
+def _review_timeline_query(sb, user_id: str, columns: str, snapshot: Optional[datetime], *, count_only: bool = False):
+    query = (sb.table("chat_messages")
+             .select(columns + ",chat_sessions!inner(user_id)",
+                     count="exact" if count_only else None, head=count_only)
+             .eq("chat_sessions.user_id", user_id).in_("role", ["user", "ai"]))
+    if snapshot is not None:
+        # Use the same visibility predicate for the total and for paged results.
+        query = query.lte("created_at", snapshot.isoformat()).or_(
+            f"role.eq.user,transition->>kind.is.null,transition->>kind.neq.{_GENERATION_CLAIM_KIND}"
+        )
+    return query
+
+
 @app.get("/admin/usage/conversations")
 async def admin_review_conversations(
     user_id: str = Query(min_length=1, max_length=128),
     session_id: Optional[str] = Query(default=None, min_length=1, max_length=128),
     cursor: Optional[str] = Query(default=None, max_length=512),
     timeline: bool = False,
+    page: Optional[int] = Query(default=None, ge=1),
+    page_size: int = Query(default=30, ge=1, le=200),
+    snapshot: Optional[datetime] = None,
     _: None = Depends(_require_admin),
 ):
     """Read the account's timeline, or the older session-based admin view."""
     if timeline and session_id is not None:
         raise HTTPException(422, "The account timeline does not take a session ID")
+    if page is not None:
+        if not timeline or cursor is not None:
+            raise HTTPException(422, "Numbered pages require a timeline without a cursor")
+        if snapshot is not None and snapshot.tzinfo is None:
+            raise HTTPException(422, "The timeline snapshot requires a time zone")
+        now = datetime.now(timezone.utc)
+        snapshot = min(snapshot, now) if snapshot is not None else now
+    else:
+        snapshot = None
     sb = _get_supabase()
     if not sb:
         raise HTTPException(503, "Conversation review unavailable")
     cursor_key = _decode_history_cursor(cursor) if cursor is not None else None
-    page_size = 30
     list_sessions = not timeline and session_id is None
 
     def read_page():
@@ -8190,26 +8214,38 @@ async def admin_review_conversations(
         else:
             columns = "id,session_id,role,text,transition,created_at"
             if timeline:
-                query = (sb.table("chat_messages").select(columns + ",chat_sessions!inner(user_id)")
-                         .eq("chat_sessions.user_id", user_id))
+                query = _review_timeline_query(sb, user_id, columns, snapshot)
             else:
                 owned = (sb.table("chat_sessions").select("id").eq("user_id", user_id)
                          .eq("id", session_id).limit(1).execute().data)
                 if not owned:
                     raise HTTPException(404, "Conversation not found")
-                query = sb.table("chat_messages").select(columns).eq("session_id", session_id)
-            query = query.in_("role", ["user", "ai"])
+                query = (sb.table("chat_messages").select(columns).eq("session_id", session_id)
+                         .in_("role", ["user", "ai"]))
 
         newest_first = timeline or list_sessions
         if cursor_key is not None:
             stamp, row_id = cursor_key
             compare = "lt" if newest_first else "gt"
             query = query.or_(f"created_at.{compare}.{stamp},and(created_at.eq.{stamp},id.{compare}.{row_id})")
-        rows = query.order("created_at", desc=newest_first).order("id", desc=newest_first).limit(page_size + 1).execute().data or []
-        next_cursor = _encode_history_cursor(rows[page_size - 1]) if len(rows) > page_size else None
-        rows = rows[:page_size]
+        query = query.order("created_at", desc=newest_first).order("id", desc=newest_first)
+        pagination = {}
+        next_cursor = None
+        if page is not None and snapshot is not None:
+            total = _review_timeline_query(sb, user_id, "id", snapshot, count_only=True).execute().count
+            if total is None:
+                raise HTTPException(503, "Conversation total unavailable")
+            page_count = max(1, (total + page_size - 1) // page_size)
+            current_page = min(page, page_count)
+            first = (current_page - 1) * page_size
+            rows = (query.range(first, first + page_size - 1).execute().data or []) if total else []
+            pagination = {"total": total, "page": current_page, "page_size": page_size, "snapshot": snapshot.isoformat()}
+        else:
+            rows = query.limit(page_size + 1).execute().data or []
+            next_cursor = _encode_history_cursor(rows[page_size - 1]) if len(rows) > page_size else None
+            rows = rows[:page_size]
         if not rows:
-            return {"items": [], "next_cursor": None}
+            return {"items": [], "next_cursor": None, **pagination}
 
         if list_sessions:
             items = [
@@ -8242,7 +8278,7 @@ async def admin_review_conversations(
                  "image_available": row["id"] in photo_ids}
                 for row in messages
             ]
-        return {"items": items, "next_cursor": next_cursor}
+        return {"items": items, "next_cursor": next_cursor, **pagination}
 
     try:
         await anyio.to_thread.run_sync(_require_review_account, sb, user_id)

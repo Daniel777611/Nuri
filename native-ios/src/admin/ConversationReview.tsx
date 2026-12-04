@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { ActivityIndicator, Image, Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { ActivityIndicator, Image, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { colors, radius, spacing } from "@/src/theme";
 
@@ -12,7 +12,8 @@ type Message = {
   rating: "like" | "dislike" | null;
   image_available: boolean;
 };
-type Page = { items: Message[]; next_cursor: string | null };
+type Page = { items: Message[]; total: number; page: number; page_size: number; snapshot: string };
+const PAGE_SIZES = [30, 50, 100, 200];
 type ReviewProps = {
   adminKey: string;
   backend: string;
@@ -112,16 +113,19 @@ function ConversationPhotos({ adminKey, backend, userId, sessionId, messageId }:
 
 function ReviewPage({ adminKey, backend, userId, formatTime }:
   Pick<ReviewProps, "adminKey" | "backend" | "userId" | "formatTime">) {
-  const [cursors, setCursors] = useState<(string | null)[]>([null]);
+  const [request, setRequest] = useState({ page: 1, size: PAGE_SIZES[0] });
   const [page, setPage] = useState<Page | null>(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
-  const cursor = cursors[cursors.length - 1];
+  const snapshot = useRef<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
-    const params = new URLSearchParams({ user_id: userId, timeline: "true" });
-    if (cursor) params.set("cursor", cursor);
+    const params = new URLSearchParams({
+      user_id: userId, timeline: "true", page: String(request.page), page_size: String(request.size),
+    });
+    if (snapshot.current) params.set("snapshot", snapshot.current);
     const load = async () => {
       try {
         const response = await fetch(backend + "/admin/usage/conversations?" + params, {
@@ -132,34 +136,42 @@ function ReviewPage({ adminKey, backend, userId, formatTime }:
         if (!response.ok) {
           const message = response.status === 403 ? "这个账号的对话当前不可查看，或后台权限已失效。"
             : response.status === 404 ? "该账号或会话已不存在。" : "暂时无法读取对话，请重试。";
-          if (!controller.signal.aborted) setError(message);
+          if (!controller.signal.aborted) {
+            if (response.status === 403 || response.status === 404) setPage(null);
+            setError(message);
+          }
           return;
         }
         const data = await response.json() as Page;
-        if (!controller.signal.aborted) setPage(data);
+        if (!controller.signal.aborted) {
+          snapshot.current = data.snapshot;
+          setPage(data);
+        }
       } catch {
         if (!controller.signal.aborted) setError("暂时无法读取对话，请重试。");
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
       }
     };
     void load();
     return () => controller.abort();
-  }, [adminKey, backend, userId, cursor, attempt]);
+  }, [adminKey, backend, userId, request, attempt]);
 
-  function goTo(next: (string | null)[]) {
-    setPage(null);
+  function goTo(next: number, size: number) {
     setError("");
-    setCursors(next);
+    setLoading(true);
+    setRequest({ page: next, size });
   }
 
   return (
     <>
-      <ScrollView key={cursor ?? "first-page"} style={styles.scroll} contentContainerStyle={styles.content}>
+      <ScrollView key={request.page + ":" + request.size} style={styles.scroll} contentContainerStyle={styles.content}>
         {error ? (
           <View style={styles.status}>
             <Text style={styles.hint} accessibilityRole="alert">{error}</Text>
-            <Action label="重试" onPress={() => { setError(""); setAttempt((value) => value + 1); }} />
+            <Action label="重试" onPress={() => { setError(""); setLoading(true); setAttempt((value) => value + 1); }} />
           </View>
-        ) : page ? (
+        ) : !loading && page ? (
           page.items.length ? page.items.map((message) => (
             <View key={message.id} style={[styles.message, message.role === "user" && styles.parentMessage]}>
               <Text style={styles.label}>
@@ -175,24 +187,85 @@ function ReviewPage({ adminKey, backend, userId, formatTime }:
           )) : <Text style={styles.hint}>这页没有可查看的问答。</Text>
         ) : <ActivityIndicator accessibilityLabel="正在读取对话" color={colors.brand} />}
       </ScrollView>
-      {cursors.length > 1 || page?.next_cursor ? (
-        <View style={styles.pager}>
-          <Action label="较新的消息" onPress={() => goTo(cursors.slice(0, -1))} disabled={cursors.length <= 1} />
-          <Action label="更早的消息" onPress={() => goTo([...cursors, page?.next_cursor ?? null])} disabled={!page?.next_cursor} />
-        </View>
-      ) : null}
+      {page ? <ReviewPager page={page} disabled={loading} onChange={goTo} /> : null}
     </>
   );
 }
 
-function Action({ label, onPress, disabled }: {
+function ReviewPager({ page, disabled, onChange }: {
+  page: Page;
+  disabled: boolean;
+  onChange: (page: number, size: number) => void;
+}) {
+  const [sizeMenu, setSizeMenu] = useState(false);
+  const [jump, setJump] = useState("");
+  const last = Math.max(1, Math.ceil(page.total / page.page_size));
+  const firstButton = Math.max(1, Math.min(page.page - 2, last - 4));
+  const visiblePages = Array.from({ length: Math.min(5, last) }, (_, index) => firstButton + index);
+  const destination = Number(jump);
+  const validJump = Number.isInteger(destination) && destination >= 1 && destination <= last;
+
+  function navigate(next: number, size = page.page_size) {
+    if (disabled) return;
+    setJump("");
+    setSizeMenu(false);
+    if (next !== page.page || size !== page.page_size) onChange(next, size);
+  }
+
+  return (
+    <View style={styles.pager} testID="conversation-review-pager">
+      <View style={[styles.pagerGroup, styles.sizeGroup]}>
+        <Text style={styles.hint}>共 {page.total} 条</Text>
+        <View>
+          <Action label={page.page_size + " 条/页 ▾"} accessibilityLabel="每页条数" compact
+            expanded={sizeMenu} disabled={disabled} onPress={() => setSizeMenu(!sizeMenu)} />
+          {sizeMenu ? (
+            <View style={styles.sizeMenu}>
+              {PAGE_SIZES.map((size) => (
+                <Action key={size} label={size + " 条/页"} compact selected={size === page.page_size}
+                  onPress={() => navigate(1, size)} />
+              ))}
+            </View>
+          ) : null}
+        </View>
+      </View>
+      <View style={styles.pagerGroup}>
+        <Action label="‹" accessibilityLabel="上一页" compact
+          disabled={disabled || page.page <= 1} onPress={() => navigate(page.page - 1)} />
+        {visiblePages.map((number) => (
+          <Action key={number} label={String(number)} accessibilityLabel={"第 " + number + " 页"} compact
+            selected={number === page.page} disabled={disabled} onPress={() => navigate(number)} />
+        ))}
+        <Action label="›" accessibilityLabel="下一页" compact
+          disabled={disabled || page.page >= last} onPress={() => navigate(page.page + 1)} />
+      </View>
+      <View style={styles.pagerGroup}>
+        <Text style={styles.hint}>前往</Text>
+        <TextInput accessibilityLabel="跳转页码" keyboardType="number-pad" returnKeyType="go"
+          style={styles.pageInput} value={jump} placeholder={String(page.page)} editable={!disabled && last > 1}
+          maxLength={String(last).length} onChangeText={(value) => setJump(value.replace(/\D/g, ""))}
+          onSubmitEditing={() => { if (validJump) navigate(destination); }} />
+        <Text style={styles.hint}>页</Text>
+        <Action label="跳转" compact disabled={disabled || !validJump}
+          onPress={() => navigate(destination)} />
+      </View>
+    </View>
+  );
+}
+
+function Action({ label, accessibilityLabel, onPress, disabled, compact, selected, expanded }: {
   label: string;
+  accessibilityLabel?: string;
   onPress: () => void;
   disabled?: boolean;
+  compact?: boolean;
+  selected?: boolean;
+  expanded?: boolean;
 }) {
   return (
-    <Pressable accessibilityRole="button" accessibilityState={{ disabled }} disabled={disabled} onPress={onPress}
-      style={[styles.action, disabled && styles.disabled]}>
+    <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel}
+      accessibilityState={{ disabled, selected, expanded }} disabled={disabled} onPress={onPress}
+      style={[styles.action, compact && styles.compactAction, selected && styles.selectedAction, disabled && styles.disabled]}>
       <Text style={styles.label}>{label}</Text>
     </Pressable>
   );
@@ -207,6 +280,8 @@ const styles = StyleSheet.create({
   label: { color: colors.onSurface, fontSize: 13, fontWeight: "600" },
   hint: { color: colors.muted, fontSize: 12, lineHeight: 18 },
   action: { borderWidth: 1, borderColor: colors.border, borderRadius: radius.sm, minHeight: 38, paddingHorizontal: 12, justifyContent: "center" },
+  compactAction: { minWidth: 32, minHeight: 34, paddingHorizontal: 8, alignItems: "center" },
+  selectedAction: { backgroundColor: colors.brandTertiary, borderColor: colors.brand },
   disabled: { opacity: 0.4 },
   scroll: { flex: 1, minHeight: 0 },
   content: { gap: spacing.sm },
@@ -218,5 +293,9 @@ const styles = StyleSheet.create({
   thumbnail: { width: 88, height: 88, borderRadius: radius.sm },
   photo: { width: "100%", height: 320, borderRadius: radius.sm },
   status: { alignItems: "flex-start", gap: spacing.sm },
-  pager: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
+  pager: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", alignItems: "center", gap: spacing.sm },
+  pagerGroup: { flexDirection: "row", alignItems: "center", gap: 4 },
+  sizeGroup: { zIndex: 2 },
+  sizeMenu: { position: "absolute", bottom: 40, right: 0, minWidth: 100, gap: 4, padding: 6, backgroundColor: "#FFF9F4", borderColor: colors.border, borderWidth: 1, borderRadius: radius.sm },
+  pageInput: { minWidth: 43, minHeight: 34, borderColor: colors.border, borderWidth: 1, borderRadius: radius.sm, paddingHorizontal: 6, color: colors.onSurface, fontSize: 13, textAlign: "center" },
 });

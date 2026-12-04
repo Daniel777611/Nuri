@@ -17,12 +17,16 @@ const fixturePhoto = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQA
 
 function conversationFixture(params) {
   if (params.get('user_id') !== 'fixture-1' || params.get('timeline') !== 'true' || params.has('session_id')) return null;
-  return params.has('cursor')
-    ? { items: [{ id: 'earliest', session_id: 'legacy-session', role: 'user', text: 'Fixture earlier question', created_at: timestamp(previousDay), rating: null, image_available: false }], next_cursor: null }
-    : { items: [
+  const page = Number(params.get('page'));
+  const pageSize = Number(params.get('page_size'));
+  if (!Number.isInteger(page) || page < 1 || ![30, 200].includes(pageSize)) return null;
+  const items = page > 1
+    ? [{ id: 'earliest', session_id: 'legacy-session', role: 'user', text: 'Fixture earlier question', created_at: timestamp(previousDay), rating: null, image_available: false }]
+    : [
       { id: 'reply', session_id: 'review-session', role: 'ai', text: 'Fixture reply', created_at: day + 'T16:01:00Z', rating: 'like', image_available: false },
       { id: 'parent-photo', session_id: 'review-session', role: 'user', text: 'Fixture question', created_at: timestamp(day), rating: null, image_available: true },
-    ], next_cursor: 'fixture-page-two' };
+    ];
+  return { items, total: 271, page, page_size: pageSize, snapshot: timestamp(day) };
 }
 const person = (n, date = day) => ({
   id: `fixture-${n}`, email: `fixture-${n}@example.invalid`, nickname: `Fixture ${n}`,
@@ -200,9 +204,21 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await expect(review.getByLabel('会话照片原图')).toBeVisible();
     await expect.poll(() => fixture.calls.some(({ pathname, params, key: sent }) =>
       pathname.endsWith('/conversations/photos') && params.index === '0' && sent === key)).toBe(true);
-    await review.getByRole('button', { name: '更早的消息' }).click();
+    const reviewPager = review.getByTestId('conversation-review-pager');
+    await expect(reviewPager).toContainText('共 271 条');
+    await reviewPager.getByRole('button', { name: '第 3 页' }).click();
     await expect(review.getByText('Fixture earlier question')).toBeVisible();
-    await review.getByRole('button', { name: '较新的消息' }).click();
+    await reviewPager.getByRole('button', { name: '每页条数' }).click();
+    await reviewPager.getByRole('button', { name: '200 条/页', exact: true }).click();
+    await expect(review.getByText('Fixture question')).toBeVisible();
+    await expect(reviewPager.getByRole('button', { name: '第 3 页' })).toHaveCount(0);
+    await reviewPager.getByRole('textbox', { name: '跳转页码' }).fill('2');
+    await reviewPager.getByRole('button', { name: '跳转', exact: true }).click();
+    await expect(review.getByText('Fixture earlier question')).toBeVisible();
+    await expect(reviewPager.getByRole('button', { name: '下一页' })).toBeDisabled();
+    await expect.poll(() => fixture.calls.some(({ params }) => params.timeline === 'true' &&
+      params.page === '2' && params.page_size === '200' && params.snapshot === timestamp(day))).toBe(true);
+    await reviewPager.getByRole('button', { name: '上一页' }).click();
     await expect(review.getByText('Fixture question')).toBeVisible();
     await review.getByRole('button', { name: '关闭' }).click();
     await expect(review).toHaveCount(0);
