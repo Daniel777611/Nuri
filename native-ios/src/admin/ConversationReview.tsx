@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Image, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, FlatList, Image, Modal, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { colors, radius, spacing } from "@/src/theme";
 
@@ -12,8 +12,12 @@ type Message = {
   rating: "like" | "dislike" | null;
   image_available: boolean;
 };
-type Page = { items: Message[]; total: number; page: number; page_size: number; snapshot: string };
-const PAGE_SIZES = [30, 50, 100, 200];
+type Page = { items: Message[]; total: number; page: number };
+type NumberedPage = Page & { snapshot: string };
+type CursorPage = { items: Message[]; next_cursor: string | null };
+type PageSize = number | "all";
+const PAGE_SIZES: PageSize[] = [30, 50, 100, 200, "all"];
+const ALL_BATCH_SIZE = 100;
 type ReviewProps = {
   adminKey: string;
   backend: string;
@@ -113,7 +117,7 @@ function ConversationPhotos({ adminKey, backend, userId, sessionId, messageId }:
 
 function ReviewPage({ adminKey, backend, userId, formatTime }:
   Pick<ReviewProps, "adminKey" | "backend" | "userId" | "formatTime">) {
-  const [request, setRequest] = useState({ page: 1, size: PAGE_SIZES[0] });
+  const [request, setRequest] = useState<{ page: number; size: PageSize }>({ page: 1, size: 30 });
   const [page, setPage] = useState<Page | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -122,133 +126,169 @@ function ReviewPage({ adminKey, backend, userId, formatTime }:
 
   useEffect(() => {
     const controller = new AbortController();
-    const params = new URLSearchParams({
-      user_id: userId, timeline: "true", page: String(request.page), page_size: String(request.size),
-    });
-    if (snapshot.current) params.set("snapshot", snapshot.current);
-    const load = async () => {
-      try {
-        const response = await fetch(backend + "/admin/usage/conversations?" + params, {
-          headers: { "x-admin-key": adminKey },
-          signal: controller.signal,
-          cache: "no-store",
-        });
-        if (!response.ok) {
-          const message = response.status === 403 ? "这个账号的对话当前不可查看，或后台权限已失效。"
-            : response.status === 404 ? "该账号或会话已不存在。" : "暂时无法读取对话，请重试。";
-          if (!controller.signal.aborted) {
-            if (response.status === 403 || response.status === 404) setPage(null);
-            setError(message);
-          }
-          return;
-        }
-        const data = await response.json() as Page;
+    const params = new URLSearchParams({ user_id: userId, timeline: "true" });
+    async function read<T>(): Promise<T | null> {
+      const response = await fetch(backend + "/admin/usage/conversations?" + params, {
+        headers: { "x-admin-key": adminKey },
+        signal: controller.signal,
+        cache: "no-store",
+      });
+      if (!response.ok) {
+        const message = response.status === 403 ? "这个账号的对话当前不可查看，或后台权限已失效。"
+          : response.status === 404 ? "该账号或会话已不存在。" : "暂时无法读取对话，请重试。";
         if (!controller.signal.aborted) {
+          setPage(null);
+          setError(message);
+        }
+        return null;
+      }
+      return response.json() as Promise<T>;
+    }
+
+    async function load() {
+      try {
+        if (request.size === "all") {
+          params.set("page_size", String(ALL_BATCH_SIZE));
+          let items: Message[] = [];
+          let cursor: string | null = null;
+          do {
+            if (cursor) params.set("cursor", cursor);
+            const data = await read<CursorPage>();
+            if (!data || controller.signal.aborted) return;
+            items = items.concat(data.items);
+            setPage({ items, total: items.length, page: 1 });
+            cursor = data.next_cursor;
+          } while (cursor);
+        } else {
+          params.set("page", String(request.page));
+          params.set("page_size", String(request.size));
+          if (snapshot.current) params.set("snapshot", snapshot.current);
+          const data = await read<NumberedPage>();
+          if (!data || controller.signal.aborted) return;
           snapshot.current = data.snapshot;
           setPage(data);
         }
       } catch {
-        if (!controller.signal.aborted) setError("暂时无法读取对话，请重试。");
+        if (!controller.signal.aborted) {
+          setPage(null);
+          setError("暂时无法读取对话，请重试。");
+        }
       } finally {
         if (!controller.signal.aborted) setLoading(false);
       }
-    };
+    }
     void load();
     return () => controller.abort();
   }, [adminKey, backend, userId, request, attempt]);
 
-  function goTo(next: number, size: number) {
+  function goTo(next: number, size: PageSize) {
+    if (size === "all" || request.size === "all") setPage(null);
     setError("");
     setLoading(true);
     setRequest({ page: next, size });
   }
 
+  const showAll = request.size === "all";
+  const items = page && (!loading || showAll) ? page.items : [];
+
   return (
     <>
-      <ScrollView key={request.page + ":" + request.size} style={styles.scroll} contentContainerStyle={styles.content}>
-        {error ? (
+      <FlatList
+        key={request.page + ":" + request.size}
+        style={styles.scroll}
+        testID="conversation-review-messages"
+        data={items}
+        keyExtractor={(message) => message.id}
+        renderItem={({ item: message }) => (
+          <View style={[styles.message, message.role === "user" && styles.parentMessage]}>
+            <Text style={styles.label}>
+              {message.role === "user" ? "家长" : "Nuri"} · {formatTime(message.created_at)}
+              {message.rating === "like" ? " · 点赞" : message.rating === "dislike" ? " · 点踩" : ""}
+            </Text>
+            <Text style={styles.messageText}>{message.text || "（无文本）"}</Text>
+            {message.image_available ? (
+              <ConversationPhotos adminKey={adminKey} backend={backend}
+                userId={userId} sessionId={message.session_id} messageId={message.id} />
+            ) : null}
+          </View>
+        )}
+        ListEmptyComponent={error ? (
           <View style={styles.status}>
             <Text style={styles.hint} accessibilityRole="alert">{error}</Text>
             <Action label="重试" onPress={() => { setError(""); setLoading(true); setAttempt((value) => value + 1); }} />
           </View>
-        ) : !loading && page ? (
-          page.items.length ? page.items.map((message) => (
-            <View key={message.id} style={[styles.message, message.role === "user" && styles.parentMessage]}>
-              <Text style={styles.label}>
-                {message.role === "user" ? "家长" : "Nuri"} · {formatTime(message.created_at)}
-                {message.rating === "like" ? " · 点赞" : message.rating === "dislike" ? " · 点踩" : ""}
-              </Text>
-              <Text style={styles.messageText}>{message.text || "（无文本）"}</Text>
-              {message.image_available ? (
-                <ConversationPhotos adminKey={adminKey} backend={backend}
-                  userId={userId} sessionId={message.session_id} messageId={message.id} />
-              ) : null}
-            </View>
-          )) : <Text style={styles.hint}>这页没有可查看的问答。</Text>
-        ) : <ActivityIndicator accessibilityLabel="正在读取对话" color={colors.brand} />}
-      </ScrollView>
-      {page ? <ReviewPager page={page} disabled={loading} onChange={goTo} /> : null}
+        ) : loading ? <ActivityIndicator accessibilityLabel="正在读取对话" color={colors.brand} />
+          : <Text style={styles.hint}>这页没有可查看的问答。</Text>}
+      />
+      {page || showAll ? (
+        <ReviewPager pageNumber={page?.page ?? 1} total={page?.total ?? 0} size={request.size}
+          loading={loading} onChange={goTo} />
+      ) : null}
     </>
   );
 }
 
-function ReviewPager({ page, disabled, onChange }: {
-  page: Page;
-  disabled: boolean;
-  onChange: (page: number, size: number) => void;
+function ReviewPager({ pageNumber, total, size, loading, onChange }: {
+  pageNumber: number;
+  total: number;
+  size: PageSize;
+  loading: boolean;
+  onChange: (page: number, size: PageSize) => void;
 }) {
   const [sizeMenu, setSizeMenu] = useState(false);
   const [jump, setJump] = useState("");
-  const last = Math.max(1, Math.ceil(page.total / page.page_size));
-  const firstButton = Math.max(1, Math.min(page.page - 2, last - 4));
+  const all = size === "all";
+  const disabled = loading && !all;
+  const last = all ? 1 : Math.max(1, Math.ceil(total / size));
+  const firstButton = Math.max(1, Math.min(pageNumber - 2, last - 4));
   const visiblePages = Array.from({ length: Math.min(5, last) }, (_, index) => firstButton + index);
   const destination = Number(jump);
   const validJump = Number.isInteger(destination) && destination >= 1 && destination <= last;
 
-  function navigate(next: number, size = page.page_size) {
+  function navigate(next: number, nextSize = size) {
     if (disabled) return;
     setJump("");
     setSizeMenu(false);
-    if (next !== page.page || size !== page.page_size) onChange(next, size);
+    if (next !== pageNumber || nextSize !== size) onChange(next, nextSize);
   }
 
   return (
     <View style={styles.pager} testID="conversation-review-pager">
       <View style={[styles.pagerGroup, styles.sizeGroup]}>
-        <Text style={styles.hint}>共 {page.total} 条</Text>
+        <Text style={styles.hint}>{all && loading ? "已加载 " : "共 "}{total} 条</Text>
         <View>
-          <Action label={page.page_size + " 条/页 ▾"} accessibilityLabel="每页条数" compact
+          <Action label={all ? "全部 ▾" : size + " 条/页 ▾"} accessibilityLabel="每页条数" compact
             expanded={sizeMenu} disabled={disabled} onPress={() => setSizeMenu(!sizeMenu)} />
           {sizeMenu ? (
             <View style={styles.sizeMenu}>
-              {PAGE_SIZES.map((size) => (
-                <Action key={size} label={size + " 条/页"} compact selected={size === page.page_size}
-                  onPress={() => navigate(1, size)} />
+              {PAGE_SIZES.map((option) => (
+                <Action key={option} label={option === "all" ? "全部" : option + " 条/页"} compact selected={option === size}
+                  onPress={() => navigate(1, option)} />
               ))}
             </View>
           ) : null}
         </View>
       </View>
-      <View style={styles.pagerGroup}>
+      {!all ? <View style={styles.pagerGroup}>
         <Action label="‹" accessibilityLabel="上一页" compact
-          disabled={disabled || page.page <= 1} onPress={() => navigate(page.page - 1)} />
+          disabled={disabled || pageNumber <= 1} onPress={() => navigate(pageNumber - 1)} />
         {visiblePages.map((number) => (
           <Action key={number} label={String(number)} accessibilityLabel={"第 " + number + " 页"} compact
-            selected={number === page.page} disabled={disabled} onPress={() => navigate(number)} />
+            selected={number === pageNumber} disabled={disabled} onPress={() => navigate(number)} />
         ))}
         <Action label="›" accessibilityLabel="下一页" compact
-          disabled={disabled || page.page >= last} onPress={() => navigate(page.page + 1)} />
-      </View>
-      <View style={styles.pagerGroup}>
+          disabled={disabled || pageNumber >= last} onPress={() => navigate(pageNumber + 1)} />
+      </View> : null}
+      {!all ? <View style={styles.pagerGroup}>
         <Text style={styles.hint}>前往</Text>
         <TextInput accessibilityLabel="跳转页码" keyboardType="number-pad" returnKeyType="go"
-          style={styles.pageInput} value={jump} placeholder={String(page.page)} editable={!disabled && last > 1}
+          style={styles.pageInput} value={jump} placeholder={String(pageNumber)} editable={!disabled && last > 1}
           maxLength={String(last).length} onChangeText={(value) => setJump(value.replace(/\D/g, ""))}
           onSubmitEditing={() => { if (validJump) navigate(destination); }} />
         <Text style={styles.hint}>页</Text>
         <Action label="跳转" compact disabled={disabled || !validJump}
           onPress={() => navigate(destination)} />
-      </View>
+      </View> : null}
     </View>
   );
 }
@@ -284,8 +324,7 @@ const styles = StyleSheet.create({
   selectedAction: { backgroundColor: colors.brandTertiary, borderColor: colors.brand },
   disabled: { opacity: 0.4 },
   scroll: { flex: 1, minHeight: 0 },
-  content: { gap: spacing.sm },
-  message: { backgroundColor: "#F4EEF6", borderRadius: radius.md, padding: 12, gap: spacing.sm },
+  message: { backgroundColor: "#F4EEF6", borderRadius: radius.md, padding: 12, gap: spacing.sm, marginBottom: spacing.sm },
   parentMessage: { backgroundColor: "#FBE9E6" },
   messageText: { color: colors.onSurface, fontSize: 14, lineHeight: 22 },
   photos: { gap: spacing.sm },

@@ -17,15 +17,27 @@ const fixturePhoto = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQA
 
 function conversationFixture(params) {
   if (params.get('user_id') !== 'fixture-1' || params.get('timeline') !== 'true' || params.has('session_id')) return null;
-  const page = Number(params.get('page'));
   const pageSize = Number(params.get('page_size'));
+  const current = [
+    { id: 'reply', session_id: 'review-session', role: 'ai', text: 'Fixture reply', created_at: day + 'T16:01:00Z', rating: 'like', image_available: false },
+    { id: 'parent-photo', session_id: 'review-session', role: 'user', text: 'Fixture question', created_at: timestamp(day), rating: null, image_available: true },
+  ];
+  const earliest = { id: 'earliest', session_id: 'legacy-session', role: 'user', text: 'Fixture earlier question', created_at: timestamp(previousDay), rating: null, image_available: false };
+  if (!params.has('page')) {
+    const start = Number(params.get('cursor') || 0);
+    if (pageSize !== 100 || ![0, 100, 200].includes(start)) return null;
+    const items = [...current, ...Array.from({ length: 268 }, (_, index) => ({
+      ...earliest,
+      id: 'old-' + index,
+      text: 'Fixture old message ' + index,
+      created_at: new Date(Date.parse(timestamp(day)) - (index + 1) * 60_000).toISOString(),
+    })), earliest];
+    const next = start + pageSize;
+    return { items: items.slice(start, next), next_cursor: next < items.length ? String(next) : null };
+  }
+  const page = Number(params.get('page'));
   if (!Number.isInteger(page) || page < 1 || ![30, 200].includes(pageSize)) return null;
-  const items = page > 1
-    ? [{ id: 'earliest', session_id: 'legacy-session', role: 'user', text: 'Fixture earlier question', created_at: timestamp(previousDay), rating: null, image_available: false }]
-    : [
-      { id: 'reply', session_id: 'review-session', role: 'ai', text: 'Fixture reply', created_at: day + 'T16:01:00Z', rating: 'like', image_available: false },
-      { id: 'parent-photo', session_id: 'review-session', role: 'user', text: 'Fixture question', created_at: timestamp(day), rating: null, image_available: true },
-    ];
+  const items = page > 1 ? [earliest] : current;
   return { items, total: 271, page, page_size: pageSize, snapshot: timestamp(day) };
 }
 const person = (n, date = day) => ({
@@ -220,6 +232,23 @@ for (const [name, viewport] of Object.entries(viewports)) {
       params.page === '2' && params.page_size === '200' && params.snapshot === timestamp(day))).toBe(true);
     await reviewPager.getByRole('button', { name: '上一页' }).click();
     await expect(review.getByText('Fixture question')).toBeVisible();
+
+    await reviewPager.getByRole('button', { name: '每页条数' }).click();
+    await reviewPager.getByRole('button', { name: '全部', exact: true }).click();
+    await expect(reviewPager).toContainText('共 271 条');
+    await expect(reviewPager.getByRole('button', { name: '下一页' })).toHaveCount(0);
+    await expect(review.getByText('Fixture reply')).toBeInViewport();
+    await expect.poll(() => fixture.calls.filter(({ params }) => params.timeline === 'true' &&
+      !params.page && params.page_size === '100').map(({ params }) => params.cursor ?? '')).toEqual(['', '100', '200']);
+    const messages = review.getByTestId('conversation-review-messages');
+    await expect(async () => {
+      await messages.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+      await expect(review.getByText('Fixture earlier question')).toBeInViewport({ timeout: 500 });
+    }).toPass({ timeout: 10_000 });
+    await reviewPager.getByRole('button', { name: '每页条数' }).click();
+    await reviewPager.getByRole('button', { name: '200 条/页', exact: true }).click();
+    await expect(review.getByText('Fixture reply')).toBeInViewport();
+    await expect(reviewPager.getByRole('button', { name: '第 2 页' })).toBeVisible();
     await review.getByRole('button', { name: '关闭' }).click();
     await expect(review).toHaveCount(0);
 
