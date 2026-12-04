@@ -20,8 +20,8 @@ function conversationFixture(params) {
   return params.has('cursor')
     ? { items: [{ id: 'earliest', session_id: 'legacy-session', role: 'user', text: 'Fixture earlier question', created_at: timestamp(previousDay), rating: null, image_available: false }], next_cursor: null }
     : { items: [
+      { id: 'reply', session_id: 'review-session', role: 'ai', text: 'Fixture reply', created_at: day + 'T16:01:00Z', rating: 'like', image_available: false },
       { id: 'parent-photo', session_id: 'review-session', role: 'user', text: 'Fixture question', created_at: timestamp(day), rating: null, image_available: true },
-      { id: 'reply', session_id: 'review-session', role: 'ai', text: 'Fixture reply', created_at: timestamp(day), rating: 'like', image_available: false },
     ], next_cursor: 'fixture-page-two' };
 }
 const person = (n, date = day) => ({
@@ -193,7 +193,7 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await dashboard.getByTestId('usage-review-user').click();
     const review = page.getByTestId('conversation-review');
     await expect(review).toBeVisible();
-    await expect(review).toContainText(/Fixture question[\s\S]*点赞[\s\S]*Fixture reply/);
+    await expect(review).toContainText(/点赞[\s\S]*Fixture reply[\s\S]*Fixture question/);
     assert.ok(!fixture.calls.some(({ pathname }) => pathname.endsWith('/conversations/photos')));
     await review.getByRole('button', { name: '查看照片' }).click();
     await review.getByRole('button', { name: '查看原图 1' }).click();

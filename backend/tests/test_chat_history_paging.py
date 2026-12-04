@@ -271,9 +271,9 @@ def test_admin_review_timeline_opens_latest_and_reaches_legacy_messages(monkeypa
     first = client.get(path, params=params)
     assert first.status_code == 200
     newest = first.json()
-    assert [row["id"] for row in newest["items"]] == [f"m{i:03d}" for i in range(1, 32) if i != 10]
-    assert newest["items"][-1]["session_id"] == "old-owned"
-    assert newest["items"][-2]["rating"] == "dislike"
+    assert [row["id"] for row in newest["items"]] == [f"m{i:03d}" for i in range(31, 0, -1) if i != 10]
+    assert newest["items"][0]["session_id"] == "old-owned"
+    assert newest["items"][1]["rating"] == "dislike"
     assert all("title" not in row for row in newest["items"])
     earlier = client.get(path, params={**params, "cursor": newest["next_cursor"]}).json()
     assert [row["id"] for row in earlier["items"]] == ["m000"]

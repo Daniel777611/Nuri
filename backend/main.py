@@ -8218,7 +8218,7 @@ async def admin_review_conversations(
                 for row in rows
             ]
         else:
-            messages = [row for row in (reversed(rows) if timeline else rows) if not _is_pending_generation_claim(row)]
+            messages = [row for row in rows if not _is_pending_generation_claim(row)]
             ai_ids = [row["id"] for row in messages if row["role"] == "ai"]
             parent_ids = [row["id"] for row in messages if row["role"] == "user"]
             photo_ids = set()
