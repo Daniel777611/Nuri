@@ -139,7 +139,6 @@ def test_prepare_turn_keeps_created_at_from_supabase(monkeypatch):
     monkeypatch.setattr(main, "_load_owned_session", owned)
     monkeypatch.setattr(main.core_family_store, "load_profile", profile)
     monkeypatch.setattr(main.core_family_store, "save_normalized_input", noop)
-    monkeypatch.setattr(main, "_maybe_set_title", noop)
     monkeypatch.setattr(main, "_now", lambda: NOW.isoformat())
 
     turn = asyncio.run(

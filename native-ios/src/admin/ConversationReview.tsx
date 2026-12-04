@@ -1,18 +1,18 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { ActivityIndicator, Image, Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import { colors, radius, spacing } from "@/src/theme";
 
-type Session = { id: string; title: string; created_at: string };
 type Message = {
   id: string;
+  session_id: string;
   created_at: string;
   role: "user" | "ai";
   text: string;
   rating: "like" | "dislike" | null;
   image_available: boolean;
 };
-type Page<T> = { items: T[]; next_cursor: string | null };
+type Page = { items: Message[]; next_cursor: string | null };
 type ReviewProps = {
   adminKey: string;
   backend: string;
@@ -23,7 +23,6 @@ type ReviewProps = {
 };
 
 export default function ConversationReview(props: ReviewProps) {
-  const [session, setSession] = useState<Session | null>(null);
   return (
     <Modal visible transparent animationType="fade" onRequestClose={props.onClose}>
       <View style={styles.backdrop}>
@@ -35,40 +34,8 @@ export default function ConversationReview(props: ReviewProps) {
             </View>
             <Action label="关闭" onPress={props.onClose} />
           </View>
-          {session ? (
-            <View style={styles.sessionHeader}>
-              <Action label="返回会话列表" onPress={() => setSession(null)} />
-              <Text numberOfLines={2} style={[styles.label, styles.headerTitle]}>{session.title}</Text>
-            </View>
-          ) : null}
           <Text style={styles.hint}>仅供授权人员内部复盘。照片按需加载。</Text>
-          {session ? (
-            <ReviewPage<Message> key={session.id} {...props} sessionId={session.id} empty="这页没有可查看的消息。"
-              renderItem={(message) => (
-                <View key={message.id} style={[styles.message, message.role === "user" && styles.parentMessage]}>
-                  <Text style={styles.label}>
-                    {message.role === "user" ? "家长" : "Nuri"} · {props.formatTime(message.created_at)}
-                    {message.rating === "like" ? " · 点赞" : message.rating === "dislike" ? " · 点踩" : ""}
-                  </Text>
-                  <Text style={styles.messageText}>{message.text || "（无文本）"}</Text>
-                  {message.image_available ? (
-                    <ConversationPhotos adminKey={props.adminKey} backend={props.backend}
-                      userId={props.userId} sessionId={session.id} messageId={message.id} />
-                  ) : null}
-                </View>
-              )}
-            />
-          ) : (
-            <ReviewPage<Session> {...props} empty="这个账号暂无可复盘的会话。"
-              renderItem={(item) => (
-                <Pressable key={item.id} style={styles.session} accessibilityRole="button"
-                  onPress={() => setSession(item)} testID="conversation-review-session">
-                  <Text style={styles.label}>{item.title}</Text>
-                  <Text style={styles.hint}>{props.formatTime(item.created_at)}</Text>
-                </Pressable>
-              )}
-            />
-          )}
+          <ReviewPage {...props} />
         </View>
       </View>
     </Modal>
@@ -143,23 +110,17 @@ function ConversationPhotos({ adminKey, backend, userId, sessionId, messageId }:
   );
 }
 
-function ReviewPage<T>({
-  adminKey, backend, userId, sessionId, empty, renderItem,
-}: Pick<ReviewProps, "adminKey" | "backend" | "userId"> & {
-  sessionId?: string;
-  empty: string;
-  renderItem: (item: T) => ReactNode;
-}) {
+function ReviewPage({ adminKey, backend, userId, formatTime }:
+  Pick<ReviewProps, "adminKey" | "backend" | "userId" | "formatTime">) {
   const [cursors, setCursors] = useState<(string | null)[]>([null]);
-  const [page, setPage] = useState<Page<T> | null>(null);
+  const [page, setPage] = useState<Page | null>(null);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   const cursor = cursors[cursors.length - 1];
 
   useEffect(() => {
     const controller = new AbortController();
-    const params = new URLSearchParams({ user_id: userId });
-    if (sessionId) params.set("session_id", sessionId);
+    const params = new URLSearchParams({ user_id: userId, timeline: "true" });
     if (cursor) params.set("cursor", cursor);
     const load = async () => {
       try {
@@ -174,7 +135,7 @@ function ReviewPage<T>({
           if (!controller.signal.aborted) setError(message);
           return;
         }
-        const data = await response.json() as Page<T>;
+        const data = await response.json() as Page;
         if (!controller.signal.aborted) setPage(data);
       } catch {
         if (!controller.signal.aborted) setError("暂时无法读取对话，请重试。");
@@ -182,7 +143,7 @@ function ReviewPage<T>({
     };
     void load();
     return () => controller.abort();
-  }, [adminKey, backend, userId, sessionId, cursor, attempt]);
+  }, [adminKey, backend, userId, cursor, attempt]);
 
   function goTo(next: (string | null)[]) {
     setPage(null);
@@ -199,14 +160,25 @@ function ReviewPage<T>({
             <Action label="重试" onPress={() => { setError(""); setAttempt((value) => value + 1); }} />
           </View>
         ) : page ? (
-          page.items.length ? page.items.map(renderItem) : <Text style={styles.hint}>{empty}</Text>
+          page.items.length ? page.items.map((message) => (
+            <View key={message.id} style={[styles.message, message.role === "user" && styles.parentMessage]}>
+              <Text style={styles.label}>
+                {message.role === "user" ? "家长" : "Nuri"} · {formatTime(message.created_at)}
+                {message.rating === "like" ? " · 点赞" : message.rating === "dislike" ? " · 点踩" : ""}
+              </Text>
+              <Text style={styles.messageText}>{message.text || "（无文本）"}</Text>
+              {message.image_available ? (
+                <ConversationPhotos adminKey={adminKey} backend={backend}
+                  userId={userId} sessionId={message.session_id} messageId={message.id} />
+              ) : null}
+            </View>
+          )) : <Text style={styles.hint}>这页没有可查看的问答。</Text>
         ) : <ActivityIndicator accessibilityLabel="正在读取对话" color={colors.brand} />}
       </ScrollView>
       {cursors.length > 1 || page?.next_cursor ? (
         <View style={styles.pager}>
-          <Action label="上一页" onPress={() => goTo(cursors.slice(0, -1))} disabled={cursors.length <= 1} />
-          <Text style={styles.hint}>第 {cursors.length} 页</Text>
-          <Action label="下一页" onPress={() => goTo([...cursors, page?.next_cursor ?? null])} disabled={!page?.next_cursor} />
+          <Action label="较新的消息" onPress={() => goTo(cursors.slice(0, -1))} disabled={cursors.length <= 1} />
+          <Action label="更早的消息" onPress={() => goTo([...cursors, page?.next_cursor ?? null])} disabled={!page?.next_cursor} />
         </View>
       ) : null}
     </>
@@ -238,8 +210,6 @@ const styles = StyleSheet.create({
   disabled: { opacity: 0.4 },
   scroll: { flex: 1, minHeight: 0 },
   content: { gap: spacing.sm },
-  session: { borderWidth: 1, borderColor: colors.border, padding: 12, borderRadius: radius.md, gap: 4 },
-  sessionHeader: { flexDirection: "row", alignItems: "center", gap: spacing.sm },
   message: { backgroundColor: "#F4EEF6", borderRadius: radius.md, padding: 12, gap: spacing.sm },
   parentMessage: { backgroundColor: "#FBE9E6" },
   messageText: { color: colors.onSurface, fontSize: 14, lineHeight: 22 },

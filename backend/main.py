@@ -5319,9 +5319,6 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
         if stripped_text.startswith(core_dialogue_reply.FIX_KEYWORD) and await core_dialogue_reply.is_fix_reviewer(owner_uid):
             fix_text = stripped_text[len(core_dialogue_reply.FIX_KEYWORD):].strip()
 
-        user_turns = sum(1 for m in msgs if m["role"] == "user")
-        if user_message_created:
-            await _maybe_set_title(session, session_id, body, fix_text, user_turns)
         return _Turn(
             session, owner_uid, user_msg, msgs, context_hints, fix_text,
             temporal_context, user_message_created, None,
@@ -5333,44 +5330,6 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
         )
         raise
 
-
-async def _maybe_set_title(
-    session: dict, session_id: str, body: "UserMessageIn",
-    fix_text: Optional[str], user_turns: int,
-) -> None:
-    sb = _get_supabase()
-    # Auto-generate a short title on the first user message
-    if not fix_text and user_turns == 1:
-        first_text = body.text or ""
-        if oai and first_text:
-            try:
-                title_resp = await anyio.to_thread.run_sync(
-                    lambda: oai.chat.completions.create(
-                        model="gpt-5.4-mini",
-                        messages=[{"role": "user", "content": f"用10字以内总结这句话的话题，只输出话题词，不加标点：{first_text}"}],
-                        max_completion_tokens=20,
-                        timeout=OPENAI_FAST_TIMEOUT_S,
-                    )
-                )
-                llm_usage.record(
-                    "chat.session_title", "gpt-5.4-mini",
-                    usage=getattr(title_resp, "usage", None),
-                )
-                new_title = title_resp.choices[0].message.content.strip()[:20]
-            except Exception:
-                new_title = first_text[:15]
-        else:
-            new_title = first_text[:15] if first_text else session.get("title", "")
-        if new_title:
-            if sb:
-                try:
-                    await anyio.to_thread.run_sync(
-                        lambda: sb.table("chat_sessions").update({"title": new_title}).eq("id", session_id).execute()
-                    )
-                except Exception:
-                    pass
-            elif session_id in memstore.sessions:
-                memstore.sessions[session_id]["title"] = new_title
 
 async def _fix_reply(
     msgs: list,
@@ -8212,26 +8171,36 @@ async def admin_review_conversations(
     user_id: str = Query(min_length=1, max_length=128),
     session_id: Optional[str] = Query(default=None, min_length=1, max_length=128),
     cursor: Optional[str] = Query(default=None, max_length=512),
+    timeline: bool = False,
     _: None = Depends(_require_admin),
 ):
-    """Read one account's chat sessions or one of its transcripts for product review."""
+    """Read the account's timeline, or the older session-based admin view."""
+    if timeline and session_id is not None:
+        raise HTTPException(422, "The account timeline does not take a session ID")
     sb = _get_supabase()
     if not sb:
         raise HTTPException(503, "Conversation review unavailable")
     cursor_key = _decode_history_cursor(cursor) if cursor is not None else None
     page_size = 30
+    list_sessions = not timeline and session_id is None
 
     def read_page():
-        sessions = sb.table("chat_sessions").select("id,title,created_at").eq("user_id", user_id)
-        if session_id is None:
-            query = sessions
+        if list_sessions:
+            query = sb.table("chat_sessions").select("id,title,created_at").eq("user_id", user_id)
         else:
-            if not sessions.eq("id", session_id).limit(1).execute().data:
-                raise HTTPException(404, "Conversation not found")
-            query = sb.table("chat_messages").select("id,role,text,transition,created_at").eq("session_id", session_id)
+            columns = "id,session_id,role,text,transition,created_at"
+            if timeline:
+                query = (sb.table("chat_messages").select(columns + ",chat_sessions!inner(user_id)")
+                         .eq("chat_sessions.user_id", user_id))
+            else:
+                owned = (sb.table("chat_sessions").select("id").eq("user_id", user_id)
+                         .eq("id", session_id).limit(1).execute().data)
+                if not owned:
+                    raise HTTPException(404, "Conversation not found")
+                query = sb.table("chat_messages").select(columns).eq("session_id", session_id)
             query = query.in_("role", ["user", "ai"])
 
-        newest_first = session_id is None
+        newest_first = timeline or list_sessions
         if cursor_key is not None:
             stamp, row_id = cursor_key
             compare = "lt" if newest_first else "gt"
@@ -8242,33 +8211,33 @@ async def admin_review_conversations(
         if not rows:
             return {"items": [], "next_cursor": None}
 
-        if session_id is None:
+        if list_sessions:
             items = [
                 {"id": row["id"], "created_at": row["created_at"],
                  "title": row.get("title") or "NURI 对话"}
                 for row in rows
             ]
         else:
-            messages = [row for row in rows if not _is_pending_generation_claim(row)]
+            messages = [row for row in (reversed(rows) if timeline else rows) if not _is_pending_generation_claim(row)]
             ai_ids = [row["id"] for row in messages if row["role"] == "ai"]
             parent_ids = [row["id"] for row in messages if row["role"] == "user"]
             photo_ids = set()
             if parent_ids:
-                photos = (sb.table("chat_messages").select("id").eq("session_id", session_id)
+                photos = (sb.table("chat_messages").select("id")
                           .in_("id", parent_ids).neq("image_base64", "").execute().data or [])
                 photo_ids = {row["id"] for row in photos}
             ratings = {}
             if ai_ids:
                 try:
                     feedback = (sb.table("chat_message_feedback").select("message_id,rating")
-                                .eq("user_id", user_id).eq("session_id", session_id).in_("message_id", ai_ids)
+                                .eq("user_id", user_id).in_("message_id", ai_ids)
                                 .execute().data or [])
                     ratings = {row["message_id"]: row["rating"] for row in feedback}
                 except Exception as exc:
                     if not _chat_feedback_table_missing(exc):
                         raise
             items = [
-                {"id": row["id"], "created_at": row["created_at"], "role": row["role"],
+                {"id": row["id"], "session_id": row["session_id"], "created_at": row["created_at"], "role": row["role"],
                  "text": row.get("text") or "", "rating": ratings.get(row["id"]),
                  "image_available": row["id"] in photo_ids}
                 for row in messages

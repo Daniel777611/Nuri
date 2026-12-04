@@ -535,7 +535,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
           {/* ── Per-tester matrix ── */}
           <Text style={styles.sectionTitle}>每位测试者 · 每天</Text>
           <Text style={styles.hint}>
-            数字是当天对话轮数，灰格是有访问但没对话，点号表示仅记录到功能动作，空格表示未观察到活动。点格子查看当天详情，点「查看问答」打开该账号的会话。
+            数字是当天对话轮数，灰格是有访问但没对话，点号表示仅记录到功能动作，空格表示未观察到活动。点格子查看当天详情，点「查看问答」打开该账号的对话记录。
           </Text>
           <Legend />
           <Matrix

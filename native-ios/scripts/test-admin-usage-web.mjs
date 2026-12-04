@@ -16,17 +16,12 @@ const timestamp = (date) => `${date}T16:00:00Z`;
 const fixturePhoto = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=';
 
 function conversationFixture(params) {
-  if (params.get('user_id') !== 'fixture-1') return null;
-  const session = params.get('session_id');
-  if (!session) {
-    return { items: [{ id: 'review-session', title: 'Fixture session', created_at: timestamp(day) }], next_cursor: null };
-  }
-  if (session !== 'review-session') return null;
+  if (params.get('user_id') !== 'fixture-1' || params.get('timeline') !== 'true' || params.has('session_id')) return null;
   return params.has('cursor')
-    ? { items: [{ id: 'followup', role: 'user', text: 'Fixture follow-up', created_at: timestamp(day), rating: null, image_available: false }], next_cursor: null }
+    ? { items: [{ id: 'earliest', session_id: 'legacy-session', role: 'user', text: 'Fixture earlier question', created_at: timestamp(previousDay), rating: null, image_available: false }], next_cursor: null }
     : { items: [
-      { id: 'parent-photo', role: 'user', text: 'Fixture question', created_at: timestamp(day), rating: null, image_available: true },
-      { id: 'reply', role: 'ai', text: 'Fixture reply', created_at: timestamp(day), rating: 'like', image_available: false },
+      { id: 'parent-photo', session_id: 'review-session', role: 'user', text: 'Fixture question', created_at: timestamp(day), rating: null, image_available: true },
+      { id: 'reply', session_id: 'review-session', role: 'ai', text: 'Fixture reply', created_at: timestamp(day), rating: 'like', image_available: false },
     ], next_cursor: 'fixture-page-two' };
 }
 const person = (n, date = day) => ({
@@ -198,7 +193,6 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await dashboard.getByTestId('usage-review-user').click();
     const review = page.getByTestId('conversation-review');
     await expect(review).toBeVisible();
-    await review.getByRole('button', { name: /Fixture session/ }).click();
     await expect(review).toContainText(/Fixture question[\s\S]*点赞[\s\S]*Fixture reply/);
     assert.ok(!fixture.calls.some(({ pathname }) => pathname.endsWith('/conversations/photos')));
     await review.getByRole('button', { name: '查看照片' }).click();
@@ -206,12 +200,10 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await expect(review.getByLabel('会话照片原图')).toBeVisible();
     await expect.poll(() => fixture.calls.some(({ pathname, params, key: sent }) =>
       pathname.endsWith('/conversations/photos') && params.index === '0' && sent === key)).toBe(true);
-    await review.getByRole('button', { name: '下一页' }).click();
-    await expect(review.getByText('Fixture follow-up')).toBeVisible();
-    await review.getByRole('button', { name: '上一页' }).click();
+    await review.getByRole('button', { name: '更早的消息' }).click();
+    await expect(review.getByText('Fixture earlier question')).toBeVisible();
+    await review.getByRole('button', { name: '较新的消息' }).click();
     await expect(review.getByText('Fixture question')).toBeVisible();
-    await review.getByRole('button', { name: '返回会话列表' }).click();
-    await expect(review.getByText('Fixture session')).toBeVisible();
     await review.getByRole('button', { name: '关闭' }).click();
     await expect(review).toHaveCount(0);
 

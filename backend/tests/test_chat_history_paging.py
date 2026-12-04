@@ -20,7 +20,14 @@ class Query:
         self.columns = "*"
 
     def select(self, columns): self.columns = columns; return self
-    def eq(self, key, value): self.filters.append(lambda row: row.get(key) == value); return self
+    def eq(self, key, value):
+        if key == "chat_sessions.user_id":
+            assert "chat_sessions!inner(user_id)" in self.columns
+            owned = {session["id"] for session in self.db.tables["chat_sessions"] if session["user_id"] == value}
+            self.filters.append(lambda row: row.get("session_id") in owned)
+        else:
+            self.filters.append(lambda row: row.get(key) == value)
+        return self
     def neq(self, key, value): self.filters.append(lambda row: row.get(key) not in (None, value)); return self
     def in_(self, key, values): self.filters.append(lambda row: row.get(key) in set(values)); return self
     def lt(self, key, value): self.filters.append(lambda row: str(row.get(key) or "") < str(value)); return self
@@ -241,6 +248,36 @@ def test_admin_review_permissions_apply_to_text_and_photo_requests(monkeypatch):
     assert client.get(path, params=selected, headers=key).status_code == 403
     assert client.get(path + "/photos", params=photos, headers=key).status_code == 403
     assert all(table == "users" for table, _ in db.selects)
+
+
+def test_admin_review_timeline_opens_latest_and_reaches_legacy_messages(monkeypatch):
+    db = _setup(monkeypatch, 32)
+    db.tables["users"] = [{"id": "u1", "allow_history_training": True}]
+    db.tables["chat_sessions"] += [
+        {"id": "old-owned", "user_id": "u1", "title": "First topic"},
+        {"id": "another-parent", "user_id": "u2"},
+    ]
+    messages = db.tables["chat_messages"]
+    messages[0]["session_id"] = "old-owned"
+    messages[31]["session_id"] = "old-owned"
+    messages[10]["session_id"] = "another-parent"
+    db.tables["chat_message_feedback"] = [
+        {"user_id": "u1", "session_id": "s1", "message_id": "m030", "rating": "dislike"},
+    ]
+    monkeypatch.setattr(main, "ADMIN_KEY", "synthetic-admin-key")
+    client = TestClient(main.app, headers={"x-admin-key": "synthetic-admin-key"})
+    params = {"user_id": "u1", "timeline": "true"}
+    path = "/admin/usage/conversations"
+    first = client.get(path, params=params)
+    assert first.status_code == 200
+    newest = first.json()
+    assert [row["id"] for row in newest["items"]] == [f"m{i:03d}" for i in range(1, 32) if i != 10]
+    assert newest["items"][-1]["session_id"] == "old-owned"
+    assert newest["items"][-2]["rating"] == "dislike"
+    assert all("title" not in row for row in newest["items"])
+    earlier = client.get(path, params={**params, "cursor": newest["next_cursor"]}).json()
+    assert [row["id"] for row in earlier["items"]] == ["m000"]
+    assert earlier["next_cursor"] is None
 
 
 def test_opt_in_history_has_all_records_links_and_annotations_without_selecting_photo_bytes(monkeypatch):
