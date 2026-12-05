@@ -10,13 +10,15 @@ from . import runtime
 logger = logging.getLogger(__name__)
 
 
-async def record(user_id: str, feature: str, action: str = "use", *, event_key: str | None = None) -> None:
+async def record(user_id: str, feature: str, action: str = "use", *, event_key: str | None = None, target_id: str | None = None) -> None:
     if not runtime.alpha_features_available():
         return
     sb = runtime.get_supabase()
     if sb is None:
         return
     event = {"user_id": user_id, "feature": feature, "action": action}
+    if target_id is not None:
+        event["target_id"] = target_id
     if event_key:
         event["client_event_id"] = str(uuid.uuid5(uuid.NAMESPACE_URL, f"nuri-usage:{feature}:{action}:{event_key}"))
 
@@ -42,6 +44,6 @@ async def record_attachment(user_id: str, message_id: str, transition: dict | No
         await record(user_id, "alpha_product_comparison", event_key=message_id)
 
 
-async def record_card(user_id: str, feature: str, event: str, recorded: bool) -> None:
+async def record_card(user_id: str, feature: str, event: str, recorded: bool, target_id: str) -> None:
     if recorded:
-        await record(user_id, feature, "chat_start" if event == "chat" else event)
+        await record(user_id, feature, "chat_start" if event == "chat" else event, target_id=target_id)

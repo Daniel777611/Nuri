@@ -134,6 +134,17 @@ export default function DailyPostScreen() {
     }
   }, [card, router, capture, current, setOpeningChat, setFailure, setFailureSource]);
 
+  const articleSummaryId = card && state === "ready" && cardLanguage === locale && (!id || card.id === id)
+    && hasPostSummarySource(card) && (isSummaryCard(card) ? dailyPostSummarySources(card).length > 0 : Boolean(externalSourceUrl(card.source_url)))
+    && (shortResourceSummary(card.situation, 240) || shortResourceSummary(card.question, 110)
+      || shortResourceSummary(card.headline, 110) || card.takeaways?.some((value) => shortResourceSummary(value, 120)))
+    ? card.id : null;
+  useFocusEffect(useCallback(() => {
+    if (articleSummaryId && capture() !== null) {
+      void api.dailyPostEvent(articleSummaryId, "summary_view").catch(() => {});
+    }
+  }, [articleSummaryId, capture]));
+
   const failureNotice = failure ? <RequestFailureNotice error={failure}
     onRetry={() => failureSource === "chat" ? void talkItThrough() : setRetry((value) => value + 1)}
     onPermission={() => router.push(aiPermissionHref(permissionReturn))}

@@ -64,7 +64,7 @@ from backend.product_comparison import ProductLookup, lookup_product_comparison,
 from backend.display_name import CHINESE_NAME_TOO_LONG, exceeds_chinese_name_limit, generated_display_name
 from backend import (
     account_deletion, billing, email_verification, llm_usage, locales, mailer, memstore, openai_billing, push_apns,
-    push_fcm, push_service, quota, runtime, stores, usage_dashboard,
+    feature_usage, push_fcm, push_service, quota, runtime, stores, usage_dashboard,
 )
 from backend.feed import checkin as feed_checkin
 from backend.feed import daily_post as feed_daily_post
@@ -757,6 +757,7 @@ class ClientContext(BaseModel):
         return core_temporal.validate_timezone(value)
 
 class UserMessageIn(BaseModel):
+    input_method: Literal["typed"] | None = None
     text:         Optional[str] = ""
     image_base64: Optional[str] = None
     # Stable across the streaming request and its compatibility fallback. It
@@ -1937,14 +1938,18 @@ async def get_daily_post_by_id(row_id: str, locale: Optional[Literal["en", "zh-C
 
 
 class DailyPostEventIn(BaseModel):
-    event: Literal["open", "source_click", "chat"]
+    event: Literal["open", "source_click", "chat", "summary_view"]
 
 
 @api.post("/feed/daily-post/{row_id}/events", status_code=status.HTTP_202_ACCEPTED)
 async def daily_post_event(row_id: str, body: DailyPostEventIn, uid: str = Depends(_req_uid)):
     """First open / tap-through / chat of today's card, for the dashboard."""
-    recorded = await feed_daily_post.record_event(uid, row_id, body.event)
-    await alpha_usage.record_card(uid, "daily_article", body.event, recorded)
+    stamp = "open" if body.event == "summary_view" else body.event
+    recorded = await feed_daily_post.record_event(uid, row_id, stamp)
+    if recorded and body.event == "summary_view":
+        await feature_usage.record(uid, "daily_article", "summary_view", event_key=row_id, target_id=row_id)
+        return {"recorded": True}
+    await alpha_usage.record_card(uid, "daily_article", body.event, recorded, row_id)
     return {"recorded": recorded}
 
 
@@ -1988,8 +1993,12 @@ async def get_daily_video_summary(
 
 @api.post("/feed/daily-video/{row_id}/events", status_code=status.HTTP_202_ACCEPTED)
 async def daily_video_event(row_id: str, body: DailyPostEventIn, uid: str = Depends(_req_uid)):
-    recorded = await feed_daily_video.record_event(uid, row_id, body.event)
-    await alpha_usage.record_card(uid, "daily_video", body.event, recorded)
+    stamp = "open" if body.event == "summary_view" else body.event
+    recorded = await feed_daily_video.record_event(uid, row_id, stamp)
+    if recorded and body.event == "summary_view":
+        await feature_usage.record(uid, "daily_video", "summary_view", event_key=row_id, target_id=row_id)
+        return {"recorded": True}
+    await alpha_usage.record_card(uid, "daily_video", body.event, recorded, row_id)
     return {"recorded": recorded}
 
 
@@ -6231,6 +6240,10 @@ class TranscribeIn(BaseModel):
 
 @api.post("/chat/transcribe")
 async def transcribe_audio(body: TranscribeIn, uid: str = Depends(_req_uid)):
+    return await _transcribe_audio(body, uid, "chat_voice_input")
+
+
+async def _transcribe_audio(body: TranscribeIn, uid: str, usage_feature: str):
     """Turn a recorded voice clip into composer text.
 
     Nothing is stored: the clip exists only for this request, and the
@@ -6263,7 +6276,10 @@ async def transcribe_audio(body: TranscribeIn, uid: str = Depends(_req_uid)):
         "chat.transcribe", model, usage=getattr(result, "usage", None),
         api="audio", user_id=uid, duration_ms=runtime.elapsed_ms(started),
     )
-    return {"text": (getattr(result, "text", "") or "").strip()}
+    text = (getattr(result, "text", "") or "").strip()
+    if text:
+        await feature_usage.record(uid, usage_feature)
+    return {"text": text}
 
 
 async def _require_chat_allowance(session_id: str, body: "UserMessageIn", uid: str) -> None:
@@ -6484,6 +6500,12 @@ async def post_message(
             )
     ai_message_created = getattr(ai_msg, "created", True)
 
+    if ai_message_created and (body.input_method == "typed" or (body.image_base64 and rc is not None)):
+        background_tasks.add_task(
+            feature_usage.record_chat_input, uid, turn.user_msg["id"],
+            typed=body.input_method == "typed", recognized_image=bool(body.image_base64 and rc is not None),
+        )
+
     # Logged after the reply is built, and only for real model turns — a #fix
     # command or the canned script isn't a generation worth measuring.
     if ai_message_created and oai and not turn.fix_text and product is None:
@@ -6598,6 +6620,11 @@ async def post_message_stream(
                 )
             claim_completed = True
             finished["usage_transition"] = transition
+            if getattr(ai_msg, "created", True):
+                finished["input_usage"] = {
+                    "typed": body.input_method == "typed",
+                    "recognized_image": bool(body.image_base64 and rc is not None),
+                }
             yield _sse({
                 "type": "done",
                 **_turn_envelope(turn, [ai_msg], rc, transition, metrics),
@@ -6646,6 +6673,8 @@ async def post_message_stream(
         which a bare asyncio task would not survive."""
         if usage_transition := finished.get("usage_transition"):
             await alpha_usage.record_attachment(uid, turn.user_msg["id"], usage_transition)
+        if (input_usage := finished.get("input_usage")) and any(input_usage.values()):
+            await feature_usage.record_chat_input(uid, turn.user_msg["id"], **input_usage)
         reply_text = finished.get("metrics_reply")
         if reply_text is not None:
             await metrics.flush(
@@ -7085,8 +7114,7 @@ async def list_local_activities(
         return {"state": "unavailable", "items": []}
 
 
-@api.get("/feed/local-activities/{item_id}")
-async def read_local_activity(item_id: str, uid: str = Depends(_req_uid)):
+async def _read_local_activity(item_id: str, uid: str):
     if not local_activities.enabled() or not re.fullmatch(r"[0-9a-f]{32}", item_id):
         raise HTTPException(404, "Local activity not found")
     try:
@@ -7097,8 +7125,30 @@ async def read_local_activity(item_id: str, uid: str = Depends(_req_uid)):
         raise HTTPException(503, "Local activity unavailable") from exc
     if not item:
         raise HTTPException(404, "Local activity not found")
-    await alpha_usage.record(uid, "alpha_local_recommendations", "open")
     return item
+
+
+@api.get("/feed/local-activities/{item_id}")
+async def read_local_activity(item_id: str, uid: str = Depends(_req_uid)):
+    item = await _read_local_activity(item_id, uid)
+    await alpha_usage.record(uid, "alpha_local_recommendations", "open", target_id=item_id)
+    return item
+
+
+class LocalActivityEventIn(BaseModel):
+    event: Literal["source_click", "registration_click"]
+
+
+@api.post("/feed/local-activities/{item_id}/events", status_code=status.HTTP_202_ACCEPTED)
+async def track_local_activity(item_id: str, body: LocalActivityEventIn, uid: str = Depends(_req_uid)):
+    item = await _read_local_activity(item_id, uid)
+    if body.event == "registration_click" and not (item.get("registration_required") and item.get("registration_url")):
+        return {"recorded": False}
+    if body.event == "source_click" and not item.get("source_url"):
+        return {"recorded": False}
+    if not runtime.alpha_features_available():
+        return {"recorded": False}
+    return {"recorded": await feature_usage.record(uid, "alpha_local_recommendations", body.event, target_id=item_id)}
 
 
 #: Statuses that reached at least one phone. Queued, held or cancelled events
@@ -7241,6 +7291,24 @@ async def read_notification(notification_id: str, uid: str = Depends(_req_uid)):
     }
 
 
+async def _stamp_notification_open(sb, uid: str, notification_id: str):
+    try:
+        await anyio.to_thread.run_sync(
+            lambda: sb.table("notification_events").update({"opened_at": _now(), "open_source": "unknown"})
+            .eq("id", notification_id).eq("user_id", uid).is_("opened_at", "null").execute()
+        )
+    except Exception as exc:
+        logger.warning("notification_open_usage_failed", extra={"error_type": type(exc).__name__})
+
+
+@api.post("/notifications/{notification_id}/activity-open", status_code=status.HTTP_202_ACCEPTED)
+async def record_routed_notification_open(notification_id: str, uid: str = Depends(_req_uid)):
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", notification_id):
+        raise HTTPException(404, "notification not found")
+    await _stamp_notification_open(_require_push_storage(), uid, notification_id)
+    return {"ok": True}
+
+
 @api.post("/notifications/{notification_id}/open")
 async def open_notification(notification_id: str, uid: str = Depends(_req_uid)):
     """Carry a tapped notification into the conversation, and say where it is.
@@ -7352,6 +7420,7 @@ async def open_notification(notification_id: str, uid: str = Depends(_req_uid)):
                                      session_id=session["id"]):
             _raise_chat_storage_error("notification message insert", e)
 
+    await _stamp_notification_open(sb, uid, notification_id)
     return {
         "session_id": session["id"],
         "kind": "daily_post" if post else "daily_video" if video else "care",

@@ -58,6 +58,7 @@ export default function NotificationScreen() {
       if (notification.kind === "local_activity") {
         const activityId = localActivityNotificationId(notification);
         if (localActivitiesEnabled && activityId) {
+          void api.recordRoutedNotificationOpen(id as string).catch(() => {});
           router.replace({ pathname: "/nearby-activities", params: { id: activityId } });
         } else {
           setState({ kind: "missing" });
@@ -68,6 +69,7 @@ export default function NotificationScreen() {
         // CommunityFinal calls the authenticated /target endpoint again and
         // opens only its typed, currently accessible reference. No NURI AI
         // conversation write is performed for Community notifications.
+        void api.recordRoutedNotificationOpen(id as string).catch(() => {});
         router.replace({ pathname: "/community", params: { notificationId: id as string } } as never);
         return;
       }

@@ -1142,6 +1142,8 @@ export const api = {
   },
   listNotifications: (limit = 30) => req<{ items: NotificationHistoryItem[] }>(`/notifications?limit=${Math.max(1, Math.min(100, Math.trunc(Number.isFinite(limit) ? limit : 30)))}`),
   getNotification: (id: string) => req<{ id: string; kind?: string; local_activity_id?: string | null; target?: { kind?: unknown } }>(`/notifications/${encodeURIComponent(id)}`),
+  recordRoutedNotificationOpen: (id: string) =>
+    req<{ ok: boolean }>("/notifications/" + encodeURIComponent(id) + "/activity-open", { method: "POST" }),
   openNotification: (id: string) =>
     req<OpenedNotification>(`/notifications/${encodeURIComponent(id)}/open`, { method: "POST" }),
   getNotificationPreferences: () => req<NotificationPreferences>("/notifications/preferences"),
@@ -1152,6 +1154,10 @@ export const api = {
     req<ActivityPreferences>("/notifications/local-activities/preferences", { method: "PATCH", body: JSON.stringify(patch) }),
   listLocalActivities: (locale: ActivityLocale) =>
     req<LocalActivities>(`/feed/local-activities?locale=${encodeURIComponent(locale)}`, undefined, 45000),
+  localActivityEvent: (id: string, event: "source_click" | "registration_click") =>
+    req<{ recorded: boolean }>("/feed/local-activities/" + encodeURIComponent(id) + "/events", {
+      method: "POST", body: JSON.stringify({ event }),
+    }),
   getLocalActivity: (id: string) => req<LocalActivity>(`/feed/local-activities/${encodeURIComponent(id)}`),
   // A model turn can legitimately run past the 12s default. Aborting early
   // doesn't stop the backend, it just makes users resend and stack more work,
@@ -1223,11 +1229,11 @@ export const api = {
     req(`/feed/daily-video/${encodeURIComponent(id)}${locale?`?locale=${encodeURIComponent(locale)}`:""}`),
   getDailyVideoSummary: (id: string, locale?: ResourceLocale): Promise<{ summary: string }> =>
     req(`/feed/daily-video/${encodeURIComponent(id)}/summary${locale?`?locale=${encodeURIComponent(locale)}`:""}`, undefined, 30000),
-  dailyVideoEvent: (id: string, event: "open" | "source_click" | "chat") =>
+  dailyVideoEvent: (id: string, event: "open" | "source_click" | "chat" | "summary_view") =>
     req<{ recorded: boolean }>(`/feed/daily-video/${encodeURIComponent(id)}/events`, {
       method: "POST", body: JSON.stringify({ event }),
     }),
-  dailyPostEvent: (id: string, event: "open" | "source_click" | "chat") =>
+  dailyPostEvent: (id: string, event: "open" | "source_click" | "chat" | "summary_view") =>
     req(`/feed/daily-post/${encodeURIComponent(id)}/events`, {
       method: "POST",
       body: JSON.stringify({ event }),

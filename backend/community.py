@@ -1221,8 +1221,10 @@ async def transcribe(uid: str, body: TranscriptionIn) -> dict:
     # imported here because main imports this module.
     from backend import main as _main
 
-    result = await _main.transcribe_audio(
-        _main.TranscribeIn(audio_base64=body.audio_base64, locale=body.locale), uid)
+    result = await _main._transcribe_audio(
+        _main.TranscribeIn(audio_base64=body.audio_base64, locale=body.locale),
+        uid, "community_voice_input",
+    )
     text = (result or {}).get("text", "")
     row, _ = await _create_once(
         "community_ai_requests", match={"user_id": uid, "kind": "transcription"},
@@ -3251,8 +3253,7 @@ def build_router(req_uid: Callable) -> APIRouter:
         result = await create_question(uid, body)
         if not result["created"]:
             response.status_code = status.HTTP_200_OK
-        else:
-            await alpha_usage.record(uid, "alpha_drift_bottle", "send")
+
         return result
 
     @r.get("/operations/{operation_id}")
@@ -3279,15 +3280,14 @@ def build_router(req_uid: Callable) -> APIRouter:
         result = await respond(uid, delivery_id, body)
         if not result["created"]:
             response.status_code = status.HTTP_200_OK
-        else:
-            await alpha_usage.record(uid, "alpha_drift_bottle", "reply")
+
         return result
 
     @r.get("/questions/{question_id}/replies")
     async def _p13(question_id: str, cursor: Optional[str] = None, page_size: Optional[int] = PageQ, uid: str = U):
         result = await list_replies(uid, question_id, cursor, page_size)
         if cursor is None:
-            await alpha_usage.record(uid, "alpha_drift_bottle", "open")
+            await alpha_usage.record(uid, "alpha_drift_bottle", "open", target_id=question_id)
         return result
 
     @r.post("/questions/{question_id}/reply-translations")

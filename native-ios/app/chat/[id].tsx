@@ -304,6 +304,11 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
   const [positionedHistoryRoute, setPositionedHistoryRoute] = useState<number | null>(null);
   const ownsAlphaHistory = loadedHistoryRoute.current === routeVersion;
   const [input, setInput] = useState("");
+  const inputOrigin = useRef<"typed" | "voice" | undefined>(undefined);
+  const editInput = (value: string) => {
+    inputOrigin.current = value ? (inputOrigin.current ?? "typed") : undefined;
+    setInput(value);
+  };
   const [composerSpace,setComposerSpace] = useState<number|undefined>(undefined);
   const initialDraftOwner=useRef(generation);
   const initialDraftUsed=useRef(false);
@@ -585,6 +590,7 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
     const draft=!initialDraftUsed.current&&initialDraftOwner.current===generation
       ? initialDraft??readChatDraft(id) : readChatDraft(id);
     initialDraftUsed.current=true;
+    inputOrigin.current = undefined;
     setInput(draft);
   }, [load,id,setInput,initialDraft,generation]));
 
@@ -644,6 +650,7 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
     if (ticket === null) return;
     if (!id || sendingRef.current || attachmentWorkInFlightRef.current || liveVoiceActiveRef.current) return;
     const text = (textOverride ?? input).trim();
+    const typed = !!text && textOverride === undefined && inputOrigin.current === "typed";
     const hasVideo = attachments.some(item => item.kind === "video");
     if (!imageBase64 && alphaChatLayout && hasVideo) {
       setMediaError(locale === "en" ? "Videos stay in your draft. Remove them before sending photos to Nuri." : locale === "zh-TW" ? "影片會保留在草稿中。傳送照片給 Nuri 前，請先移除影片。" : "视频会保留在草稿中。向 Nuri 发送照片前，请先移除视频。");
@@ -672,6 +679,7 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
     // A transcript may have started a quiet history refresh before the user
     // sent this message. Its snapshot must not replace the optimistic turn.
     historyRead.current += 1;
+    inputOrigin.current = undefined;
     setInput("");
     setAttachments([]);
     sendingRef.current = true;
@@ -693,7 +701,7 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
       && failedSend.text === text
       && failedSend.imageBase64 === normalizedImage
       ? failedSend.payload
-      : { ...buildChatMessagePayload(text, normalizedImage, locale), ...(alphaPreviewFeatures ? { compare_products: true, include_media: true } : {}) };
+      : { ...buildChatMessagePayload(text, normalizedImage, locale), ...(typed ? { input_method: "typed" as const } : {}), ...(alphaPreviewFeatures ? { compare_products: true, include_media: true } : {}) };
     if (payload !== failedSend?.payload) failedSendRef.current = null;
     try {
       let res;
@@ -859,6 +867,7 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
       // Recording locks the editor; append to the exact draft that was visible
       // when Stop/Send was tapped. Never send from a React state updater.
       const draft = input.trim() ? `${input.trimEnd()} ${spoken}` : spoken;
+      inputOrigin.current = "voice";
       setInput(draft);
       setMediaError("");
       if (intent === "send") {
@@ -1213,7 +1222,7 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
       {voiceState!=="idle"?<View style={alphaChatLayout?styles.alphaVoiceDock:null}><VoiceInputBar phase={voiceState} seconds={voiceSeconds} metered={voiceMetered} level={readVoiceLevel} onCancel={cancelVoice} onStop={()=>void stopVoice("draft")} onSend={()=>void stopVoice("send")} /></View>:
         <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8 }}>
           <View style={{ flex: 1, minWidth: 0 }}>
-            <NuriComposer value={input} onChangeText={setInput} availableHeight={composerSpace} growWithText={alphaChatLayout} hideNativeKeyboardAccessory={alphaChatLayout} inputRef={composerRef} onSend={()=>void send()} onAttach={openImageInput} onMic={()=>void startVoice()} busy={sending||processingImage} disabled={liveVoiceActive||!id||historyLoadState!=="ready"||alphaChatLayout&&!ownsAlphaHistory} hasAttachment={attachments.length>0} attachments={attachments} onRemoveAttachment={removeAttachment} onPreviewAttachment={attachment=>{if(capture()!==null&&!sendingRef.current&&!attachmentWorkInFlightRef.current){Keyboard.dismiss();setPreviewAttachment(attachment);}}} testID={embedded?"home-chat":"chat"} />
+            <NuriComposer value={input} onChangeText={editInput} availableHeight={composerSpace} growWithText={alphaChatLayout} hideNativeKeyboardAccessory={alphaChatLayout} inputRef={composerRef} onSend={()=>void send()} onAttach={openImageInput} onMic={()=>void startVoice()} busy={sending||processingImage} disabled={liveVoiceActive||!id||historyLoadState!=="ready"||alphaChatLayout&&!ownsAlphaHistory} hasAttachment={attachments.length>0} attachments={attachments} onRemoveAttachment={removeAttachment} onPreviewAttachment={attachment=>{if(capture()!==null&&!sendingRef.current&&!attachmentWorkInFlightRef.current){Keyboard.dismiss();setPreviewAttachment(attachment);}}} testID={embedded?"home-chat":"chat"} />
           </View>
           {alphaPreviewFeatures ? (
             <AlphaRealtimeVoiceButton key={routeVersion} locale={locale} allowed={voiceConsent.status === "allowed"}

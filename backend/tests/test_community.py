@@ -395,11 +395,11 @@ def test_translation_of_someone_elses_message_needs_both_parents(env, monkeypatc
 def test_transcription_returns_a_draft_and_reuses_the_chat_path(env, monkeypatch):
     seen = []
 
-    async def fake_transcribe(body, uid):
+    async def fake_transcribe(body, uid, usage_feature):
         seen.append((body.locale, uid))
         return {"text": "我想问一下睡眠"}
 
-    monkeypatch.setattr(main, "transcribe_audio", fake_transcribe)
+    monkeypatch.setattr(main, "_transcribe_audio", fake_transcribe)
     body = {"audio_base64": "data:audio/m4a;base64,AAAA", "locale": "zh-CN",
             "ai_consent_version": community.NURI_AI_CONSENT_VERSION, "client_request_id": "asr-0001"}
     first = ok(env.call("u_ann", "POST", "/transcriptions", json=body))

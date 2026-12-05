@@ -157,6 +157,13 @@ export default function DailyVideoScreen() {
   const firstPreview = summaryPoints.findIndex(({kind}) => kind === "preview");
   const firstDetail = summaryPoints.findIndex(({kind}) => kind === "detail");
 
+  const viewedSummaryId = state === "ready" && card && (!id || id === card.id) && (summary || shortPoints) ? card.id : null;
+  useFocusEffect(useCallback(() => {
+    if (viewedSummaryId && capture() !== null) {
+      void api.dailyVideoEvent(viewedSummaryId, "summary_view").catch(() => {});
+    }
+  }, [viewedSummaryId, capture]));
+
   if(state==="loading"||(card&&id!==undefined&&card.id!==id))return <CenteredCard><ActivityIndicator /></CenteredCard>;
   if(!card)return <CardList>{notice}{!failure?<NuriText>{t("这个视频暂时打不开，回首页再试试。")}</NuriText>:null}<NuriButton label={t("重试")} onPress={()=>setRetry(n=>n+1)} testID="daily-video-load-retry" /></CardList>;
   return <FinalReadingPage key={card.id} kind="video"

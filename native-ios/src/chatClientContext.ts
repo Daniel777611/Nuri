@@ -6,6 +6,7 @@ export type ChatClientContext = {
 };
 
 export type ChatMessagePayload = {
+  input_method?: "typed";
   text: string;
   image_base64: string | null;
   client_message_id: string;

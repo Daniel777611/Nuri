@@ -179,9 +179,10 @@ function ActivityDetail({ id, locale }: { id: string; locale: ActivityLocale }) 
     };
   }, [load]));
 
-  async function openLink(url: string) {
+  async function openLink(url: string, event: "source_click" | "registration_click") {
     const owner = capture();
-    if (owner === null || !active.current) return;
+    if (owner === null || !active.current || !activity) return;
+    void api.localActivityEvent(activity.id, event).catch(() => {});
     const sequence = request.current;
     setLinkFailed(false);
     try {
@@ -221,10 +222,10 @@ function ActivityDetail({ id, locale }: { id: string; locale: ActivityLocale }) 
       {(register || source) ? <View style={styles.actions}>
         {register ? <SettingsButton
           label={c("报名", "Register", "報名")} testID="local-activity-register"
-          onPress={() => void openLink(register)} /> : null}
+          onPress={() => void openLink(register, "registration_click")} /> : null}
         {source && source !== register ? <SettingsButton secondary
           label={c("查看主办方活动详情", "Organizer’s event page", "查看主辦方活動詳情")}
-          testID="local-activity-source" onPress={() => void openLink(source)} /> : null}
+          testID="local-activity-source" onPress={() => void openLink(source, "source_click")} /> : null}
       </View> : null}
       {linkFailed ? <InlineState message={c("链接暂时打不开。", "The link could not be opened.", "連結暫時打不開。")} /> : null}
     </FinalSurface> : <InlineState busy message={c("正在读取活动…", "Loading event…", "正在讀取活動…")} />}
