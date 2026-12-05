@@ -147,7 +147,7 @@ def test_feature_only_use_is_visible_on_the_actual_local_day():
     mom = next(u for u in out["users"] if u["id"] == "mom")
     assert mom["by_day"]["2026-09-09"]["features"]["daily_article"] == {"open": 1}
     assert mom["by_day"]["2026-09-10"]["features"] == {
-        "daily_article": {"source_click": 1}, "daily_video": {"screen_view": 1},
+        "chat": {"send": 2}, "daily_article": {"source_click": 1}, "daily_video": {"screen_view": 1},
     }
     assert all(u["id"] != "bot" for u in out["users"])
 
@@ -770,3 +770,15 @@ def test_marking_an_account_internal(monkeypatch):
     assert db.tables["users"][0]["is_internal"] is True
     assert client.patch("/admin/accounts/nobody", json={"is_internal": True},
                         headers={"x-admin-key": "k"}).status_code == 404
+
+
+def test_categorized_push_observes_distinct_entrypoints_without_recounting_a_system_open():
+    event = {"data": {"kind": "daily_post", "daily_post_id": "article"},
+             "opened_at": _la(9, 12), "system_push_opened_at": _la(10, 12)}
+    assert [e["action"] for e in ud.push_open_actions({**event, "open_source": "inbox"})] == [
+        "system_push_open", "open",
+    ]
+    system_only = ud.push_open_actions({**event, "open_source": "system_push"})
+    assert [(e["feature"], e["action"], e["target_id"]) for e in system_only] == [
+        ("push_article", "system_push_open", "article"),
+    ]

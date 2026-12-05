@@ -216,6 +216,11 @@ def build_overview(
     hours_turns = [0] * 24
     hours_visits = [0] * 24
 
+    identified_messages = {
+        (event.get("user_id"), event.get("target_id"))
+        for event in src.feature_events or []
+        if observed_chat_input(event) and event.get("target_id")
+    }
     for message in src.user_messages:
         uid = owner_of_session.get(message.get("session_id"))
         moment = parse_ts(message.get("created_at"))
@@ -226,6 +231,8 @@ def build_overview(
             continue
         cell = cells[uid][key]
         cell.turns += 1
+        if (uid, message.get("id")) not in identified_messages:
+            cell.features["chat"]["send"] += 1
         cell.touch(moment)
         hours_turns[moment.astimezone(tz).hour] += 1
 
@@ -257,7 +264,8 @@ def build_overview(
             uid = event.get("user_id")
             moment = parse_ts(event.get("occurred_at"))
             feature, action = str(event.get("feature") or ""), str(event.get("action") or "")
-            if uid not in counted or not moment or moment < since or not feature or not action:
+            if (uid not in counted or not moment or moment < since or not feature or not action
+                    or not reportable_feature_action(feature, action)):
                 continue
             key = day_of(moment)
             if key in in_window:
@@ -283,6 +291,14 @@ def build_overview(
                 cell = cells[uid][key]
                 cell.features["notifications"]["system_push_open"] += 1
                 cell.touch(system_moment)
+
+        if uid in counted:
+            for observed in push_open_actions(event):
+                moment = parse_ts(observed["occurred_at"])
+                if moment and moment >= since and (key := day_of(moment)) in in_window:
+                    cell = cells[uid][key]
+                    cell.features[observed["feature"]][observed["action"]] += 1
+                    cell.touch(moment)
 
     registrations = {key: {"day": key, "users": []} for key in day_keys}
     for user in src.users:
@@ -421,13 +437,88 @@ def _push_category(event: dict) -> str:
         return "article"
     if kind == "daily_video" or data.get("daily_video_id"):
         return "youtube_video"
-    if kind == "nearby_activity":
+    if kind in {"nearby_activity", "local_activity"}:
         return "nearby_activity"
     if kind.startswith("community_"):
         return "community"
     if kind == "care":
         return "care"
     return "other"
+
+
+def push_open_actions(event: dict) -> list[dict]:
+    """Preserve independently observed app opens and system notification taps."""
+    opened = parse_ts(event.get("opened_at"))
+    system_opened = parse_ts(event.get("system_push_opened_at"))
+    data = event.get("data") or {}
+    target_id = data.get("daily_post_id") or data.get("daily_video_id") or data.get("local_activity_id")
+    source = event.get("open_source")
+    system_first = source == "system_push" or (system_opened is not None and opened == system_opened)
+    actions = [("system_push_open", system_opened or (opened if system_first else None))]
+    if not system_first:
+        actions.append(("open", opened))
+    return [
+        {"feature": f"push_{_push_category(event)}", "action": action,
+         "target_id": target_id if isinstance(target_id, str) else None, "occurred_at": moment.isoformat()}
+        for action, moment in actions if moment
+    ]
+
+
+def fetch_feature_activity(sb, user_id: str, since: datetime, until: datetime, limit: int) -> dict:
+    """Read one account's observed actions including saved historical messages."""
+    since_iso, until_iso = since.isoformat(), until.isoformat()
+    size = limit + 1
+
+    def recent(table: str, projection: str, stamp: str):
+        return (sb.table(table).select(projection).eq("user_id", user_id)
+                .gte(stamp, since_iso).lt(stamp, until_iso).order(stamp, desc=True).limit(size))
+
+    feature_rows = recent(
+        "user_feature_events", "feature,action,target_id,platform,occurred_at", "occurred_at",
+    ).execute().data or []
+    push_columns = "id,data,opened_at,system_push_opened_at,open_source"
+    push_rows = []
+    for stamp in ("opened_at", "system_push_opened_at"):
+        push_rows.extend(recent("notification_events", push_columns, stamp).execute().data or [])
+
+    messages = (sb.table("chat_messages").select("id,created_at,chat_sessions!inner(user_id)")
+                .eq("chat_sessions.user_id", user_id).eq("role", "user")
+                .gte("created_at", since_iso).lt("created_at", until_iso)
+                .order("created_at", desc=True).order("id", desc=True).limit(size).execute().data or [])
+    identified = {row.get("target_id") for row in feature_rows if observed_chat_input(row)}
+    actions = list(feature_rows)
+    for row in {item["id"]: item for item in push_rows}.values():
+        actions.extend(event for event in push_open_actions(row)
+                       if since <= parse_ts(event["occurred_at"]) < until)
+    actions.extend(
+        {"feature": "chat", "action": "send", "target_id": m["id"], "occurred_at": m["created_at"]}
+        for m in messages if m["id"] not in identified
+    )
+    actions = [a for a in actions if reportable_feature_action(a["feature"], a["action"])]
+    actions.sort(key=lambda event: parse_ts(event["occurred_at"]), reverse=True)
+    has_more = len(actions) > limit or len(feature_rows) == size or len(push_rows) >= size or len(messages) == size
+    page = actions[:limit]
+    if len(actions) > limit and page:
+        # Defer the tied boundary group so the next request does not skip it.
+        boundary = parse_ts(page[-1]["occurred_at"])
+        if boundary == parse_ts(actions[limit]["occurred_at"]):
+            trimmed = [event for event in page if parse_ts(event["occurred_at"]) > boundary]
+            if trimmed:
+                page = trimmed
+    return {"events": page, "has_more": has_more,
+            "next_before": page[-1]["occurred_at"] if page and has_more else None}
+
+
+def observed_chat_input(row: dict) -> bool:
+    return row.get("feature") == "chat_typed_input" or (
+        row.get("feature") == "alpha_live_voice" and row.get("action") == "send"
+    )
+
+
+def reportable_feature_action(feature: str, action: str) -> bool:
+    # Historical Alpha sends/replies also have durable community rows. The DB
+    # migration materializes those rows, preserving one count per saved send.
+    return not (feature == "alpha_drift_bottle" and action in {"send", "reply"})
 
 
 def build_push_rows(src: Sources, counted: dict) -> list[dict]:
@@ -716,7 +807,7 @@ def fetch_sources(sb, since: datetime) -> Sources:
         "chat_sessions", truncated,
     )
     user_messages = _page_through(
-        lambda: sb.table("chat_messages").select("session_id,created_at")
+        lambda: sb.table("chat_messages").select("id,session_id,created_at")
         .eq("role", "user").gte("created_at", since_iso).order("created_at"),
         "chat_messages", truncated,
     )

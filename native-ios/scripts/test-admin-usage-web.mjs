@@ -128,6 +128,15 @@ async function serveFixture() {
             result.testers.active_in_window = 2;
           }
         }
+        if (pathname === '/admin/usage/feature-activity') {
+          result = {
+            events: searchParams.get('user_id') === 'fixture-1' ? [
+              { feature: 'daily_article', action: 'source_click', target_id: 'card-1', occurred_at: day + 'T16:04:00Z' },
+              { feature: 'daily_article', action: 'summary_view', target_id: 'card-1', occurred_at: day + 'T16:03:00Z' },
+            ] : [],
+            has_more: false,
+          };
+        }
         if (pathname === '/admin/usage/conversations') result = conversationFixture(searchParams);
         if (pathname === '/admin/usage/conversations/photos' && searchParams.get('user_id') === 'fixture-1'
           && searchParams.get('session_id') === 'review-session' && searchParams.get('message_id') === 'parent-photo') {
@@ -221,10 +230,15 @@ for (const [name, viewport] of Object.entries(viewports)) {
     const detail = page.getByTestId('user-detail-dashboard');
     const activity = detail.getByTestId('usage-feature-accounts');
     await expect(detail).toContainText(day);
-    await expect(activity.getByTestId('feature-usage-row-daily_article')).toContainText('打开 2 · 点来源 1');
-    await expect(activity.getByTestId('feature-usage-row-daily_video')).toContainText('浏览 3');
-    await expect(activity.getByTestId('feature-usage-row-nearby_activity')).toContainText('打开 1');
-    await expect(activity.getByTestId('feature-usage-row-community')).toContainText('发起对话 1');
+    await expect(detail.getByTestId('usage-activity-timeline')).toContainText('文章 · 点击原文');
+    await expect(detail.getByTestId('usage-activity-timeline')).toContainText('文章 · 查看摘要');
+    await expect(detail.getByTestId('usage-activity-timeline').getByText(/对象 #1/)).toHaveCount(2);
+    await detail.getByTestId('feature-usage-row-module-push').click();
+    await expect(activity.getByTestId('feature-usage-row-daily_article-open')).toContainText('2 次');
+    await expect(activity.getByTestId('feature-usage-row-daily_article-source_click')).toContainText('1 次');
+    await expect(activity.getByTestId('feature-usage-row-daily_video-screen_view')).toContainText('3 次');
+    await detail.getByTestId('feature-usage-row-module-community').click();
+    await expect(activity.getByTestId('feature-usage-row-community-chat_start')).toContainText('1 次');
     await shot(detail, 'features');
     await detail.getByRole('button', { name: '关闭' }).click();
 
@@ -353,15 +367,15 @@ for (const [name, viewport] of Object.entries(viewports)) {
     const usage = dashboard.getByTestId('usage-feature-frequencies');
     await expect(usage.getByRole('button', { name: 'Alpha 实验功能' })).toBeVisible();
     const comparison = usage.getByTestId('usage-feature-comparison');
-    await expect(comparison.getByTestId('feature-usage-row-alpha_drift_bottle')).toContainText('暂无记录');
-    await expect(comparison.getByTestId('feature-usage-bar-alpha_drift_bottle')).toHaveCount(0);
-    await expect(comparison.getByTestId('feature-usage-row-alpha_product_comparison'))
+    await usage.getByRole('button', { name: 'Alpha 实验功能' }).click();
+    await usage.getByTestId('feature-usage-row-module-chat').click();
+    await expect(comparison.getByTestId('feature-usage-row-alpha_product_comparison-use'))
       .toContainText(/育儿用品比较\s*6 次\s*1\/2 人.*使用者人均 6.0 次/);
-    const productBar = await comparison.getByTestId('feature-usage-bar-alpha_product_comparison').boundingBox();
-    const voiceBar = await comparison.getByTestId('feature-usage-bar-alpha_live_voice').boundingBox();
+    const productBar = await comparison.getByTestId('feature-usage-bar-alpha_product_comparison-use').boundingBox();
+    const voiceBar = await comparison.getByTestId('feature-usage-bar-alpha_live_voice-use').boundingBox();
     assert.ok(productBar && voiceBar && Math.abs(voiceBar.width / productBar.width - 4 / 6) < 0.02);
     await shot(usage, 'feature-comparison');
-    await expect(comparison.getByTestId('feature-usage-row-alpha_live_voice')).toContainText(/4 次\s*2\/2 人/);
+    await expect(comparison.getByTestId('feature-usage-row-alpha_live_voice-use')).toContainText(/4 次\s*2\/2 人/);
     await expect(usage.getByTestId('usage-feature-accounts')).toHaveCount(0);
     await expect(usage).not.toContainText('Testing fixture');
     await dashboard.getByRole('button', { name: '查看 Testing fixture 的用户详情' }).click();
@@ -371,9 +385,9 @@ for (const [name, viewport] of Object.entries(viewports)) {
     assert.ok(!fixture.calls.some(({ pathname, source }) => pathname === '/admin/usage/conversations' && source === 'testing'));
     const accountChart = detail.getByTestId('usage-feature-accounts');
     await detail.getByRole('button', { name: 'Alpha 实验功能', exact: true }).click();
-    await expect(accountChart).toContainText(/实时语音通话\s*3 次\s*2 天/);
-    const accountProductBar = await accountChart.getByTestId('feature-usage-bar-alpha_product_comparison').boundingBox();
-    const accountVoiceBar = await accountChart.getByTestId('feature-usage-bar-alpha_live_voice').boundingBox();
+    await expect(accountChart).toContainText(/实时语音 · 发起通话\s*3 次\s*2 天/);
+    const accountProductBar = await accountChart.getByTestId('feature-usage-bar-alpha_product_comparison-use').boundingBox();
+    const accountVoiceBar = await accountChart.getByTestId('feature-usage-bar-alpha_live_voice-use').boundingBox();
     assert.ok(accountProductBar && accountVoiceBar && Math.abs(accountVoiceBar.width / accountProductBar.width - 0.5) < 0.02);
     await shot(detail, 'feature-account');
     await detail.getByRole('button', { name: '对话记录', exact: true }).click();
@@ -384,14 +398,15 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await userSearch.fill('fixture-2@');
     await expect(dashboard.getByRole('button', { name: '查看 Testing fixture 的用户详情' })).toHaveCount(0);
     await dashboard.getByRole('button', { name: '查看 Second tester 的用户详情' }).click();
-    await expect(accountChart).toContainText(/实时语音通话\s*1 次\s*1 天/);
-    await expect(accountChart.getByTestId('feature-usage-bar-alpha_product_comparison')).toHaveCount(0);
+    await expect(accountChart).toContainText(/实时语音 · 发起通话\s*1 次\s*1 天/);
+    await expect(accountChart.getByTestId('feature-usage-bar-alpha_product_comparison-use')).toHaveCount(0);
     await detail.getByRole('button', { name: '全部功能', exact: true }).click();
-    await expect(accountChart).toContainText('每日文章');
-    await expect(accountChart).toContainText('实时语音通话');
+    await expect(accountChart).toContainText('实时语音');
+    await detail.getByTestId('feature-usage-row-module-push').click();
+    await expect(accountChart).toContainText('文章 · 点击原文');
     await detail.getByRole('button', { name: '关闭', exact: true }).click();
     await userSearch.clear();
-    await expect(comparison.getByTestId('feature-usage-row-alpha_live_voice')).toContainText('4 次');
+    await expect(comparison.getByTestId('feature-usage-row-alpha_live_voice-use')).toContainText('4 次');
     await expect(dashboard.getByRole('button', { name: '查看问答 Fixture 1' })).toHaveCount(0);
     await expect(dashboard.getByText('设为内部', { exact: true })).toHaveCount(0);
     await expect(page.getByTestId('usage-community-reports')).toHaveCount(0);

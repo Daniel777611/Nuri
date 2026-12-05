@@ -284,6 +284,11 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
     "loading" | "ready" | "error"
   >("loading");
   const [input, setInput] = useState("");
+  const inputOrigin = useRef<"typed" | "voice" | undefined>(undefined);
+  const editInput = (value: string) => {
+    inputOrigin.current = value ? (inputOrigin.current ?? "typed") : undefined;
+    setInput(value);
+  };
   const [composerSpace,setComposerSpace] = useState<number|undefined>(undefined);
   const initialDraftOwner=useRef(generation);
   const initialDraftUsed=useRef(false);
@@ -458,6 +463,7 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
     const draft=!initialDraftUsed.current&&initialDraftOwner.current===generation
       ? initialDraft??readChatDraft(id) : readChatDraft(id);
     initialDraftUsed.current=true;
+    inputOrigin.current = undefined;
     setInput(draft);
   }, [load,id,setInput,initialDraft,generation]));
 
@@ -516,6 +522,7 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
     if (ticket === null) return;
     if (!id || sendingRef.current || attachmentWorkInFlightRef.current) return;
     const text = (textOverride ?? input).trim();
+    const typed = !!text && textOverride === undefined && inputOrigin.current === "typed";
     // This TestFlight build exposes the complete local media draft flow. The
     // verified transport sends one photo: never discard extra media, pretend
     // to upload a video, or silently send its cover as the original clip.
@@ -529,6 +536,7 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
       : attachments[0]?.image;
     const normalizedImage = selectedImage?.dataUri || null;
     if (!text && !normalizedImage) return;
+    inputOrigin.current = undefined;
     setInput("");
     setAttachments([]);
     sendingRef.current = true;
@@ -551,7 +559,7 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
       && failedSend.text === text
       && failedSend.imageBase64 === normalizedImage
       ? failedSend.payload
-      : buildChatMessagePayload(text, normalizedImage, locale);
+      : { ...buildChatMessagePayload(text, normalizedImage, locale), ...(typed ? { input_method: "typed" as const } : {}) };
     if (payload !== failedSend?.payload) failedSendRef.current = null;
     try {
       let res;
@@ -721,6 +729,7 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
       // Recording locks the editor; append to the exact draft that was visible
       // when Stop/Send was tapped. Never send from a React state updater.
       const draft = input.trim() ? `${input.trimEnd()} ${spoken}` : spoken;
+      inputOrigin.current = "voice";
       setInput(draft);
       setMediaError("");
       if (intent === "send") {
@@ -1050,7 +1059,7 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
       composer={<>
       {processingImage?<View style={{padding:12}} testID="chat-image-processing"><ActivityIndicator /><NuriText secondary>{locale==="en"?"Preparing media…":translate(locale,"正在准备照片和视频…")}</NuriText></View>:null}
       {voiceState!=="idle"?<VoiceInputBar phase={voiceState} seconds={voiceSeconds} metered={voiceMetered} level={readVoiceLevel} onCancel={cancelVoice} onStop={()=>void stopVoice("draft")} onSend={()=>void stopVoice("send")} />:
-        <NuriComposer value={input} onChangeText={setInput} availableHeight={composerSpace} inputRef={composerRef} onSend={()=>void send()} onAttach={openImageInput} onMic={()=>void startVoice()} busy={sending||processingImage} disabled={historyLoadState!=="ready"} hasAttachment={attachments.length>0} attachments={attachments} onRemoveAttachment={removeAttachment} onPreviewAttachment={attachment=>{if(capture()!==null&&!sendingRef.current&&!attachmentWorkInFlightRef.current){Keyboard.dismiss();setPreviewAttachment(attachment);}}} testID={embedded?"home-chat":"chat"} />}
+        <NuriComposer value={input} onChangeText={editInput} availableHeight={composerSpace} inputRef={composerRef} onSend={()=>void send()} onAttach={openImageInput} onMic={()=>void startVoice()} busy={sending||processingImage} disabled={historyLoadState!=="ready"} hasAttachment={attachments.length>0} attachments={attachments} onRemoveAttachment={removeAttachment} onPreviewAttachment={attachment=>{if(capture()!==null&&!sendingRef.current&&!attachmentWorkInFlightRef.current){Keyboard.dismiss();setPreviewAttachment(attachment);}}} testID={embedded?"home-chat":"chat"} />}
       {mediaError?<View style={{flexDirection:"row",alignItems:"center",gap:8,paddingTop:8}} testID="chat-media-error"><NuriText accessibilityLiveRegion="assertive" style={{flex:1}}>{mediaError}</NuriText><IconAction name="close" label={t("关闭")} onPress={()=>setMediaError("")} /></View>:null}
       </>}
       overlay={<>

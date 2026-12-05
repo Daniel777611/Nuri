@@ -19,11 +19,10 @@ import {
 import { colors, radius, spacing } from "@/src/theme";
 import { Collapsible, Note } from "./AdminParts";
 import UserDetailDashboard from "./ConversationReview";
+import { MODULE_LABELS, includesMetric, knownMetrics, metricFor, type FeatureGroup, type Metric } from "./FeatureUsageMetrics";
 
 // ── Types (mirror backend/usage_dashboard.py build_overview) ────────────────
-type FeatureActions = Partial<Record<
-  "screen_view" | "open" | "system_push_open" | "source_click" | "chat_start" | "use" | "send" | "reply" | "translate", number
->>;
+type FeatureActions = Record<string, number>;
 type DayCell = {
   turns: number;
   online_seconds: number;
@@ -751,7 +750,7 @@ function UsageDashboardData({ adminKey, backend, source, readOnly }: DashboardPr
           key={review.userId + ":" + (review.day ?? "all") + ":" + review.tz + ":" + review.startOnUsage}
           {...review}
           usage={<UserFeatureUsage userId={review.userId} user={reviewUser || undefined} days={data.days}
-            day={review.day} usage={featureUsage} testing={source === "testing"} />}
+            day={review.day} testing={source === "testing"} backend={backend} headers={headers} timezone={review.tz} />}
           headers={headers}
           backend={backend}
           formatTime={(timestamp) => fmtWhen(timestamp, review.tz)}
@@ -908,66 +907,84 @@ function ColumnChart({
   return bare ? <View>{body}</View> : <View style={styles.panel}>{body}</View>;
 }
 
-const FEATURE_LABELS = {
-  daily_article: "每日文章",
-  daily_video: "YouTube 视频",
-  nearby_activity: "附近活动",
-  community: "社区",
-  other: "其他",
-  home: "首页",
-  chat: "对话",
-  tasks: "任务",
-  library: "知识库",
-  family: "家庭资料",
-  profile: "个人资料",
-  notifications: "通知内容（含历史）",
-  alpha_live_voice: "实时语音通话",
-  alpha_nearby_events: "附近活动搜索",
-  alpha_local_recommendations: "附近活动推荐",
-  alpha_chat_media: "对话图文／视频推荐",
-  alpha_product_comparison: "育儿用品比较",
-  alpha_drift_bottle: "社区漂流瓶",
-  alpha_community_translation: "社区翻译",
-} as const;
-const ACTION_LABELS = [
-  ["screen_view", "浏览"], ["open", "打开"], ["system_push_open", "系统推送点击"],
-  ["source_click", "点来源"], ["chat_start", "发起对话"],
-  ["use", "使用"], ["send", "发送"], ["reply", "回复"], ["translate", "翻译"],
-] as const;
-
-function featureActionsText(actions: FeatureActions): string {
-  return ACTION_LABELS.flatMap(([key, label]) => (actions[key] ?? 0) > 0 ? [`${label} ${actions[key]}`] : []).join(" · ");
-}
-
-type FeatureUsageBar = { key: string; label: string; count: number; detail?: string };
-type FeatureGroup = "regular" | "alpha" | "all";
-type FeatureUsage = Map<string, Map<string, { count: number; days: number; actions: FeatureActions }>>;
+type FeatureUsageBar = { key: string; label: string; count: number; detail?: string; onPress?: () => void };
+type FeatureUsage = Map<string, {
+  metric: Metric;
+  users: Map<string, { count: number; days: Set<string> }>;
+}>;
 
 function collectFeatureUsage(users: UsageUser[]): FeatureUsage {
   const result: FeatureUsage = new Map();
   for (const user of users) {
-    for (const cell of Object.values(user.by_day)) {
-      const features = { ...cell.features };
-      if (cell.turns) features.chat = { ...features.chat, send: cell.turns };
-      for (const [key, events] of Object.entries(features)) {
-        const count = ACTION_LABELS.reduce((total, [action]) => total + (events[action] ?? 0), 0);
-        if (!count) continue;
-        const byUser = result.get(key) ?? new Map();
-        result.set(key, byUser);
-        const row = byUser.get(user.id) ?? { count: 0, days: 0, actions: {} };
-        for (const [action] of ACTION_LABELS) {
-          if (events[action]) row.actions[action] = (row.actions[action] ?? 0) + events[action];
+    for (const [day, cell] of Object.entries(user.by_day)) {
+      for (const [feature, actions] of Object.entries(cell.features ?? {})) {
+        for (const [action, count] of Object.entries(actions)) {
+          const metric = metricFor(feature, action);
+          if (!metric || !count) continue;
+          const key = metric.key + (metric.alpha ? "-alpha" : "");
+          const metricUsage = result.get(key) ?? { metric, users: new Map() };
+          result.set(key, metricUsage);
+          const account = metricUsage.users.get(user.id) ?? { count: 0, days: new Set<string>() };
+          account.count += count;
+          account.days.add(day);
+          metricUsage.users.set(user.id, account);
         }
-        byUser.set(user.id, { count: row.count + count, days: row.days + 1, actions: row.actions });
       }
     }
   }
   return result;
 }
 
-function featureChartKeys(usage: FeatureUsage, group: FeatureGroup) {
-  return [...new Set([...Object.keys(FEATURE_LABELS), ...usage.keys()])]
-    .filter((key) => group === "all" || key.startsWith("alpha_") === (group === "alpha"));
+type AccountUsage = Map<string, { count: number; days: Set<string> }>;
+
+function mergeAccountUsage(target: AccountUsage, source: AccountUsage) {
+  for (const [id, usage] of source) {
+    const account = target.get(id) ?? { count: 0, days: new Set<string>() };
+    account.count += usage.count;
+    usage.days.forEach((day) => account.days.add(day));
+    target.set(id, account);
+  }
+}
+
+function FeatureModuleCharts({ usage, group, active, userId, testID }: {
+  usage: FeatureUsage; group: FeatureGroup; active?: number; userId?: string; testID: string;
+}) {
+  const [selected, setSelected] = useState<keyof typeof MODULE_LABELS | null>(null);
+  const byModule = new Map<Metric["module"], Map<string, { metric: Metric; users: AccountUsage }>>();
+  for (const { metric, users } of [...knownMetrics.map((metric) => ({ metric, users: new Map() })), ...usage.values()]) {
+    if (!includesMetric(metric, group)) continue;
+    const leaves = byModule.get(metric.module) ?? new Map<string, { metric: Metric; users: AccountUsage }>();
+    byModule.set(metric.module, leaves);
+    const leaf = leaves.get(metric.key) ?? { metric, users: new Map() };
+    mergeAccountUsage(leaf.users, users);
+    leaves.set(metric.key, leaf);
+  }
+  const module = selected && byModule.has(selected) ? selected : [...byModule.keys()][0];
+  const buildBar = (key: string, label: string, accounts: AccountUsage): FeatureUsageBar => {
+    if (userId) {
+      const account = accounts.get(userId);
+      return { key, label, count: account?.count ?? 0, detail: account ? account.days.size + " 天" : undefined };
+    }
+    const count = [...accounts.values()].reduce((total, row) => total + row.count, 0);
+    const share = active ? pct(accounts.size, active) : "—";
+    const detail = accounts.size
+      ? accounts.size + "/" + active + " 人（" + share + "） · 使用者人均 " + (count / accounts.size).toFixed(1) + " 次"
+      : undefined;
+    return { key, label, count, detail };
+  };
+  const modules = [...byModule].map(([key, leaves]) => {
+    const combined: AccountUsage = new Map();
+    for (const leaf of leaves.values()) mergeAccountUsage(combined, leaf.users);
+    return { ...buildBar("module-" + key, MODULE_LABELS[key], combined), onPress: () => setSelected(key) };
+  });
+  const leaves = [...(module ? byModule.get(module)?.values() ?? [] : [])];
+  return <>
+    <FeatureUsageChart rows={modules} testID={testID + "-modules"} selectedKey={module && "module-" + module} />
+    {module ? <>
+      <Text style={styles.detailTitle} accessibilityRole="header">{MODULE_LABELS[module]} · 具体行为</Text>
+      <FeatureUsageChart rows={leaves.map(({ metric, users }) => buildBar(metric.key, metric.label, users))} testID={testID} />
+    </> : null}
+  </>;
 }
 
 function FeatureGroupControls({ active, onChange }: { active: FeatureGroup; onChange: (group: FeatureGroup) => void }) {
@@ -978,7 +995,9 @@ function FeatureGroupControls({ active, onChange }: { active: FeatureGroup; onCh
   </View>;
 }
 
-function FeatureUsageChart({ rows, testID }: { rows: FeatureUsageBar[]; testID: string }) {
+function FeatureUsageChart({ rows, testID, selectedKey }: {
+  rows: FeatureUsageBar[]; testID: string; selectedKey?: string;
+}) {
   const ranked = [...rows].sort((a, b) => b.count - a.count);
   const max = ranked[0]?.count ?? 0;
   return (
@@ -987,81 +1006,137 @@ function FeatureUsageChart({ rows, testID }: { rows: FeatureUsageBar[]; testID: 
         <Text style={styles.featureChartTick}>0</Text>
         <Text style={styles.featureChartTick}>{max} 次</Text>
       </View> : null}
-      {ranked.map((row) => (
-        <View key={row.key} style={styles.featureChartRow} testID={`feature-usage-row-${row.key}`}>
+      {ranked.map((row) => {
+        const content = <>
           <View style={styles.featureChartHeading}>
-            <Text style={styles.featureChartLabel}>{row.label}</Text>
+            <Text style={styles.featureChartLabel}>{row.label}{row.onPress ? (row.key === selectedKey ? " ▾" : " ›") : ""}</Text>
             <Text style={row.count ? styles.featureChartValue : styles.featureChartTick}>
-              {row.count ? `${row.count} 次` : "暂无记录"}
+              {row.count ? row.count + " 次" : "暂无记录"}
             </Text>
           </View>
           {row.detail ? <Text style={styles.featureChartDetail}>{row.detail}</Text> : null}
           <View style={[styles.featureChartTrack, !row.count && styles.featureChartMissing]}
             accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-            {row.count > 0 ? <View
-              testID={`feature-usage-bar-${row.key}`}
-              style={[styles.featureChartFill, { width: `${row.count / max * 100}%` }]}
-            /> : null}
+            {row.count > 0 ? <View testID={"feature-usage-bar-" + row.key}
+              style={[styles.featureChartFill, { width: ((row.count / max * 100) + "%") as `${number}%` }]} /> : null}
           </View>
-        </View>
-      ))}
+        </>;
+        return row.onPress ? (
+          <Pressable key={row.key} accessibilityRole="button" accessibilityState={{ expanded: row.key === selectedKey }}
+            onPress={row.onPress} style={styles.featureChartRow} testID={"feature-usage-row-" + row.key}>{content}</Pressable>
+        ) : (
+          <View key={row.key} style={styles.featureChartRow} testID={"feature-usage-row-" + row.key}>{content}</View>
+        );
+      })}
     </View>
   );
 }
-
-const featureLabel = (key: string) => (FEATURE_LABELS as Record<string, string>)[key] ?? key;
-
 function FeatureUsageSection({ active, usage, testing }: {
   active: number;
   usage: FeatureUsage;
   testing: boolean;
 }) {
-  const [group, setGroup] = useState<FeatureGroup>(testing ? "alpha" : "regular");
-  const rows = featureChartKeys(usage, group).map((key): FeatureUsageBar => {
-    const users = usage.get(key);
-    const count = [...(users?.values() ?? [])].reduce((total, row) => total + row.count, 0);
-    const detail = users?.size
-      ? `${users.size}/${active} 人（${pct(users.size, active)}） · 使用者人均 ${(count / users.size).toFixed(1)} 次`
-      : undefined;
-    return { key, label: featureLabel(key), count, detail };
-  });
+  const [group, setGroup] = useState<FeatureGroup>("all");
   return (
     <View style={styles.panelBlock} testID="usage-feature-frequencies">
       <View style={styles.featureControls}>
         <Text style={styles.detailTitle} accessibilityRole="header">功能用量总览</Text>
         {testing ? <FeatureGroupControls active={group} onChange={setGroup} /> : null}
       </View>
-      <Text style={styles.hint}>使用人数占所选期间 {active} 个活跃账号的比例。人均次数按使用过该功能的账号计算。</Text>
-      <FeatureUsageChart rows={rows} testID="usage-feature-comparison" />
-      <Text style={styles.hint}>次数按记录动作统计。「暂无记录」包括该功能尚未开始统计的情况。</Text>
+      <Text style={styles.hint}>点击模块查看各项行为。模块人数按账号去重，使用率按所选期间 {active} 个活跃账号计算。</Text>
+      <FeatureModuleCharts usage={usage} group={group} active={active} testID="usage-feature-comparison" />
+      <Text style={styles.hint}>次数按记录的动作统计。查看摘要和点击原文分别计数。</Text>
     </View>
   );
 }
 
-function UserFeatureUsage({ userId, user, days, day, usage, testing }: {
-  userId: string;
+type ActivityEvent = { feature: string; action: string; occurred_at: string; target_id?: string; platform?: string };
+type ActivityProps = { backend: string; headers: Record<string, string>; userId: string; timezone: string };
+type ActivityResult = { events: ActivityEvent[]; has_more: boolean; next_before?: string | null };
+
+function ActivityTimeline({ backend, headers, userId, timezone, startDay, endDay }: ActivityProps & {
+  startDay: string; endDay: string;
+}) {
+  const [result, setResult] = useState<ActivityResult | null>(null);
+  const [batch, setBatch] = useState(12);
+  const [error, setError] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [before, setBefore] = useState<string | undefined>();
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    const query = new URLSearchParams({ user_id: userId, start_day: startDay, end_day: endDay, tz: timezone });
+    setError(false);
+    if (before) query.set("before", before);
+    fetch(backend + "/admin/usage/feature-activity?" + query.toString(), {
+      headers, signal: controller.signal, cache: "no-store",
+    }).then((response) => {
+      if (!response.ok) throw new Error("feature-activity");
+      return response.json() as Promise<ActivityResult>;
+    }).then((rows) => {
+      if (!controller.signal.aborted) {
+        setResult((previous) => before && previous
+          ? { ...rows, events: [...previous.events, ...rows.events] }
+          : rows);
+        if (before) setBatch((count) => count + 24);
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted) setError(true);
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoadingOlder(false);
+    });
+    return () => controller.abort();
+  }, [backend, headers, userId, timezone, startDay, endDay, before, retry]);
+
+  if (error) return <View>
+    <Text style={styles.hint}>无法读取行为明细。</Text>
+    <Chip small label="重试" active={false} onPress={() => setRetry((value) => value + 1)} />
+  </View>;
+  if (result === null) return <ActivityIndicator color={MARK} />;
+  const targetNumbers = new Map<string, number>();
+  const platformLabels: Record<string, string> = { ios: "iOS", android: "Android", web: "网页" };
+  return <View testID="usage-activity-timeline">
+    {result.events.length === 0 ? <Text style={styles.hint}>这段时间暂无行为记录。</Text> : null}
+    {result.events.slice(0, batch).map((event, index) => {
+      const metric = metricFor(event.feature, event.action);
+      if (!metric) return null;
+      const sharedTarget = (metric.module === "push" || metric.module === "community") && event.target_id;
+      if (sharedTarget && !targetNumbers.has(sharedTarget)) targetNumbers.set(sharedTarget, targetNumbers.size + 1);
+      return <View key={index} style={styles.featureChartRow}>
+        <Text style={styles.featureChartLabel}>{metric.label}</Text>
+        <Text style={styles.hint}>{fmtWhen(event.occurred_at, timezone)}
+          {event.platform && platformLabels[event.platform] ? " · " + platformLabels[event.platform] : ""}
+          {sharedTarget ? " · 对象 #" + targetNumbers.get(sharedTarget) : ""}
+        </Text>
+      </View>;
+    })}
+    {batch < result.events.length
+      ? <Chip small label="显示更多行为" active={false} onPress={() => setBatch((count) => count + 24)} />
+      : result.next_before && !loadingOlder ? <Chip small label="加载更早行为" active={false} onPress={() => {
+        setLoadingOlder(true);
+        setBefore(result.next_before ?? undefined);
+      }} /> : loadingOlder ? <ActivityIndicator color={MARK} /> : null}
+  </View>;
+}
+
+function UserFeatureUsage({ userId, user, days, day, testing, backend, headers, timezone }: ActivityProps & {
   user?: UsageUser;
   days: string[];
   day?: string;
-  usage: FeatureUsage;
   testing: boolean;
 }) {
-  const [group, setGroup] = useState<FeatureGroup>(testing ? "all" : "regular");
+  const [group, setGroup] = useState<FeatureGroup>("all");
   const [focusDay, setFocusDay] = useState(day);
   const cell = focusDay ? user?.by_day[focusDay] : undefined;
-  const scopedUsage = focusDay
-    ? collectFeatureUsage(user && cell ? [{ ...user, by_day: { [focusDay]: cell } }] : [])
-    : usage;
-  const rows = featureChartKeys(usage, group).map((key): FeatureUsageBar => {
-    const record = scopedUsage.get(key)?.get(userId);
-    return { key, label: featureLabel(key), count: record?.count ?? 0,
-      detail: record ? `${record.days} 天 · ${featureActionsText(record.actions)}` : undefined };
-  });
+  const scopedUsage = useMemo(() => collectFeatureUsage(user
+    ? [focusDay ? { ...user, by_day: cell ? { [focusDay]: cell } : {} } : user] : []), [user, focusDay, cell]);
+  const startDay = focusDay ?? days[0];
+  const endDay = focusDay ?? days[days.length - 1];
   return (
     <View>
       <View style={styles.featureControls}>
         <View style={styles.featureControlGroup}>
-          <Text style={styles.hint}>{focusDay ?? `${days[0]} 至 ${days[days.length - 1]}`}</Text>
+          <Text style={styles.hint}>{focusDay ?? startDay + " 至 " + endDay}</Text>
           {focusDay ? <Chip small label="查看整个统计期间" active={false} onPress={() => setFocusDay(undefined)} /> : null}
         </View>
         {testing ? <FeatureGroupControls active={group} onChange={setGroup} /> : null}
@@ -1069,18 +1144,19 @@ function UserFeatureUsage({ userId, user, days, day, usage, testing }: {
       {focusDay ? (
         <Text style={styles.hint}>
           对话 {cell?.turns ?? 0} 轮 · 访问 {cell?.visits ?? 0} 次 · 在线 {fmtDuration(cell?.online_seconds ?? 0)}
-          {cell?.first_seen ? ` · ${cell.first_seen}–${cell.last_seen}` : ""}
         </Text>
       ) : null}
-      <FeatureUsageChart rows={rows} testID="usage-feature-accounts" />
+      <Collapsible title="具体行为记录" summary="按时间倒序" defaultOpen testID="usage-user-activity">
+        <ActivityTimeline key={startDay + endDay} userId={userId} backend={backend} headers={headers}
+          timezone={timezone} startDay={startDay} endDay={endDay} />
+      </Collapsible>
+      <FeatureModuleCharts usage={scopedUsage} group={group} userId={userId} testID="usage-feature-accounts" />
     </View>
   );
 }
 
 function hasFeatureActivity(features?: DayCell["features"]): boolean {
-  return Object.values(features ?? {}).some((actions) =>
-    ACTION_LABELS.some(([key]) => (actions?.[key] ?? 0) > 0),
-  );
+  return Object.values(features ?? {}).some((actions) => Object.values(actions).some((count) => count > 0));
 }
 
 const DETAIL_PAGE_SIZE = 20;

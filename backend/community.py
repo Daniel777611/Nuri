@@ -44,7 +44,7 @@ import anyio
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from backend import llm_usage, push_service, runtime, topic_keywords
+from backend import feature_usage, llm_usage, push_service, runtime, topic_keywords
 
 PREFIX = "/api/community/v1"
 
@@ -1107,8 +1107,10 @@ async def transcribe(uid: str, body: TranscriptionIn) -> dict:
     # imported here because main imports this module.
     from backend import main as _main
 
-    result = await _main.transcribe_audio(
-        _main.TranscribeIn(audio_base64=body.audio_base64, locale=body.locale), uid)
+    result = await _main._transcribe_audio(
+        _main.TranscribeIn(audio_base64=body.audio_base64, locale=body.locale),
+        uid, "community_voice_input",
+    )
     text = (result or {}).get("text", "")
     row, _ = await _create_once(
         "community_ai_requests", match={"user_id": uid, "kind": "transcription"},
@@ -2878,7 +2880,10 @@ def build_router(req_uid: Callable) -> APIRouter:
 
     @r.get("/questions/{question_id}/replies")
     async def _p13(question_id: str, cursor: Optional[str] = None, page_size: Optional[int] = PageQ, uid: str = U):
-        return await list_replies(uid, question_id, cursor, page_size)
+        result = await list_replies(uid, question_id, cursor, page_size)
+        if cursor is None:
+            await feature_usage.record(uid, "community_drift_bottle", "open", target_id=question_id)
+        return result
 
     @r.get("/questions/{question_id}/reply-threads/{thread_id}/comments")
     async def _p14a(question_id: str, thread_id: str, cursor: Optional[str] = None,

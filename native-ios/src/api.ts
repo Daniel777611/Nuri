@@ -1223,11 +1223,11 @@ export const api = {
     req(`/feed/daily-video/${encodeURIComponent(id)}${locale?`?locale=${encodeURIComponent(locale)}`:""}`),
   getDailyVideoSummary: (id: string, locale?: ResourceLocale): Promise<{ summary: string }> =>
     req(`/feed/daily-video/${encodeURIComponent(id)}/summary${locale?`?locale=${encodeURIComponent(locale)}`:""}`, undefined, 30000),
-  dailyVideoEvent: (id: string, event: "open" | "source_click" | "chat") =>
+  dailyVideoEvent: (id: string, event: "open" | "source_click" | "chat" | "summary_view") =>
     req<{ recorded: boolean }>(`/feed/daily-video/${encodeURIComponent(id)}/events`, {
       method: "POST", body: JSON.stringify({ event }),
     }),
-  dailyPostEvent: (id: string, event: "open" | "source_click" | "chat") =>
+  dailyPostEvent: (id: string, event: "open" | "source_click" | "chat" | "summary_view") =>
     req(`/feed/daily-post/${encodeURIComponent(id)}/events`, {
       method: "POST",
       body: JSON.stringify({ event }),
