@@ -7,7 +7,36 @@ export const MODULE_LABELS = {
 
 type Module = keyof typeof MODULE_LABELS;
 export type FeatureGroup = "regular" | "alpha" | "all";
-export type Metric = { key: string; module: Module; label: string; alpha: boolean };
+export type Metric = { key: string; module: Module; label: string; alpha: boolean; subgroup?: MetricSubgroup };
+
+export const SUBGROUP_LABELS = {
+  articles: "文章",
+  videos: "视频",
+  nearby: "附近活动",
+  notices: "其他通知",
+  bottles: "漂流瓶",
+  liveVoice: "实时语音",
+} as const;
+
+type MetricSubgroup = keyof typeof SUBGROUP_LABELS;
+
+const FEATURE_SUBGROUPS: Readonly<Partial<Record<string, MetricSubgroup>>> = {
+  daily_article: "articles",
+  push_article: "articles",
+  daily_video: "videos",
+  push_youtube_video: "videos",
+  nearby_activity: "nearby",
+  push_nearby_activity: "nearby",
+  alpha_nearby_events: "nearby",
+  alpha_local_recommendations: "nearby",
+  push_community: "notices",
+  push_care: "notices",
+  push_other: "notices",
+  notifications: "notices",
+  community_drift_bottle: "bottles",
+  alpha_drift_bottle: "bottles",
+  alpha_live_voice: "liveVoice",
+};
 
 const ACTION_LABELS: Record<string, string> = {
   screen_view: "进入页面", open: "打开", system_push_open: "点击系统推送",
@@ -69,9 +98,9 @@ const definitions: Definition[] = [
   ["other", "screen_view", "other", "进入其他页面"],
 ];
 
-const metrics = new Map(definitions.map(([feature, action, module, label, canonical]) => [
+const metrics = new Map<string, Metric>(definitions.map(([feature, action, module, label, canonical]) => [
   feature + ":" + action,
-  { key: (canonical ?? feature) + "-" + action, module, label, alpha: feature.startsWith("alpha_") },
+  { key: (canonical ?? feature) + "-" + action, module, label, alpha: feature.startsWith("alpha_"), subgroup: FEATURE_SUBGROUPS[feature] },
 ]));
 
 export const knownMetrics = [...metrics.values()];
@@ -87,6 +116,7 @@ export function metricFor(feature: string, action: string): Metric | undefined {
     key: feature + "-" + action, module: related?.[2] ?? "other",
     label: (related?.[3].split(" · ")[0] ?? feature) + " · " + (ACTION_LABELS[action] ?? action),
     alpha: feature.startsWith("alpha_"),
+    subgroup: FEATURE_SUBGROUPS[feature],
   };
 }
 

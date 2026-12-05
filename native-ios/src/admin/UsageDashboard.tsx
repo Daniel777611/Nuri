@@ -4,6 +4,7 @@
 // Reads GET /admin/usage/overview, which does all the arithmetic; this file
 // only lays it out. Admin screens are not translated (see src/i18n).
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { Ionicons } from "@expo/vector-icons";
 import { CommunityReportsPanel } from "./CommunityReportsPanel";
 import {
   ActivityIndicator,
@@ -19,7 +20,7 @@ import {
 import { colors, radius, spacing } from "@/src/theme";
 import { Collapsible, Note } from "./AdminParts";
 import UserDetailDashboard from "./ConversationReview";
-import { MODULE_LABELS, includesMetric, knownMetrics, metricFor, type FeatureGroup, type Metric } from "./FeatureUsageMetrics";
+import { MODULE_LABELS, SUBGROUP_LABELS, includesMetric, knownMetrics, metricFor, type FeatureGroup, type Metric } from "./FeatureUsageMetrics";
 
 // ── Types (mirror backend/usage_dashboard.py build_overview) ────────────────
 type FeatureActions = Record<string, number>;
@@ -907,7 +908,7 @@ function ColumnChart({
   return bare ? <View>{body}</View> : <View style={styles.panel}>{body}</View>;
 }
 
-type FeatureUsageBar = { key: string; label: string; count: number; detail?: string; onPress?: () => void };
+type FeatureUsageRow = { key: string; label: string; count: number; detail?: string; children?: FeatureUsageRow[] };
 type FeatureUsage = Map<string, {
   metric: Metric;
   users: Map<string, { count: number; days: Set<string> }>;
@@ -946,10 +947,10 @@ function mergeAccountUsage(target: AccountUsage, source: AccountUsage) {
   }
 }
 
-function FeatureModuleCharts({ usage, group, active, userId, testID }: {
+function FeatureUsageTree({ usage, group, active, userId, testID }: {
   usage: FeatureUsage; group: FeatureGroup; active?: number; userId?: string; testID: string;
 }) {
-  const [selected, setSelected] = useState<keyof typeof MODULE_LABELS | null>(null);
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(["total"]));
   const byModule = new Map<Metric["module"], Map<string, { metric: Metric; users: AccountUsage }>>();
   for (const { metric, users } of [...knownMetrics.map((metric) => ({ metric, users: new Map() })), ...usage.values()]) {
     if (!includesMetric(metric, group)) continue;
@@ -959,8 +960,7 @@ function FeatureModuleCharts({ usage, group, active, userId, testID }: {
     mergeAccountUsage(leaf.users, users);
     leaves.set(metric.key, leaf);
   }
-  const module = selected && byModule.has(selected) ? selected : [...byModule.keys()][0];
-  const buildBar = (key: string, label: string, accounts: AccountUsage): FeatureUsageBar => {
+  const buildRow = (key: string, label: string, accounts: AccountUsage): FeatureUsageRow => {
     if (userId) {
       const account = accounts.get(userId);
       return { key, label, count: account?.count ?? 0, detail: account ? account.days.size + " 天" : undefined };
@@ -972,19 +972,54 @@ function FeatureModuleCharts({ usage, group, active, userId, testID }: {
       : undefined;
     return { key, label, count, detail };
   };
-  const modules = [...byModule].map(([key, leaves]) => {
+  const total: AccountUsage = new Map();
+  const branchKeys: string[] = [];
+  type UsageSubgroup = { users: AccountUsage; rows: FeatureUsageRow[] };
+  const modules = [...byModule].map(([key, leaves]): FeatureUsageRow => {
+    const moduleKey = "module-" + key;
     const combined: AccountUsage = new Map();
-    for (const leaf of leaves.values()) mergeAccountUsage(combined, leaf.users);
-    return { ...buildBar("module-" + key, MODULE_LABELS[key], combined), onPress: () => setSelected(key) };
+    const children: FeatureUsageRow[] = [];
+    const subgroups = new Map<NonNullable<Metric["subgroup"]>, UsageSubgroup>();
+
+    branchKeys.push(moduleKey);
+    for (const { metric, users } of leaves.values()) {
+      mergeAccountUsage(combined, users);
+      const row = buildRow(metric.key, metric.label, users);
+      if (metric.subgroup) {
+        const subgroup: UsageSubgroup = subgroups.get(metric.subgroup) ?? { users: new Map(), rows: [] };
+        mergeAccountUsage(subgroup.users, users);
+        subgroup.rows.push(row);
+        subgroups.set(metric.subgroup, subgroup);
+      } else {
+        children.push(row);
+      }
+    }
+    for (const [subgroupName, subgroup] of subgroups) {
+      const subgroupKey = moduleKey + "-" + subgroupName;
+      branchKeys.push(subgroupKey);
+      children.push({ ...buildRow(subgroupKey, SUBGROUP_LABELS[subgroupName], subgroup.users), children: subgroup.rows });
+    }
+    mergeAccountUsage(total, combined);
+    return { ...buildRow(moduleKey, MODULE_LABELS[key], combined), children };
   });
-  const leaves = [...(module ? byModule.get(module)?.values() ?? [] : [])];
-  return <>
-    <FeatureUsageChart rows={modules} testID={testID + "-modules"} selectedKey={module && "module-" + module} />
-    {module ? <>
-      <Text style={styles.detailTitle} accessibilityRole="header">{MODULE_LABELS[module]} · 具体行为</Text>
-      <FeatureUsageChart rows={leaves.map(({ metric, users }) => buildBar(metric.key, metric.label, users))} testID={testID} />
-    </> : null}
-  </>;
+  const allExpanded = expanded.has("total") && branchKeys.every((key) => expanded.has(key));
+  const toggleRow = (key: string) => setExpanded((current) => {
+    const next = new Set(current);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    return next;
+  });
+  const toggleAll = () => setExpanded(new Set(allExpanded ? ["total"] : ["total", ...branchKeys]));
+
+  return (
+    <View style={styles.featureChart} testID={testID}>
+      <View style={styles.featureTreeTools}>
+        <Chip small label={allExpanded ? "收起全部" : "展开全部"} active={false} onPress={toggleAll} />
+      </View>
+      <FeatureUsageRows rows={[{ ...buildRow("total", "行为合计", total), children: modules }]}
+        expanded={expanded} onToggle={toggleRow} root />
+    </View>
+  );
 }
 
 function FeatureGroupControls({ active, onChange }: { active: FeatureGroup; onChange: (group: FeatureGroup) => void }) {
@@ -995,42 +1030,54 @@ function FeatureGroupControls({ active, onChange }: { active: FeatureGroup; onCh
   </View>;
 }
 
-function FeatureUsageChart({ rows, testID, selectedKey }: {
-  rows: FeatureUsageBar[]; testID: string; selectedKey?: string;
+function FeatureUsageRows({ rows, expanded, onToggle, root = false }: {
+  rows: FeatureUsageRow[]; expanded: Set<string>; onToggle: (key: string) => void; root?: boolean;
 }) {
   const ranked = [...rows].sort((a, b) => b.count - a.count);
   const max = ranked[0]?.count ?? 0;
-  return (
-    <View style={styles.featureChart} testID={testID}>
-      {max > 0 ? <View style={styles.featureChartAxis}>
-        <Text style={styles.featureChartTick}>0</Text>
-        <Text style={styles.featureChartTick}>{max} 次</Text>
-      </View> : null}
-      {ranked.map((row) => {
-        const content = <>
-          <View style={styles.featureChartHeading}>
-            <Text style={styles.featureChartLabel}>{row.label}{row.onPress ? (row.key === selectedKey ? " ▾" : " ›") : ""}</Text>
-            <Text style={row.count ? styles.featureChartValue : styles.featureChartTick}>
-              {row.count ? row.count + " 次" : "暂无记录"}
-            </Text>
-          </View>
-          {row.detail ? <Text style={styles.featureChartDetail}>{row.detail}</Text> : null}
-          <View style={[styles.featureChartTrack, !row.count && styles.featureChartMissing]}
-            accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-            {row.count > 0 ? <View testID={"feature-usage-bar-" + row.key}
-              style={[styles.featureChartFill, { width: ((row.count / max * 100) + "%") as `${number}%` }]} /> : null}
-          </View>
-        </>;
-        return row.onPress ? (
-          <Pressable key={row.key} accessibilityRole="button" accessibilityState={{ expanded: row.key === selectedKey }}
-            onPress={row.onPress} style={styles.featureChartRow} testID={"feature-usage-row-" + row.key}>{content}</Pressable>
-        ) : (
-          <View key={row.key} style={styles.featureChartRow} testID={"feature-usage-row-" + row.key}>{content}</View>
-        );
-      })}
-    </View>
-  );
+  return ranked.map((row) => {
+    const open = expanded.has(row.key);
+    const rowId = "feature-usage-row-" + row.key;
+    const rowStyle = [styles.featureChartRow, row.children && styles.featureTreeBranch, root && styles.featureTreeRoot];
+    const content = <>
+      <View style={styles.featureChartHeading}>
+        <View style={styles.featureTreeLabel}>
+          {row.children ? (
+            <Ionicons name={open ? "chevron-down" : "chevron-forward"} size={15} color={INK_SECONDARY}
+              aria-hidden accessibilityElementsHidden importantForAccessibility="no" />
+          ) : null}
+          <Text style={[styles.featureChartLabel, root && styles.detailTitle]}>{row.label}</Text>
+        </View>
+        <Text style={row.count ? styles.featureChartValue : styles.featureChartTick}>
+          {row.count ? row.count + " 次" : "暂无记录"}
+        </Text>
+      </View>
+      {row.detail ? <Text style={styles.featureChartDetail}>{row.detail}</Text> : null}
+      {!root && row.count > 0 ? (
+        <View style={styles.featureChartTrack} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+          <View testID={"feature-usage-bar-" + row.key}
+            style={[styles.featureChartFill, { width: ((row.count / max * 100) + "%") as `${number}%` }]} />
+        </View>
+      ) : null}
+    </>;
+    return (
+      <View key={row.key}>
+        {row.children ? <>
+          <Pressable accessibilityRole="button" aria-expanded={open} accessibilityState={{ expanded: open }}
+            onPress={() => onToggle(row.key)} style={rowStyle} testID={rowId}>
+            {content}
+          </Pressable>
+          {open ? (
+            <View style={styles.featureTreeChildren} testID={"feature-usage-children-" + row.key}>
+              <FeatureUsageRows rows={row.children} expanded={expanded} onToggle={onToggle} />
+            </View>
+          ) : null}
+        </> : <View style={rowStyle} testID={rowId}>{content}</View>}
+      </View>
+    );
+  });
 }
+
 function FeatureUsageSection({ active, usage, testing }: {
   active: number;
   usage: FeatureUsage;
@@ -1043,8 +1090,8 @@ function FeatureUsageSection({ active, usage, testing }: {
         <Text style={styles.detailTitle} accessibilityRole="header">功能用量总览</Text>
         {testing ? <FeatureGroupControls active={group} onChange={setGroup} /> : null}
       </View>
-      <Text style={styles.hint}>点击模块查看各项行为。模块人数按账号去重，使用率按所选期间 {active} 个活跃账号计算。</Text>
-      <FeatureModuleCharts usage={usage} group={group} active={active} testID="usage-feature-comparison" />
+      <Text style={styles.hint}>模块人数按账号去重，使用率按所选期间 {active} 个活跃账号计算。</Text>
+      <FeatureUsageTree usage={usage} group={group} active={active} testID="usage-feature-comparison" />
       <Text style={styles.hint}>次数按记录的动作统计。查看摘要和点击原文分别计数。</Text>
     </View>
   );
@@ -1150,7 +1197,7 @@ function UserFeatureUsage({ userId, user, days, day, testing, backend, headers, 
         <ActivityTimeline key={startDay + endDay} userId={userId} backend={backend} headers={headers}
           timezone={timezone} startDay={startDay} endDay={endDay} />
       </Collapsible>
-      <FeatureModuleCharts usage={scopedUsage} group={group} userId={userId} testID="usage-feature-accounts" />
+      <FeatureUsageTree usage={scopedUsage} group={group} userId={userId} testID="usage-feature-accounts" />
     </View>
   );
 }
@@ -1828,9 +1875,12 @@ const styles = StyleSheet.create({
     borderRadius: radius.md, borderWidth: 1, borderColor: colors.border,
     backgroundColor: colors.surface, padding: spacing.sm, marginVertical: spacing.sm,
   },
-  featureChartAxis: {
-    flexDirection: "row", justifyContent: "space-between",
-    paddingHorizontal: spacing.sm, paddingBottom: 3,
+  featureTreeTools: { alignItems: "flex-end", marginBottom: spacing.xs },
+  featureTreeRoot: { backgroundColor: colors.surfaceSecondary },
+  featureTreeBranch: { minHeight: 44, justifyContent: "center" },
+  featureTreeLabel: { flex: 1, flexDirection: "row", alignItems: "center", gap: 6 },
+  featureTreeChildren: {
+    marginLeft: spacing.sm, paddingLeft: spacing.xs, borderLeftWidth: 1, borderColor: colors.border, gap: 3,
   },
   featureChartTick: { color: INK_MUTED, fontSize: 11 },
   featureChartRow: { paddingHorizontal: spacing.sm, paddingVertical: spacing.xs, borderRadius: radius.sm, gap: 4 },
@@ -1839,7 +1889,6 @@ const styles = StyleSheet.create({
   featureChartValue: { color: INK, fontSize: 13, fontWeight: "700", fontVariant: ["tabular-nums"] },
   featureChartDetail: { color: INK_SECONDARY, fontSize: 11 },
   featureChartTrack: { height: 12, borderRadius: radius.sm, backgroundColor: colors.border, overflow: "hidden" },
-  featureChartMissing: { height: StyleSheet.hairlineWidth, marginTop: 2 },
   featureChartFill: { height: "100%", borderRadius: radius.sm, backgroundColor: MARK },
   title: { fontSize: 18, fontWeight: "800", color: INK },
 
