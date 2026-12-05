@@ -18,8 +18,10 @@ working unchanged.
 from __future__ import annotations
 
 import os
+import re
 import time
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
@@ -33,9 +35,11 @@ load_dotenv()
 # Both are absent in some deployment targets and in most test runs. Failing to
 # import must degrade a feature, never the process.
 try:
+    from postgrest import SyncPostgrestClient
     from supabase import Client, create_client
     _SUPABASE_OK = True
 except ImportError:  # pragma: no cover - exercised by deployment, not tests
+    SyncPostgrestClient = None
     Client = None
     create_client = None
     _SUPABASE_OK = False
@@ -205,6 +209,43 @@ def get_supabase() -> Optional["Client"]:
     except Exception as e:
         print(f"[warn] Supabase init skipped: {e}")
     return None
+
+
+def admin_dashboard_sources() -> tuple[Optional[str], list[str]]:
+    """Identify the database by project URL, independently of the build channel."""
+    user_url = (os.getenv("NURI_ADMIN_USER_SUPABASE_URL") or "").strip().rstrip("/")
+    testing_url = (os.getenv("NURI_ADMIN_TESTING_SUPABASE_URL") or "").strip().rstrip("/")
+    current_url = (SUPABASE_URL or "").strip().rstrip("/")
+    project_url = r"https://[a-z0-9]+\.supabase\.co"
+    if user_url == testing_url or not re.fullmatch(project_url, current_url):
+        return None, []
+    if current_url == testing_url:
+        return "testing", ["testing"]
+    if current_url != user_url:
+        return None, []
+    available = ["user"]
+    if (re.fullmatch(project_url, testing_url)
+            and os.getenv("NURI_ADMIN_TESTING_READ_TOKEN", "").strip()
+            and os.getenv("VERCEL_ENV", "").lower() != "preview"):
+        available.append("testing")
+    return "user", available
+
+
+@lru_cache(maxsize=1)
+def _create_admin_testing_client(url: str, token: str):
+    if SyncPostgrestClient is None:
+        raise RuntimeError("PostgREST client unavailable")
+    return SyncPostgrestClient(
+        f"{url}/functions/v1/nuri-testing-dashboard/rest/v1",
+        headers={"X-Nuri-Testing-Read-Token": token},
+    )
+
+
+def get_admin_testing_supabase():
+    return _create_admin_testing_client(
+        os.environ["NURI_ADMIN_TESTING_SUPABASE_URL"].strip().rstrip("/"),
+        os.environ["NURI_ADMIN_TESTING_READ_TOKEN"].strip(),
+    )
 
 
 # ── Clock ────────────────────────────────────────────────────────────────────

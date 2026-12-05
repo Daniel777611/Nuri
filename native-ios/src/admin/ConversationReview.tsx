@@ -20,7 +20,7 @@ type PageSize = number | "all";
 const PAGE_SIZES: PageSize[] = [30, 50, 100, 200, "all"];
 const ALL_BATCH_SIZE = 100;
 type ReviewProps = {
-  adminKey: string;
+  headers: Record<string, string>;
   backend: string;
   userId: string;
   userName: string;
@@ -30,7 +30,7 @@ type ReviewProps = {
   onClose: () => void;
 };
 type PhotoSelection = { sessionId: string; messageId: string; index: number };
-type PhotoAccess = Pick<ReviewProps, "adminKey" | "backend" | "userId"> & Omit<PhotoSelection, "index">;
+type PhotoAccess = Pick<ReviewProps, "headers" | "backend" | "userId"> & Omit<PhotoSelection, "index">;
 
 export default function ConversationReview(props: ReviewProps) {
   const [photo, setPhoto] = useState<PhotoSelection | null>(null);
@@ -53,7 +53,7 @@ export default function ConversationReview(props: ReviewProps) {
           <ReviewPage {...props} onOpenPhoto={setPhoto} />
         </View>
         {photo ? (
-          <ConversationOriginalPhoto adminKey={props.adminKey} backend={props.backend}
+          <ConversationOriginalPhoto headers={props.headers} backend={props.backend}
             userId={props.userId} {...photo} onClose={closePhoto} />
         ) : null}
       </View>
@@ -61,7 +61,7 @@ export default function ConversationReview(props: ReviewProps) {
   );
 }
 
-function useConversationPhotos({ adminKey, backend, userId, sessionId, messageId }: PhotoAccess, index?: number) {
+function useConversationPhotos({ headers, backend, userId, sessionId, messageId }: PhotoAccess, index?: number) {
   const [images, setImages] = useState<(string | null)[] | null>(null);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -73,7 +73,7 @@ function useConversationPhotos({ adminKey, backend, userId, sessionId, messageId
     const load = async () => {
       try {
         const response = await fetch(backend + "/admin/usage/conversations/photos?" + params, {
-          headers: { "x-admin-key": adminKey }, signal: controller.signal, cache: "no-store",
+          headers, signal: controller.signal, cache: "no-store",
         });
         if (!response.ok) {
           if (!controller.signal.aborted) setError(response.status === 404 ? "照片已不可用。" : "无法读取照片。");
@@ -87,7 +87,7 @@ function useConversationPhotos({ adminKey, backend, userId, sessionId, messageId
     };
     void load();
     return () => controller.abort();
-  }, [adminKey, backend, userId, sessionId, messageId, index, attempt]);
+  }, [headers, backend, userId, sessionId, messageId, index, attempt]);
 
   function retry() {
     setImages(null);
@@ -134,8 +134,8 @@ function ConversationPhotos({ onOpen, ...access }: PhotoAccess & { onOpen: (inde
   );
 }
 
-function ReviewPage({ adminKey, backend, userId, day, tz, formatTime, onOpenPhoto }:
-  Pick<ReviewProps, "adminKey" | "backend" | "userId" | "day" | "tz" | "formatTime"> & {
+function ReviewPage({ headers, backend, userId, day, tz, formatTime, onOpenPhoto }:
+  Pick<ReviewProps, "headers" | "backend" | "userId" | "day" | "tz" | "formatTime"> & {
     onOpenPhoto: (photo: PhotoSelection) => void;
   }) {
   const [request, setRequest] = useState<{ page: number; size: PageSize }>({ page: 1, size: 30 });
@@ -154,7 +154,7 @@ function ReviewPage({ adminKey, backend, userId, day, tz, formatTime, onOpenPhot
     }
     async function read<T>(): Promise<T | null> {
       const response = await fetch(backend + "/admin/usage/conversations?" + params, {
-        headers: { "x-admin-key": adminKey },
+        headers,
         signal: controller.signal,
         cache: "no-store",
       });
@@ -204,7 +204,7 @@ function ReviewPage({ adminKey, backend, userId, day, tz, formatTime, onOpenPhot
     }
     void load();
     return () => controller.abort();
-  }, [adminKey, backend, userId, day, tz, request, attempt]);
+  }, [headers, backend, userId, day, tz, request, attempt]);
 
   function goTo(next: number, size: PageSize) {
     if (size === "all" || request.size === "all") setPage(null);
@@ -232,7 +232,7 @@ function ReviewPage({ adminKey, backend, userId, day, tz, formatTime, onOpenPhot
             </Text>
             <Text style={styles.messageText}>{message.text || "（无文本）"}</Text>
             {message.image_available ? (
-              <ConversationPhotos adminKey={adminKey} backend={backend}
+              <ConversationPhotos headers={headers} backend={backend}
                 userId={userId} sessionId={message.session_id} messageId={message.id}
                 onOpen={(index) => onOpenPhoto({ sessionId: message.session_id, messageId: message.id, index })} />
             ) : null}

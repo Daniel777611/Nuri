@@ -646,6 +646,52 @@ def test_admin_key_is_verified_by_the_server_before_dashboard_access(monkeypatch
     assert client.get("/admin/session", headers={"x-admin-key": "server-only-key"}).json() == {"ok": True}
 
 
+def test_dashboard_sources_use_distinct_projects_and_keep_secondary_read_only(monkeypatch):
+    user_url = "https://fixtureuser.supabase.co"
+    testing_url = "https://fixturetesting.supabase.co"
+    monkeypatch.setattr(runtime, "SUPABASE_URL", user_url)
+    monkeypatch.setenv("NURI_ADMIN_USER_SUPABASE_URL", user_url)
+    monkeypatch.setenv("NURI_ADMIN_TESTING_SUPABASE_URL", testing_url)
+    monkeypatch.setenv("NURI_ADMIN_TESTING_READ_TOKEN", "synthetic-testing-token")
+    monkeypatch.setenv("VERCEL_ENV", "production")
+    monkeypatch.setattr(main, "ADMIN_KEY", "synthetic-admin-key")
+    primary = _seeded_db()
+    testing = _DB()
+    testing.tables["users"] = [_user("test-mom", "testing@example.invalid")]
+    monkeypatch.setattr(runtime, "get_supabase", lambda: primary)
+
+    def testing_client(url, *, headers):
+        assert url == testing_url + "/functions/v1/nuri-testing-dashboard/rest/v1"
+        assert headers == {"X-Nuri-Testing-Read-Token": "synthetic-testing-token"}
+        return testing
+
+    monkeypatch.setattr(runtime, "SyncPostgrestClient", testing_client)
+    runtime._create_admin_testing_client.cache_clear()
+    client = TestClient(main.app)
+    admin = {"x-admin-key": "synthetic-admin-key"}
+    test_admin = {**admin, "x-nuri-dashboard-source": "testing"}
+    assert client.get("/admin/usage/data-sources").status_code == 403
+    assert client.get("/admin/usage/data-sources", headers=admin).json() == {
+        "primary": "user", "available": ["user", "testing"],
+    }
+    overview = "/admin/usage/overview"
+    assert client.get(overview, headers={"x-nuri-dashboard-source": "testing"}).status_code == 403
+    assert client.get(overview, headers=test_admin).json()["users"][0]["id"] == "test-mom"
+    assert client.get(overview, headers={**admin, "x-nuri-dashboard-source": "user"}).json()["users"][0]["id"] == "mom"
+    assert client.get(overview, headers=admin).json()["users"][0]["id"] == "mom"
+    assert client.patch("/admin/accounts/mom", headers=test_admin, json={"is_internal": True}).status_code == 503
+    assert not primary.tables["users"][0].get("is_internal")
+
+    monkeypatch.setenv("VERCEL_ENV", "preview")
+    assert client.get(overview, headers=test_admin).status_code == 503
+    monkeypatch.setattr(runtime, "SUPABASE_URL", testing_url)
+    assert client.get("/admin/usage/data-sources", headers=admin).json() == {
+        "primary": "testing", "available": ["testing"],
+    }
+    assert client.get(overview, headers={**admin, "x-nuri-dashboard-source": "user"}).status_code == 503
+    runtime._create_admin_testing_client.cache_clear()
+
+
 def test_admin_responses_are_private_even_on_denial(monkeypatch):
     monkeypatch.setattr(main, "ADMIN_KEY", "server-only-key")
     client = TestClient(main.app)

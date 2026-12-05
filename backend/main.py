@@ -36,7 +36,7 @@ import asyncio, hmac, io, json, logging, os, secrets, time, uuid, hashlib, rando
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta, date, time as dt_time
-from typing import List, Literal, NamedTuple, Optional, Sequence, get_args
+from typing import Annotated, List, Literal, NamedTuple, Optional, Sequence, get_args
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -7304,6 +7304,55 @@ async def admin_session(_: None = Depends(_require_admin)):
     return {"ok": True}
 
 
+DashboardSource = Annotated[Optional[Literal["user", "testing"]], Header(alias="X-Nuri-Dashboard-Source")]
+
+
+@app.get("/admin/usage/data-sources")
+async def admin_usage_data_sources(_: None = Depends(_require_admin)):
+    primary, available = runtime.admin_dashboard_sources()
+    return {"primary": primary, "available": available}
+
+
+def _get_dashboard_supabase(source: Optional[str], *, allow_secondary: bool = True):
+    if source is None:
+        return _get_supabase()
+    primary, available = runtime.admin_dashboard_sources()
+    if source not in available or (not allow_secondary and source != primary):
+        raise HTTPException(503, "Dashboard data source unavailable for this operation")
+    if source == primary:
+        return _get_supabase()
+    try:
+        return runtime.get_admin_testing_supabase()
+    except Exception as exc:
+        logger.warning("admin_testing_supabase_unavailable", extra={"error_type": type(exc).__name__})
+        raise HTTPException(503, "Testing dashboard database unavailable") from None
+
+
+@app.get("/api/internal/admin-dashboard/readiness")
+async def admin_dashboard_readiness(x_nuri_testing_read_token: str = Header(default="")):
+    """Release probe. Check both bindings without returning user records or credentials."""
+    expected = os.getenv("NURI_ADMIN_TESTING_READ_TOKEN", "").strip()
+    if not expected or not hmac.compare_digest(expected.encode(), x_nuri_testing_read_token.encode()):
+        raise HTTPException(404, "Not found")
+    primary, available = runtime.admin_dashboard_sources()
+    if primary != "user" or "testing" not in available:
+        raise HTTPException(503, "Both dashboard sources are required")
+
+    def probe(source: str):
+        client = _get_dashboard_supabase(source)
+        client.table("users").select("id", head=True).limit(1).execute()
+
+    checks = {}
+    for source in available:
+        try:
+            await anyio.to_thread.run_sync(probe, source)
+            checks[source] = True
+        except Exception:
+            checks[source] = False
+    return JSONResponse(checks, status_code=200 if all(checks.values()) else 503,
+                        headers={"Cache-Control": "private, no-store"})
+
+
 @app.get("/admin/books")
 async def admin_list_books(_: None = Depends(_require_admin)):
     sb = _get_supabase()
@@ -8104,9 +8153,12 @@ async def admin_delete_quota_override(user_id: str, _: None = Depends(_require_a
 @app.patch("/admin/accounts/{user_id}")
 async def admin_update_account_flags(
     user_id: str, body: AccountFlagsUpdate, _: None = Depends(_require_admin),
+    source: DashboardSource = None,
 ):
     """Mark an account as internal (team/scripted) or back as a tester."""
-    sb = _require_auth_storage()
+    sb = _get_dashboard_supabase(source, allow_secondary=False)
+    if not sb:
+        raise HTTPException(503, "Database not configured")
     try:
         res = await anyio.to_thread.run_sync(
             lambda: sb.table("users").update({"is_internal": body.is_internal})
@@ -8125,11 +8177,12 @@ async def admin_update_account_flags(
 async def admin_usage_overview(
     days: int = 14, tz: str = "America/Los_Angeles", include_internal: bool = False,
     _: None = Depends(_require_admin),
+    source: DashboardSource = None,
 ):
     """Testers, presence, conversation and topics for the last `days` days,
     bucketed into calendar days in `tz` — the admin's own timezone, sent by
     the page."""
-    sb = _get_supabase()
+    sb = _get_dashboard_supabase(source)
     if not sb:
         raise HTTPException(503, "Supabase not configured")
     days = max(1, min(days, usage_dashboard.MAX_DAYS))
@@ -8197,6 +8250,7 @@ async def admin_review_conversations(
     page_size: int = Query(default=30, ge=1, le=200),
     snapshot: Optional[datetime] = None,
     _: None = Depends(_require_admin),
+    source: DashboardSource = None,
 ):
     """Read the account's timeline, or the older session-based admin view."""
     if timeline and session_id is not None:
@@ -8222,7 +8276,7 @@ async def admin_review_conversations(
         snapshot = min(snapshot, now) if snapshot is not None else now
     else:
         snapshot = None
-    sb = _get_supabase()
+    sb = _get_dashboard_supabase(source)
     if not sb:
         raise HTTPException(503, "Conversation review unavailable")
     cursor_key = _decode_history_cursor(cursor) if cursor is not None else None
@@ -8319,8 +8373,11 @@ async def admin_review_chat_photos(
     message_id: str = Query(min_length=1, max_length=128),
     index: Optional[int] = Query(default=None, ge=0, lt=core_image_input.MAX_BATCH_IMAGES),
     _: None = Depends(_require_admin),
+    source: DashboardSource = None,
 ):
-    sb = _require_chat_storage()
+    sb = _get_dashboard_supabase(source)
+    if not sb:
+        raise HTTPException(503, _CHAT_STORAGE_UNAVAILABLE)
     await anyio.to_thread.run_sync(_require_review_account, sb, user_id)
     await _load_owned_session(session_id, user_id, sb)
     return await _chat_message_photo_payload(sb, session_id, message_id, index)
@@ -8332,9 +8389,10 @@ async def admin_chat_feedback(
     rating: Optional[Literal["like", "dislike"]] = None,
     limit: int = 100,
     _: None = Depends(_require_admin),
+    source: DashboardSource = None,
 ):
     """Human-review queue for answer feedback; not a direct training export."""
-    sb = _get_supabase()
+    sb = _get_dashboard_supabase(source)
     if not sb:
         raise HTTPException(503, "Supabase not configured")
     days, limit = max(1, min(days, 90)), max(1, min(limit, 200))
@@ -8449,12 +8507,12 @@ async def admin_review_community_report(
 
 
 @app.get("/admin/usage/quota")
-async def admin_usage_quota(days: int = 60, _: None = Depends(_require_admin)):
+async def admin_usage_quota(days: int = 60, _: None = Depends(_require_admin), source: DashboardSource = None):
     """Each time the OpenAI account ran dry in the last `days` days: how many
     turns the period before it held, and how its tokens split between
     conversation and knowledge cards. Separate from the overview because it
     reads llm_call_logs, the largest table here, over a longer window."""
-    sb = _get_supabase()
+    sb = _get_dashboard_supabase(source)
     if not sb:
         raise HTTPException(503, "Supabase not configured")
     days = max(1, min(days, 180))
@@ -8477,10 +8535,12 @@ async def admin_usage_quota(days: int = 60, _: None = Depends(_require_admin)):
 @app.get("/admin/usage/costs")
 async def admin_usage_costs(
     days: int = 30, refresh: bool = False, _: None = Depends(_require_admin),
+    source: DashboardSource = None,
 ):
     """What OpenAI billed the whole organization, by UTC day, project and line
     item — every environment and key, including calls nobody logged — next to
     this database's turns and logged tokens. Needs OPENAI_ADMIN_KEY."""
+    sb = _get_dashboard_supabase(source)
     key = openai_billing.admin_key()
     if not key:
         return {"configured": False}
@@ -8491,7 +8551,6 @@ async def admin_usage_costs(
     except openai_billing.BillingError as e:
         raise HTTPException(502, str(e))
     turns, logged, truncated = None, None, []
-    sb = _get_supabase()
     if sb:
         try:
             turns, logged, truncated = await anyio.to_thread.run_sync(

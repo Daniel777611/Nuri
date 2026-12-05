@@ -94,6 +94,7 @@ function overview(params) {
 
 const mockResponses = {
   '/admin/session': {}, '/admin/style-rules': { rules: [] }, '/admin/fix-reviewers': { reviewers: [] },
+  '/admin/usage/data-sources': { primary: 'user', available: ['user', 'testing'] },
   '/admin/quota': { config: { turns: { basic: 15, plus: 40 }, tokens_per_turn: 1000 }, enforced: false, overrides: [] },
   '/admin/usage/quota': { current: null, incidents: [], truncated: [] },
   '/admin/usage/costs': { configured: false },
@@ -110,9 +111,13 @@ async function serveFixture() {
     try {
       const { pathname, searchParams } = new URL(request.url, 'http://127.0.0.1');
       if (pathname.startsWith('/admin/')) {
-        calls.push({ pathname, params: Object.fromEntries(searchParams), key: request.headers['x-admin-key'] });
+        const source = request.headers['x-nuri-dashboard-source'];
+        calls.push({ pathname, params: Object.fromEntries(searchParams), key: request.headers['x-admin-key'], source });
         let result = mockResponses[pathname];
-        if (pathname === '/admin/usage/overview') result = overview(searchParams);
+        if (pathname === '/admin/usage/overview') {
+          result = overview(searchParams);
+          if (source === 'testing') result.users[0].nickname = 'Testing fixture';
+        }
         if (pathname === '/admin/usage/conversations') result = conversationFixture(searchParams);
         if (pathname === '/admin/usage/conversations/photos' && searchParams.get('user_id') === 'fixture-1'
           && searchParams.get('session_id') === 'review-session' && searchParams.get('message_id') === 'parent-photo') {
@@ -326,6 +331,29 @@ for (const [name, viewport] of Object.entries(viewports)) {
 
     const bounds = await pushes.boundingBox();
     assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= viewport.width + 1, `Push panel overflows ${viewport.width}px`);
+
+    const sources = page.getByTestId('usage-data-sources');
+    await sources.getByRole('button', { name: '测试库', exact: true }).click();
+    await expect(dashboard.getByRole('button', { name: '查看问答 Testing fixture' })).toBeVisible();
+    await expect(dashboard.getByRole('button', { name: '查看问答 Fixture 1' })).toHaveCount(0);
+    await expect(dashboard.getByText('设为内部', { exact: true })).toHaveCount(0);
+    await expect(page.getByTestId('usage-community-reports')).toHaveCount(0);
+    await dashboard.getByRole('button', { name: '查看问答 Testing fixture' }).click();
+    await expect(review.getByRole('button', { name: '查看原图 1' })).toBeVisible();
+    await review.getByRole('button', { name: '查看原图 1' }).click();
+    await expect(viewer.getByLabel('会话照片原图')).toBeVisible();
+    await viewer.getByRole('button', { name: '关闭照片预览' }).click();
+    await review.getByRole('button', { name: '关闭' }).click();
+    for (const path of ['/admin/usage/overview', '/admin/chat-feedback', '/admin/usage/quota', '/admin/usage/costs',
+      '/admin/usage/conversations', '/admin/usage/conversations/photos']) {
+      assert.ok(fixture.calls.some(({ pathname, source, key: sent }) => pathname === path && source === 'testing' && sent === key), path);
+    }
+    assert.ok(fixture.calls.some(({ pathname, source, params }) => pathname.endsWith('/conversations/photos') &&
+      source === 'testing' && params.index === '0'));
+    await sources.getByRole('button', { name: '用户库', exact: true }).click();
+    await expect(dashboard.getByRole('button', { name: '查看问答 Fixture 1' })).toBeVisible();
+    await expect(dashboard.getByRole('button', { name: '查看问答 Testing fixture' })).toHaveCount(0);
+
     assert.deepEqual(runtimeErrors, [], 'Unexpected browser runtime errors');
     assert.deepEqual(fixture.failures, [], 'Unexpected localhost requests');
     assert.deepEqual(remote, [], 'The browser attempted a non-fixture request');

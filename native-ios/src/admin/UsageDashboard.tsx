@@ -279,7 +279,68 @@ function calendarDay(iso: string, tz: string): string | null {
 }
 
 // ── Component ────────────────────────────────────────────────────────────────
-export default function UsageDashboard({ adminKey, backend }: { adminKey: string; backend: string }) {
+type DashboardProps = { adminKey: string; backend: string };
+type DataSource = "user" | "testing";
+type DataSources = { primary: DataSource | null; available: DataSource[] };
+
+export default function UsageDashboard({ adminKey, backend }: DashboardProps) {
+  const [sources, setSources] = useState<DataSources | null>();
+  const [choice, setChoice] = useState<DataSource | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setSources(undefined);
+    setChoice(null);
+    fetch(`${backend}/admin/usage/data-sources`, {
+      headers: { "x-admin-key": adminKey }, signal: controller.signal, cache: "no-store",
+    }).then(async (response) => {
+      const config = response.ok ? await response.json() as DataSources : null;
+      if (!controller.signal.aborted) setSources(config && Array.isArray(config.available) ? config : null);
+    }).catch(() => {
+      // Older backends still support the deployment's default dashboard.
+      if (!controller.signal.aborted) setSources(null);
+    });
+    return () => controller.abort();
+  }, [adminKey, backend]);
+
+  const source = choice ?? sources?.primary ?? null;
+  const readOnly = source !== (sources?.primary ?? null);
+  if (sources === undefined) {
+    return <ActivityIndicator accessibilityLabel="正在确认看板数据来源" color={MARK} />;
+  }
+
+  return (
+    <View>
+      {sources?.primary ? (
+        <View style={styles.sourceBar} testID="usage-data-sources">
+          <View style={styles.filterRow}>
+            <Text style={styles.panelTitle}>数据来源</Text>
+            <Chip label="用户库" active={source === "user"} disabled={!sources.available.includes("user")}
+              onPress={() => setChoice("user")} />
+            <Chip label="测试库" active={source === "testing"} disabled={!sources.available.includes("testing")}
+              onPress={() => setChoice("testing")} />
+          </View>
+          {readOnly ? <Text style={styles.hint}>测试库仅供查看。下方管理设置仍属于当前部署。</Text> : null}
+          {sources.primary === "user" && !sources.available.includes("testing") ? (
+            <Text style={styles.hint}>测试库连接尚未启用。</Text>
+          ) : null}
+        </View>
+      ) : null}
+      <UsageDashboardData key={source ?? "default"} adminKey={adminKey} backend={backend}
+        source={source} readOnly={readOnly} />
+    </View>
+  );
+}
+
+function UsageDashboardData({ adminKey, backend, source, readOnly }: DashboardProps & {
+  source: DataSource | null;
+  readOnly: boolean;
+}) {
+  const headers = useMemo<Record<string, string>>(() => {
+    const values: Record<string, string> = { "x-admin-key": adminKey };
+    if (source) values["x-nuri-dashboard-source"] = source;
+    return values;
+  }, [adminKey, source]);
   const localTz = useMemo(browserTz, []);
   const [days, setDays] = useState<number>(14);
   const [tz, setTz] = useState<string>(localTz);
@@ -299,7 +360,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
       const res = await fetch(
         `${backend}/admin/usage/overview?days=${days}&tz=${encodeURIComponent(tz)}` +
           `&include_internal=${includeInternal}`,
-        { headers: { "x-admin-key": adminKey } },
+        { headers },
       );
       if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
       setData(await res.json());
@@ -308,7 +369,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
     } finally {
       setLoading(false);
     }
-  }, [adminKey, backend, days, tz, includeInternal]);
+  }, [headers, backend, days, tz, includeInternal]);
 
   useEffect(() => {
     load();
@@ -323,7 +384,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
     setQuotaError("");
     try {
       const res = await fetch(`${backend}/admin/usage/quota?days=${quotaDays}`, {
-        headers: { "x-admin-key": adminKey },
+        headers,
       });
       if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
       setQuota(await res.json());
@@ -331,7 +392,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
       setQuota(null);
       setQuotaError(`额度记录加载失败：${String(e?.message || e).slice(0, 200)}`);
     }
-  }, [adminKey, backend, quotaDays]);
+  }, [headers, backend, quotaDays]);
 
   useEffect(() => {
     loadQuota();
@@ -346,7 +407,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
     setCostError("");
     try {
       const res = await fetch(`${backend}/admin/usage/costs?days=${costDays}&refresh=${refresh}`, {
-        headers: { "x-admin-key": adminKey },
+        headers,
       });
       if (!res.ok) {
         const text = await res.text();
@@ -361,7 +422,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
       setCosts(null);
       setCostError(`账单加载失败：${String(e?.message || e).slice(0, 200)}`);
     }
-  }, [adminKey, backend, costDays]);
+  }, [headers, backend, costDays]);
 
   useEffect(() => {
     loadCosts();
@@ -375,7 +436,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
     try {
       const filter = feedbackFilter === "all" ? "" : `&rating=${feedbackFilter}`;
       const res = await fetch(`${backend}/admin/chat-feedback?days=${days}&limit=100${filter}`, {
-        headers: { "x-admin-key": adminKey },
+        headers,
       });
       if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
       setFeedback(await res.json());
@@ -383,7 +444,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
       setFeedback(null);
       setFeedbackError(`回答反馈加载失败：${String(e?.message || e).slice(0, 200)}`);
     }
-  }, [adminKey, backend, days, feedbackFilter]);
+  }, [headers, backend, days, feedbackFilter]);
 
   useEffect(() => { loadFeedback(); }, [loadFeedback]);
 
@@ -392,7 +453,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
     try {
       const res = await fetch(`${backend}/admin/accounts/${user.id}`, {
         method: "PATCH",
-        headers: { "Content-Type": "application/json", "x-admin-key": adminKey },
+        headers: { ...headers, "Content-Type": "application/json" },
         body: JSON.stringify({ is_internal: !user.is_internal }),
       });
       if (!res.ok) throw new Error(await res.text());
@@ -544,7 +605,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
             onSelect={(userId, day) =>
               setSelected((cur) => (cur?.userId === userId && cur.day === day ? null : { userId, day }))
             }
-            onToggleInternal={toggleInternal}
+            onToggleInternal={readOnly ? undefined : toggleInternal}
             onReview={(user, day) => setReview({
               userId: user.id, userName: user.nickname || "家长账号", day, tz: data.tz,
             })}
@@ -652,7 +713,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
             ) : null}
           </View>
 
-          <CommunityReportsPanel backend={backend} adminKey={adminKey} />
+          {!readOnly ? <CommunityReportsPanel backend={backend} adminKey={adminKey} /> : null}
 
           {/* ── OpenAI bill: what the whole organization was charged ── */}
           <View style={styles.panelBlock} testID="usage-openai-costs">
@@ -709,7 +770,7 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
         <ConversationReview
           key={review.userId + ":" + (review.day ?? "all") + ":" + review.tz}
           {...review}
-          adminKey={adminKey}
+          headers={headers}
           backend={backend}
           formatTime={(timestamp) => fmtWhen(timestamp, review.tz)}
           onClose={() => setReview(null)}
@@ -722,14 +783,15 @@ export default function UsageDashboard({ adminKey, backend }: { adminKey: string
 // ── Pieces ───────────────────────────────────────────────────────────────────
 
 function Chip({
-  label, active, onPress, small,
-}: { label: string; active: boolean; onPress: () => void; small?: boolean }) {
+  label, active, onPress, small, disabled,
+}: { label: string; active: boolean; onPress: () => void; small?: boolean; disabled?: boolean }) {
   return (
     <Pressable
       onPress={onPress}
-      style={[styles.chip, small && styles.chipSmall, active && styles.chipActive]}
+      disabled={disabled}
+      style={[styles.chip, small && styles.chipSmall, active && styles.chipActive, disabled && { opacity: 0.5 }]}
       accessibilityRole="button"
-      accessibilityState={{ selected: active }}
+      accessibilityState={{ selected: active, disabled }}
     >
       <Text style={[styles.chipText, active && styles.chipTextActive]}>{label}</Text>
     </Pressable>
@@ -1146,7 +1208,7 @@ function Matrix({
   data: Overview;
   selected: { userId: string; day: string } | null;
   onSelect: (userId: string, day: string) => void;
-  onToggleInternal: (u: UsageUser) => void;
+  onToggleInternal?: (u: UsageUser) => void;
   onReview: (u: UsageUser, day?: string) => void;
   togglingId: string | null;
 }) {
@@ -1169,7 +1231,7 @@ function Matrix({
               {i % every === (data.days.length - 1) % every ? fmtDay(d) : ""}
             </Text>
           ))}
-          <Text style={[styles.th, { width: 84, textAlign: "center" }]}>标记</Text>
+          {onToggleInternal ? <Text style={[styles.th, { width: 84, textAlign: "center" }]}>标记</Text> : null}
         </View>
         {data.users.map((u) => (
           <View key={u.id} style={styles.matrixRow}>
@@ -1227,13 +1289,15 @@ function Matrix({
                 </Pressable>
               );
             })}
-            <Pressable
-              onPress={() => onToggleInternal(u)}
-              disabled={togglingId === u.id}
-              style={[styles.flagBtn, togglingId === u.id && { opacity: 0.5 }]}
-            >
-              <Text style={styles.flagText}>{u.is_internal ? "设为测试者" : "设为内部"}</Text>
-            </Pressable>
+            {onToggleInternal ? (
+              <Pressable
+                onPress={() => onToggleInternal(u)}
+                disabled={togglingId === u.id}
+                style={[styles.flagBtn, togglingId === u.id && { opacity: 0.5 }]}
+              >
+                <Text style={styles.flagText}>{u.is_internal ? "设为测试者" : "设为内部"}</Text>
+              </Pressable>
+            ) : null}
           </View>
         ))}
       </View>
@@ -1572,6 +1636,7 @@ const styles = StyleSheet.create({
     borderColor: colors.border, padding: spacing.lg, marginBottom: spacing.lg,
   },
   titleRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginBottom: spacing.md },
+  sourceBar: { marginBottom: spacing.sm },
   title: { fontSize: 18, fontWeight: "800", color: INK },
 
   filterRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, marginBottom: spacing.md },
