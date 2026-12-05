@@ -46,7 +46,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from backend import alpha_community_avatars, llm_usage, push_service, runtime
+from backend import alpha_community_avatars, alpha_usage, llm_usage, push_service, runtime
 from backend.display_name import CHINESE_NAME_TOO_LONG, exceeds_chinese_name_limit
 
 PREFIX = "/api/community/v1"
@@ -3251,6 +3251,8 @@ def build_router(req_uid: Callable) -> APIRouter:
         result = await create_question(uid, body)
         if not result["created"]:
             response.status_code = status.HTTP_200_OK
+        else:
+            await alpha_usage.record(uid, "alpha_drift_bottle", "send")
         return result
 
     @r.get("/operations/{operation_id}")
@@ -3277,16 +3279,24 @@ def build_router(req_uid: Callable) -> APIRouter:
         result = await respond(uid, delivery_id, body)
         if not result["created"]:
             response.status_code = status.HTTP_200_OK
+        else:
+            await alpha_usage.record(uid, "alpha_drift_bottle", "reply")
         return result
 
     @r.get("/questions/{question_id}/replies")
     async def _p13(question_id: str, cursor: Optional[str] = None, page_size: Optional[int] = PageQ, uid: str = U):
-        return await list_replies(uid, question_id, cursor, page_size)
+        result = await list_replies(uid, question_id, cursor, page_size)
+        if cursor is None:
+            await alpha_usage.record(uid, "alpha_drift_bottle", "open")
+        return result
 
     @r.post("/questions/{question_id}/reply-translations")
     async def _translate_bottle_replies(question_id: str, body: BottleReplyTranslationIn, response: Response, uid: str = U):
         response.headers["Cache-Control"] = "private, no-store"
-        return await translate_bottle_replies(uid, question_id, body)
+        result = await translate_bottle_replies(uid, question_id, body)
+        if result["translations"]:
+            await alpha_usage.record(uid, "alpha_community_translation", "translate")
+        return result
 
     @r.get("/questions/{question_id}/reply-threads/{thread_id}/comments")
     async def _p14a(question_id: str, thread_id: str, cursor: Optional[str] = None,
@@ -3393,7 +3403,10 @@ def build_router(req_uid: Callable) -> APIRouter:
 
     @r.post("/messages/{message_id}/translations")
     async def _p29(message_id: str, body: TranslationIn, uid: str = U):
-        return await translate_message(uid, message_id, body)
+        result = await translate_message(uid, message_id, body)
+        if result["translation"]["text"]:
+            await alpha_usage.record(uid, "alpha_community_translation", "translate", event_key=result["translation"]["id"])
+        return result
 
     @r.post("/transcriptions")
     async def _p30(body: TranscriptionIn, uid: str = U): return await transcribe(uid, body)

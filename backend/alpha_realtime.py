@@ -23,7 +23,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 import httpx
 from pydantic import BaseModel, Field, StrictBool, field_validator
 
-from backend import alpha_voice_context, alpha_voice_transcript, quota, runtime
+from backend import alpha_usage, alpha_voice_context, alpha_voice_transcript, quota, runtime
 from backend.nuri_core import CorePorts, dialogue
 from backend.nuri_core.dialogue_reply import NURI_PERSONA, get_style_rules_ctx
 
@@ -724,7 +724,10 @@ def build_router(require_user, *, load_owned_session=None) -> APIRouter:
             await load_owned_session(str(offer.session_id), uid, sb)
         if sb and quota.enforced() and await anyio.to_thread.run_sync(lambda: quota.blocks(sb, uid, None)):
             raise HTTPException(402, "DAILY_QUOTA_REACHED")
-        return JSONResponse(await _exchange(uid, offer, sb, load_owned_session), headers=_HEADERS)
+        result = await _exchange(uid, offer, sb, load_owned_session)
+        if call_id := result.get("connection", {}).get("id"):
+            await alpha_usage.record(uid, "alpha_live_voice", event_key=call_id)
+        return JSONResponse(result, headers=_HEADERS)
 
     @router.post("/chat/realtime/transcript")
     async def save_transcript(body: alpha_voice_transcript.Transcript, uid: str = Depends(require_user)):

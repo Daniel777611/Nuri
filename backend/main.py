@@ -58,7 +58,7 @@ from backend.nuri_core import family_store as core_family_store
 from backend.nuri_core import audio_input as core_audio_input
 from backend.nuri_core import image_input as core_image_input
 from backend import apple_auth, google_auth
-from backend import alpha_chat_media, alpha_nearby_events, alpha_realtime, community, reply_speech
+from backend import alpha_chat_media, alpha_nearby_events, alpha_realtime, alpha_usage, community, reply_speech
 from backend import product_recommendations
 from backend.product_comparison import ProductLookup, lookup_product_comparison, product_lookup_reply
 from backend.display_name import CHINESE_NAME_TOO_LONG, exceeds_chinese_name_limit, generated_display_name
@@ -1944,6 +1944,7 @@ class DailyPostEventIn(BaseModel):
 async def daily_post_event(row_id: str, body: DailyPostEventIn, uid: str = Depends(_req_uid)):
     """First open / tap-through / chat of today's card, for the dashboard."""
     recorded = await feed_daily_post.record_event(uid, row_id, body.event)
+    await alpha_usage.record_card(uid, "daily_article", body.event, recorded)
     return {"recorded": recorded}
 
 
@@ -1988,6 +1989,7 @@ async def get_daily_video_summary(
 @api.post("/feed/daily-video/{row_id}/events", status_code=status.HTTP_202_ACCEPTED)
 async def daily_video_event(row_id: str, body: DailyPostEventIn, uid: str = Depends(_req_uid)):
     recorded = await feed_daily_video.record_event(uid, row_id, body.event)
+    await alpha_usage.record_card(uid, "daily_video", body.event, recorded)
     return {"recorded": recorded}
 
 
@@ -6471,6 +6473,7 @@ async def post_message(
                 turn.session, sb, script_step[0], script_step[1],
             )
         claim_completed = True
+        background_tasks.add_task(alpha_usage.record_attachment, uid, turn.user_msg["id"], transition)
     finally:
         if not claim_completed:
             await _release_generation_claim(
@@ -6594,6 +6597,7 @@ async def post_message_stream(
                     turn.session, sb, script_step[0], script_step[1],
                 )
             claim_completed = True
+            finished["usage_transition"] = transition
             yield _sse({
                 "type": "done",
                 **_turn_envelope(turn, [ai_msg], rc, transition, metrics),
@@ -6640,6 +6644,8 @@ async def post_message_stream(
         """Runs after the stream closes. Starlette awaits this, so it still
         completes on hosts that freeze the process once a response is done —
         which a bare asyncio task would not survive."""
+        if usage_transition := finished.get("usage_transition"):
+            await alpha_usage.record_attachment(uid, turn.user_msg["id"], usage_transition)
         reply_text = finished.get("metrics_reply")
         if reply_text is not None:
             await metrics.flush(
@@ -7091,6 +7097,7 @@ async def read_local_activity(item_id: str, uid: str = Depends(_req_uid)):
         raise HTTPException(503, "Local activity unavailable") from exc
     if not item:
         raise HTTPException(404, "Local activity not found")
+    await alpha_usage.record(uid, "alpha_local_recommendations", "open")
     return item
 
 
@@ -7719,7 +7726,9 @@ async def internal_push_test_accounts(authorization: Optional[str] = Header(defa
 # ── Mount /api router ─────────────────────────────────────────────────────────
 @api.post("/alpha/nearby-events")
 async def discover_nearby_events(body: alpha_nearby_events.NearbyEventsRequest, uid: str = Depends(_req_uid)):
-    return await alpha_nearby_events.find_nearby_events(body, uid)
+    result = await alpha_nearby_events.find_nearby_events(body, uid)
+    await alpha_usage.record(uid, "alpha_nearby_events")
+    return result
 
 
 app.include_router(api)
@@ -7750,6 +7759,7 @@ async def health(request: Request):
     }
     if request.url.hostname == "nuri-git-testing-backend-alpha-ordashtech.vercel.app":
         report["alpha_features_available"] = runtime.alpha_features_available()
+        report["alpha_feature_usage"] = runtime.alpha_features_available()
     return report
 
 # ── RAG helper functions ───────────────────────────────────────────────────────
