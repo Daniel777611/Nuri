@@ -4,7 +4,6 @@
 // Reads GET /admin/usage/overview, which does all the arithmetic; this file
 // only lays it out. Admin screens are not translated (see src/i18n).
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { ReactNode } from "react";
 import { CommunityReportsPanel } from "./CommunityReportsPanel";
 import {
   ActivityIndicator,
@@ -19,7 +18,7 @@ import {
 
 import { colors, radius, spacing } from "@/src/theme";
 import { Collapsible, Note } from "./AdminParts";
-import ConversationReview from "./ConversationReview";
+import UserDetailDashboard from "./ConversationReview";
 
 // ── Types (mirror backend/usage_dashboard.py build_overview) ────────────────
 type FeatureActions = Partial<Record<
@@ -97,7 +96,6 @@ type Overview = {
   hours: { turns: number[]; visits: number[] };
   users: UsageUser[];
   registrations?: RegistrationDay[];
-  feature_tracking_since?: string | null;
   pushes?: PushRow[];
   pushes_available?: boolean;
   push_tracking_since?: string | null;
@@ -351,8 +349,9 @@ function UsageDashboardData({ adminKey, backend, source, readOnly }: DashboardPr
   const [data, setData] = useState<Overview | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [selected, setSelected] = useState<{ userId: string; day: string } | null>(null);
-  const [review, setReview] = useState<{ userId: string; userName: string; day?: string; tz: string } | null>(null);
+  const [review, setReview] = useState<{
+    userId: string; userName: string; userEmail: string; day?: string; tz: string; startOnUsage: boolean;
+  } | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [hourMode, setHourMode] = useState<"turns" | "visits">("turns");
 
@@ -474,10 +473,15 @@ function UsageDashboardData({ adminKey, backend, source, readOnly }: DashboardPr
   }, [localTz]);
 
   const today = data?.daily[data.daily.length - 1];
-  const selectedUser = selected && data?.days.includes(selected.day)
-    ? data.users.find((u) => u.id === selected.userId)
-    : undefined;
-  const selectedCell = selectedUser && selected ? selectedUser.by_day[selected.day] : undefined;
+  const featureUsage = useMemo(() => collectFeatureUsage(data?.users ?? []), [data?.users]);
+  const reviewUser = review && data?.users.find((user) => user.id === review.userId);
+
+  function openUser(user: UsageUser, startOnUsage: boolean, day?: string) {
+    setReview({
+      userId: user.id, userName: user.nickname || user.email || "用户", userEmail: user.email,
+      day, tz: data?.tz ?? tz, startOnUsage,
+    });
+  }
 
   return (
     <View style={styles.wrap} testID="usage-dashboard">
@@ -595,50 +599,22 @@ function UsageDashboardData({ adminKey, backend, source, readOnly }: DashboardPr
           </View>
 
           <RegistrationsSection data={data} />
-          <FeatureUsageSection data={data} testing={source === "testing"} />
+          <FeatureUsageSection active={data.testers.active_in_window} usage={featureUsage} testing={source === "testing"} />
 
           {/* ── Per-tester matrix ── */}
           <Text style={styles.sectionTitle}>每位测试者 · 每天</Text>
           <Text style={styles.hint}>
-            点击蓝色数字查看当天问答，点击其他格子查看当天活动。点「查看问答」可以查看该账号的完整对话记录。
+            点击用户名打开详情。点击蓝色数字查看当天问答，点击其他格子查看当天活动。
           </Text>
           <Legend />
           <Matrix
             data={data}
-            selected={selected}
-            onSelect={(userId, day) =>
-              setSelected((cur) => (cur?.userId === userId && cur.day === day ? null : { userId, day }))
-            }
+            onSelectDay={(user, day) => openUser(user, true, day)}
             onToggleInternal={readOnly ? undefined : toggleInternal}
-            onReview={(user, day) => setReview({
-              userId: user.id, userName: user.nickname || "家长账号", day, tz: data.tz,
-            })}
+            onOpenUser={(user) => openUser(user, true)}
+            onReview={(user, day) => openUser(user, false, day)}
             togglingId={togglingId}
           />
-          {selectedUser && selected ? (
-            <View style={styles.detailCard} testID="usage-cell-detail">
-              <Text style={styles.detailTitle}>
-                {selectedUser.nickname || selectedUser.email} · {fmtDay(selected.day)}
-              </Text>
-              {selectedCell && (selectedCell.turns > 0 || selectedCell.visits > 0) ? (
-                <Text style={styles.detailText}>
-                  对话 {selectedCell.turns} 轮 · 在线 {fmtDuration(selectedCell.online_seconds)} ·{" "}
-                  {selectedCell.visits} 次访问
-                  {selectedCell.first_seen
-                    ? ` · ${selectedCell.first_seen}–${selectedCell.last_seen} 之间活动`
-                    : ""}
-                </Text>
-              ) : (
-                <Text style={styles.detailText}>没有观察到对话或访问记录。</Text>
-              )}
-              <FeatureActivity
-                features={selectedCell?.features}
-                day={selected.day}
-                trackingSince={data.feature_tracking_since}
-                tz={data.tz}
-              />
-            </View>
-          ) : null}
 
           <PushActivity data={data} />
 
@@ -770,10 +746,12 @@ function UsageDashboardData({ adminKey, backend, source, readOnly }: DashboardPr
       ) : !error && loading ? (
         <ActivityIndicator color={MARK} style={{ marginVertical: spacing.lg }} />
       ) : null}
-      {review ? (
-        <ConversationReview
-          key={review.userId + ":" + (review.day ?? "all") + ":" + review.tz}
+      {review && data ? (
+        <UserDetailDashboard
+          key={review.userId + ":" + (review.day ?? "all") + ":" + review.tz + ":" + review.startOnUsage}
           {...review}
+          usage={<UserFeatureUsage userId={review.userId} user={reviewUser || undefined} days={data.days}
+            day={review.day} usage={featureUsage} testing={source === "testing"} />}
           headers={headers}
           backend={backend}
           formatTime={(timestamp) => fmtWhen(timestamp, review.tz)}
@@ -951,7 +929,6 @@ const FEATURE_LABELS = {
   alpha_drift_bottle: "社区漂流瓶",
   alpha_community_translation: "社区翻译",
 } as const;
-const PRIMARY_FEATURES = new Set<string>(["daily_article", "daily_video", "nearby_activity", "community", "other"]);
 const ACTION_LABELS = [
   ["screen_view", "浏览"], ["open", "打开"], ["system_push_open", "系统推送点击"],
   ["source_click", "点来源"], ["chat_start", "发起对话"],
@@ -963,14 +940,45 @@ function featureActionsText(actions: FeatureActions): string {
 }
 
 type FeatureUsageBar = { key: string; label: string; count: number; detail?: string };
+type FeatureGroup = "regular" | "alpha" | "all";
+type FeatureUsage = Map<string, Map<string, { count: number; days: number; actions: FeatureActions }>>;
 
-function FeatureUsageChart({ rows, testID, selectedKey, onSelect, detail }: {
-  rows: FeatureUsageBar[];
-  testID: string;
-  selectedKey?: string | null;
-  onSelect?: (key: string) => void;
-  detail?: ReactNode;
-}) {
+function collectFeatureUsage(users: UsageUser[]): FeatureUsage {
+  const result: FeatureUsage = new Map();
+  for (const user of users) {
+    for (const cell of Object.values(user.by_day)) {
+      const features = { ...cell.features };
+      if (cell.turns) features.chat = { ...features.chat, send: cell.turns };
+      for (const [key, events] of Object.entries(features)) {
+        const count = ACTION_LABELS.reduce((total, [action]) => total + (events[action] ?? 0), 0);
+        if (!count) continue;
+        const byUser = result.get(key) ?? new Map();
+        result.set(key, byUser);
+        const row = byUser.get(user.id) ?? { count: 0, days: 0, actions: {} };
+        for (const [action] of ACTION_LABELS) {
+          if (events[action]) row.actions[action] = (row.actions[action] ?? 0) + events[action];
+        }
+        byUser.set(user.id, { count: row.count + count, days: row.days + 1, actions: row.actions });
+      }
+    }
+  }
+  return result;
+}
+
+function featureChartKeys(usage: FeatureUsage, group: FeatureGroup) {
+  return [...new Set([...Object.keys(FEATURE_LABELS), ...usage.keys()])]
+    .filter((key) => group === "all" || key.startsWith("alpha_") === (group === "alpha"));
+}
+
+function FeatureGroupControls({ active, onChange }: { active: FeatureGroup; onChange: (group: FeatureGroup) => void }) {
+  return <View style={styles.featureControlGroup}>
+    {([["regular", "常规功能"], ["alpha", "Alpha 实验功能"], ["all", "全部功能"]] as const).map(([key, label]) => (
+      <Chip key={key} small label={label} active={active === key} onPress={() => onChange(key)} />
+    ))}
+  </View>;
+}
+
+function FeatureUsageChart({ rows, testID }: { rows: FeatureUsageBar[]; testID: string }) {
   const ranked = [...rows].sort((a, b) => b.count - a.count);
   const max = ranked[0]?.count ?? 0;
   return (
@@ -979,167 +987,92 @@ function FeatureUsageChart({ rows, testID, selectedKey, onSelect, detail }: {
         <Text style={styles.featureChartTick}>0</Text>
         <Text style={styles.featureChartTick}>{max} 次</Text>
       </View> : null}
-      {ranked.map((row) => {
-        const selected = row.key === selectedKey;
-        const value = row.count ? `${row.count} 次` : "暂无记录";
-        const label = [row.label, value, row.detail].filter(Boolean).join(" · ");
-        const body = <>
+      {ranked.map((row) => (
+        <View key={row.key} style={styles.featureChartRow} testID={`feature-usage-row-${row.key}`}>
           <View style={styles.featureChartHeading}>
             <Text style={styles.featureChartLabel}>{row.label}</Text>
-            <Text style={row.count ? styles.featureChartValue : styles.featureChartTick}>{value}</Text>
+            <Text style={row.count ? styles.featureChartValue : styles.featureChartTick}>
+              {row.count ? `${row.count} 次` : "暂无记录"}
+            </Text>
           </View>
           {row.detail ? <Text style={styles.featureChartDetail}>{row.detail}</Text> : null}
           <View style={[styles.featureChartTrack, !row.count && styles.featureChartMissing]}
             accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
             {row.count > 0 ? <View
               testID={`feature-usage-bar-${row.key}`}
-              style={[styles.featureChartFill, selected && styles.featureChartFillSelected,
-                { width: `${row.count / max * 100}%` }]}
+              style={[styles.featureChartFill, { width: `${row.count / max * 100}%` }]}
             /> : null}
           </View>
-        </>;
-        return (
-          <View key={row.key}>
-            {onSelect ? <Pressable style={[styles.featureChartRow, selected && styles.featureChartSelected]}
-              accessibilityRole="button" accessibilityLabel={label} aria-expanded={selected}
-              onPress={() => onSelect(row.key)}>{body}</Pressable>
-              : <View style={styles.featureChartRow}>{body}</View>}
-            {selected ? detail : null}
-          </View>
-        );
-      })}
+        </View>
+      ))}
     </View>
   );
 }
 
-function FeatureUsageSection({ data, testing }: { data: Overview; testing: boolean }) {
-  const [group, setGroup] = useState<"regular" | "alpha" | "all">(testing ? "alpha" : "regular");
-  const [view, setView] = useState<"features" | "accounts">("features");
-  const [featureId, setFeatureId] = useState<string | null>(null);
-  const [userId, setUserId] = useState<string | null>(null);
-  const [choosingUser, setChoosingUser] = useState(false);
-  const [query, setQuery] = useState("");
-  const [page, setPage] = useState(0);
-  const usage = useMemo(() => {
-    const result = new Map<string, Map<UsageUser, { count: number; days: number; actions: FeatureActions }>>();
-    for (const user of data.users) {
-      for (const cell of Object.values(user.by_day)) {
-        const features = { ...cell.features };
-        if (cell.turns) features.chat = { ...features.chat, send: cell.turns };
-        for (const [key, events] of Object.entries(features)) {
-          const count = ACTION_LABELS.reduce((total, [action]) => total + (events[action] ?? 0), 0);
-          if (!count) continue;
-          const byUser = result.get(key) ?? new Map();
-          result.set(key, byUser);
-          const row = byUser.get(user) ?? { count: 0, days: 0, actions: {} };
-          for (const [action] of ACTION_LABELS) {
-            if (events[action]) row.actions[action] = (row.actions[action] ?? 0) + events[action];
-          }
-          byUser.set(user, { count: row.count + count, days: row.days + 1, actions: row.actions });
-        }
-      }
-    }
-    return result;
-  }, [data.users]);
-  const labels: Record<string, string> = FEATURE_LABELS;
-  const keys = [...new Set([...Object.keys(labels), ...usage.keys()])]
-    .filter((key) => group === "all" || key.startsWith("alpha_") === (group === "alpha"));
-  const active = data.testers.active_in_window;
-  const account = userId ? data.users.find((user) => user.id === userId) : data.users[0];
-  const matches = query.trim().toLowerCase();
-  const accountMatches = (user: UsageUser) =>
-    !matches || `${user.nickname} ${user.email}`.toLowerCase().includes(matches);
-  const people = [...(usage.get(featureId ?? "") ?? [])]
-    .filter(([user]) => accountMatches(user))
-    .sort((a, b) => b[1].count - a[1].count);
-  const accounts = view === "accounts" && (choosingUser || !account) ? data.users.filter(accountMatches) : [];
-  const pages = Math.max(1, Math.ceil((view === "features" ? people.length : accounts.length) / DETAIL_PAGE_SIZE));
-  const current = Math.min(page, pages - 1);
-  const chartRows = keys.map((key): FeatureUsageBar => {
+const featureLabel = (key: string) => (FEATURE_LABELS as Record<string, string>)[key] ?? key;
+
+function FeatureUsageSection({ active, usage, testing }: {
+  active: number;
+  usage: FeatureUsage;
+  testing: boolean;
+}) {
+  const [group, setGroup] = useState<FeatureGroup>(testing ? "alpha" : "regular");
+  const rows = featureChartKeys(usage, group).map((key): FeatureUsageBar => {
     const users = usage.get(key);
-    const label = labels[key] ?? key;
-    if (view === "accounts") {
-      const row = account ? users?.get(account) : undefined;
-      return { key, label, count: row?.count ?? 0,
-        detail: row ? `${row.days} 天 · ${featureActionsText(row.actions)}` : undefined };
-    }
     const count = [...(users?.values() ?? [])].reduce((total, row) => total + row.count, 0);
-    return { key, label, count, detail: users?.size ? `${users.size}/${active} 人（${pct(users.size, active)}）` : undefined };
+    const detail = users?.size
+      ? `${users.size}/${active} 人（${pct(users.size, active)}） · 使用者人均 ${(count / users.size).toFixed(1)} 次`
+      : undefined;
+    return { key, label: featureLabel(key), count, detail };
   });
-
-  function resetSearch() {
-    setQuery("");
-    setPage(0);
-  }
-
-  function selectAccount(user: UsageUser) {
-    setUserId(user.id);
-    setView("accounts");
-    setChoosingUser(false);
-    resetSearch();
-  }
-
-  const searchInput = (
-    <TextInput style={styles.featureSearch} accessibilityLabel="搜索使用账号" placeholder="按昵称或邮箱搜索"
-      value={query} onChangeText={(value) => { setQuery(value); setPage(0); }} />
-  );
-
   return (
     <View style={styles.panelBlock} testID="usage-feature-frequencies">
-      <Text style={styles.detailTitle} accessibilityRole="header">功能使用频率</Text>
+      <View style={styles.featureControls}>
+        <Text style={styles.detailTitle} accessibilityRole="header">功能用量总览</Text>
+        {testing ? <FeatureGroupControls active={group} onChange={setGroup} /> : null}
+      </View>
+      <Text style={styles.hint}>使用人数占所选期间 {active} 个活跃账号的比例。人均次数按使用过该功能的账号计算。</Text>
+      <FeatureUsageChart rows={rows} testID="usage-feature-comparison" />
+      <Text style={styles.hint}>次数按记录动作统计。「暂无记录」包括该功能尚未开始统计的情况。</Text>
+    </View>
+  );
+}
+
+function UserFeatureUsage({ userId, user, days, day, usage, testing }: {
+  userId: string;
+  user?: UsageUser;
+  days: string[];
+  day?: string;
+  usage: FeatureUsage;
+  testing: boolean;
+}) {
+  const [group, setGroup] = useState<FeatureGroup>(testing ? "all" : "regular");
+  const [focusDay, setFocusDay] = useState(day);
+  const cell = focusDay ? user?.by_day[focusDay] : undefined;
+  const scopedUsage = focusDay
+    ? collectFeatureUsage(user && cell ? [{ ...user, by_day: { [focusDay]: cell } }] : [])
+    : usage;
+  const rows = featureChartKeys(usage, group).map((key): FeatureUsageBar => {
+    const record = scopedUsage.get(key)?.get(userId);
+    return { key, label: featureLabel(key), count: record?.count ?? 0,
+      detail: record ? `${record.days} 天 · ${featureActionsText(record.actions)}` : undefined };
+  });
+  return (
+    <View>
       <View style={styles.featureControls}>
         <View style={styles.featureControlGroup}>
-          <Chip label="按功能" active={view === "features"}
-            onPress={() => { setView("features"); resetSearch(); }} />
-          <Chip label="按用户" active={view === "accounts"}
-            onPress={() => { setView("accounts"); resetSearch(); }} />
+          <Text style={styles.hint}>{focusDay ?? `${days[0]} 至 ${days[days.length - 1]}`}</Text>
+          {focusDay ? <Chip small label="查看整个统计期间" active={false} onPress={() => setFocusDay(undefined)} /> : null}
         </View>
-        {testing ? <View style={styles.featureControlGroup}>
-          {([["regular", "常规功能"], ["alpha", "Alpha 实验功能"], ["all", "全部功能"]] as const).map(([key, label]) => (
-            <Chip key={key} small label={label} active={group === key}
-              onPress={() => { setGroup(key); setFeatureId(null); resetSearch(); }} />
-          ))}
-        </View> : null}
+        {testing ? <FeatureGroupControls active={group} onChange={setGroup} /> : null}
       </View>
-      {view === "features" ? <>
-        <Text style={styles.hint}>使用人数占所选期间 {active} 个活跃账号的比例。点击条形可查看使用账号。</Text>
-        <FeatureUsageChart rows={chartRows} testID="usage-feature-comparison" selectedKey={featureId}
-          onSelect={(key) => { setFeatureId(featureId === key ? null : key); resetSearch(); }}
-          detail={featureId ? <View style={styles.featureChartDrilldown} testID="usage-feature-users">
-            <Text style={styles.detailTitle}>{labels[featureId] ?? featureId} · 使用账号</Text>
-            {searchInput}
-            {people.length ? people.slice(current * DETAIL_PAGE_SIZE, (current + 1) * DETAIL_PAGE_SIZE)
-              .map(([user, row]) => <Pressable key={user.id} style={styles.featureAccountRow}
-                accessibilityRole="button" onPress={() => selectAccount(user)}>
-                <Text style={styles.detailTitle}>{user.nickname || user.email} · {row.count} 次 · {row.days} 天</Text>
-                {user.nickname && user.email ? <Text style={styles.featureChartDetail}>{user.email}</Text> : null}
-                <Text style={styles.detailText}>{featureActionsText(row.actions)}</Text>
-              </Pressable>) : <Text style={styles.hint}>{matches ? "没有匹配的账号。" : "所选期间暂无功能记录。"}</Text>}
-            <DetailPager page={current} pages={pages} onPage={setPage} />
-          </View> : null}
-        />
-      </> : <>
-        <View style={styles.featureControls}>
-          <View style={styles.featureAccountLabel}>
-            <Text style={styles.detailTitle}>{account?.nickname || account?.email || "选择一个账号"}</Text>
-            {account?.nickname && account.email ? <Text style={styles.featureChartDetail}>{account.email}</Text> : null}
-          </View>
-          {account && data.users.length > 1 ? <Chip small label={choosingUser ? "收起账号列表" : "更换账号"}
-            active={false} onPress={() => { setChoosingUser(!choosingUser); resetSearch(); }} /> : null}
-        </View>
-        {choosingUser || !account ? <View style={styles.featureChartDrilldown}>
-          {searchInput}
-          {accounts.length ? accounts.slice(current * DETAIL_PAGE_SIZE, (current + 1) * DETAIL_PAGE_SIZE)
-            .map((user) => <Pressable style={styles.featureAccountRow} key={user.id} accessibilityRole="button"
-              accessibilityLabel={`查看 ${user.nickname || user.email} 的功能用量`} onPress={() => selectAccount(user)}>
-              <Text style={styles.detailTitle}>{user.nickname || user.email}</Text>
-              {user.nickname && user.email ? <Text style={styles.featureChartDetail}>{user.email}</Text> : null}
-            </Pressable>) : <Text style={styles.hint}>{matches ? "没有匹配的账号。" : "所选条件下暂无可选账号。"}</Text>}
-          <DetailPager page={current} pages={pages} onPage={setPage} />
-        </View> : null}
-        {account ? <FeatureUsageChart rows={chartRows} testID="usage-feature-accounts" /> : null}
-      </>}
-      <Text style={styles.hint}>次数按记录动作统计。「暂无记录」包括该功能尚未开始统计的情况。</Text>
+      {focusDay ? (
+        <Text style={styles.hint}>
+          对话 {cell?.turns ?? 0} 轮 · 访问 {cell?.visits ?? 0} 次 · 在线 {fmtDuration(cell?.online_seconds ?? 0)}
+          {cell?.first_seen ? ` · ${cell.first_seen}–${cell.last_seen}` : ""}
+        </Text>
+      ) : null}
+      <FeatureUsageChart rows={rows} testID="usage-feature-accounts" />
     </View>
   );
 }
@@ -1147,42 +1080,6 @@ function FeatureUsageSection({ data, testing }: { data: Overview; testing: boole
 function hasFeatureActivity(features?: DayCell["features"]): boolean {
   return Object.values(features ?? {}).some((actions) =>
     ACTION_LABELS.some(([key]) => (actions?.[key] ?? 0) > 0),
-  );
-}
-
-function FeatureActivity({
-  features, day, trackingSince, tz,
-}: {
-  features?: DayCell["features"];
-  day: string;
-  trackingSince?: string | null;
-  tz: string;
-}) {
-  const firstDay = trackingSince ? calendarDay(trackingSince, tz) : null;
-  const empty = !firstDay ? "没有可用统计" : day < firstDay ? "早于本窗口首条功能记录" : "未观察到动作";
-  return (
-    <View style={styles.detailGroup} testID="usage-feature-activity">
-      <Text style={styles.detailTitle}>当天功能动作</Text>
-      {trackingSince ? (
-        <Text style={styles.hint}>本窗口最早的功能记录：{fmtWhen(trackingSince, tz)}。无记录不代表未使用。</Text>
-      ) : (
-        <Text style={styles.hint}>暂无已知统计起始时间。未接入的功能无法统计。</Text>
-      )}
-      {Object.entries(FEATURE_LABELS).map(([key, label]) => {
-        const actions = ACTION_LABELS.flatMap(([action, name]) => {
-          const count = features?.[key]?.[action] ?? 0;
-          return count > 0 ? [`${key === "notifications" && action === "open" ? "内容打开" : name} ${count}`] : [];
-        });
-        if (!actions.length && !PRIMARY_FEATURES.has(key)) return null;
-        return (
-          <Text key={key} style={styles.detailText}>
-            {label}：{actions.length ? actions.join(" · ") : key === "nearby_activity"
-              ? "未观察到记录；未接入时不可统计"
-              : empty}
-          </Text>
-        );
-      })}
-    </View>
   );
 }
 
@@ -1401,21 +1298,27 @@ const STAT_COLS = [
 const CELL = 30;
 
 function Matrix({
-  data, selected, onSelect, onToggleInternal, onReview, togglingId,
+  data, onSelectDay, onToggleInternal, onOpenUser, onReview, togglingId,
 }: {
   data: Overview;
-  selected: { userId: string; day: string } | null;
-  onSelect: (userId: string, day: string) => void;
+  onSelectDay: (user: UsageUser, day: string) => void;
   onToggleInternal?: (u: UsageUser) => void;
+  onOpenUser: (u: UsageUser) => void;
   onReview: (u: UsageUser, day?: string) => void;
   togglingId: string | null;
 }) {
+  const [query, setQuery] = useState("");
   if (!data.users.length) {
     return <Text style={styles.hint}>还没有测试者。</Text>;
   }
+  const filter = query.trim().toLowerCase();
+  const users = data.users.filter((user) => `${user.nickname} ${user.email ?? ""}`.toLowerCase().includes(filter));
   const every = data.days.length > 14 ? 3 : 1;
   return (
-    <ScrollView horizontal showsHorizontalScrollIndicator style={styles.matrixScroll}>
+    <>
+      <TextInput style={styles.featureSearch} accessibilityLabel="搜索用户" placeholder="按昵称或邮箱搜索用户"
+        value={query} onChangeText={setQuery} />
+      {users.length ? <ScrollView horizontal showsHorizontalScrollIndicator style={styles.matrixScroll}>
       <View>
         <View style={styles.matrixHeader}>
           <Text style={[styles.th, { width: NAME_W }]}>测试者</Text>
@@ -1431,13 +1334,16 @@ function Matrix({
           ))}
           {onToggleInternal ? <Text style={[styles.th, { width: 84, textAlign: "center" }]}>标记</Text> : null}
         </View>
-        {data.users.map((u) => (
+        {users.map((u) => (
           <View key={u.id} style={styles.matrixRow}>
             <View style={{ width: NAME_W }}>
-              <Text style={styles.name} numberOfLines={1}>
-                {u.nickname || "(无昵称)"}
-                {u.is_internal ? "  · 内部" : ""}
-              </Text>
+              <Pressable accessibilityRole="button" testID="usage-open-user"
+                accessibilityLabel={`查看 ${u.nickname || u.email} 的用户详情`} onPress={() => onOpenUser(u)}>
+                <Text style={styles.matrixUserLink} numberOfLines={1}>
+                  {u.nickname || u.email}
+                  {u.is_internal ? "  · 内部" : ""}
+                </Text>
+              </Pressable>
               <Text style={styles.email} numberOfLines={1}>
                 {u.email}
               </Text>
@@ -1462,14 +1368,12 @@ function Matrix({
               const hasFeatures = hasFeatureActivity(cell?.features);
               const bin = cell && cell.turns ? binFor(cell.turns) : -1;
               const fill = bin >= 0 ? RAMP[bin] : present ? PRESENT_ONLY : "transparent";
-              const isSelected = selected?.userId === u.id && selected.day === d;
               return (
                 <Pressable
                   key={d}
-                  onPress={() => bin >= 0 ? onReview(u, d) : onSelect(u.id, d)}
+                  onPress={() => bin >= 0 ? onReview(u, d) : onSelectDay(u, d)}
                   style={styles.cellHit}
                   accessibilityRole="button"
-                  accessibilityState={{ selected: isSelected }}
                   accessibilityLabel={`${u.nickname || u.email} ${d} ${present ? `${cell.turns} 轮` : hasFeatures ? "记录到功能动作" : "未观察到活动"}`}
                 >
                   <View
@@ -1477,7 +1381,6 @@ function Matrix({
                       styles.cell,
                       { backgroundColor: fill },
                       !present && styles.cellEmpty,
-                      isSelected && styles.cellSelected,
                     ]}
                   >
                     {cell && cell.turns ? (
@@ -1499,7 +1402,8 @@ function Matrix({
           </View>
         ))}
       </View>
-    </ScrollView>
+      </ScrollView> : <Text style={styles.hint}>没有匹配的账号。</Text>}
+    </>
   );
 }
 
@@ -1837,7 +1741,7 @@ const styles = StyleSheet.create({
   sourceBar: { marginBottom: spacing.sm },
   featureSearch: {
     color: INK, borderWidth: 1, borderColor: colors.border, borderRadius: radius.sm,
-    paddingHorizontal: spacing.sm, paddingVertical: spacing.xs, marginTop: spacing.xs,
+    paddingHorizontal: spacing.sm, paddingVertical: spacing.xs, marginBottom: spacing.sm,
   },
   featureControls: {
     flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between",
@@ -1854,7 +1758,6 @@ const styles = StyleSheet.create({
   },
   featureChartTick: { color: INK_MUTED, fontSize: 11 },
   featureChartRow: { paddingHorizontal: spacing.sm, paddingVertical: spacing.xs, borderRadius: radius.sm, gap: 4 },
-  featureChartSelected: { backgroundColor: colors.surfaceSecondary },
   featureChartHeading: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: spacing.sm },
   featureChartLabel: { color: INK, fontSize: 13, fontWeight: "600", flexShrink: 1 },
   featureChartValue: { color: INK, fontSize: 13, fontWeight: "700", fontVariant: ["tabular-nums"] },
@@ -1862,15 +1765,6 @@ const styles = StyleSheet.create({
   featureChartTrack: { height: 12, borderRadius: radius.sm, backgroundColor: colors.border, overflow: "hidden" },
   featureChartMissing: { height: StyleSheet.hairlineWidth, marginTop: 2 },
   featureChartFill: { height: "100%", borderRadius: radius.sm, backgroundColor: MARK },
-  featureChartFillSelected: { backgroundColor: colors.brand },
-  featureChartDrilldown: {
-    paddingHorizontal: spacing.sm, paddingVertical: spacing.sm, borderLeftWidth: 2, borderLeftColor: MARK,
-    borderRadius: radius.sm, marginVertical: spacing.xs, backgroundColor: colors.surfaceSecondary,
-  },
-  featureAccountLabel: { flexShrink: 1, gap: 2 },
-  featureAccountRow: {
-    borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.border, paddingVertical: spacing.sm, gap: 2,
-  },
   title: { fontSize: 18, fontWeight: "800", color: INK },
 
   filterRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, marginBottom: spacing.md },
@@ -1948,6 +1842,7 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.border,
   },
   name: { fontSize: 12, fontWeight: "600", color: INK },
+  matrixUserLink: { fontSize: 12, fontWeight: "700", color: colors.brand, textDecorationLine: "underline" },
   email: { fontSize: 10, color: INK_MUTED },
   reviewLink: { alignSelf: "flex-start", paddingVertical: 4, paddingRight: 8 },
   reviewLinkText: { fontSize: 12, fontWeight: "600", color: INK_SECONDARY, textDecorationLine: "underline" },
@@ -1956,7 +1851,6 @@ const styles = StyleSheet.create({
   // 2px of surface between neighbours comes from the cell being 26 in a 30 slot.
   cell: { width: CELL - 4, height: CELL - 4, borderRadius: 4, alignItems: "center", justifyContent: "center" },
   cellEmpty: { borderWidth: 1, borderColor: colors.border },
-  cellSelected: { borderWidth: 2, borderColor: INK },
   cellText: { fontSize: 11, fontWeight: "700", color: INK },
   flagBtn: {
     width: 84, marginLeft: 6, paddingVertical: 4, borderRadius: radius.sm,
@@ -1967,10 +1861,6 @@ const styles = StyleSheet.create({
   searchCount: { width: 44, textAlign: "right" },
   searchBold: { fontWeight: "700" },
 
-  detailCard: {
-    borderRadius: radius.md, borderWidth: 1, borderColor: colors.border,
-    padding: spacing.md, marginBottom: spacing.md, backgroundColor: colors.surface,
-  },
   detailTitle: { fontSize: 13, fontWeight: "700", color: INK },
   detailText: { fontSize: 12, color: INK, marginTop: 4 },
   detailGroup: { marginTop: spacing.md },

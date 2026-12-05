@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { ActivityIndicator, FlatList, Image, Modal, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import type { ReactNode } from "react";
+import { ActivityIndicator, FlatList, Image, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { colors, radius, spacing } from "@/src/theme";
 import ConversationPhotoViewer from "./ConversationPhotoViewer";
@@ -24,33 +25,54 @@ type ReviewProps = {
   backend: string;
   userId: string;
   userName: string;
+  userEmail?: string | null;
   day?: string;
   tz: string;
+  startOnUsage: boolean;
+  usage: ReactNode;
   formatTime: (timestamp: string) => string;
   onClose: () => void;
 };
 type PhotoSelection = { sessionId: string; messageId: string; index: number };
 type PhotoAccess = Pick<ReviewProps, "headers" | "backend" | "userId"> & Omit<PhotoSelection, "index">;
 
-export default function ConversationReview(props: ReviewProps) {
+export default function UserDetailDashboard(props: ReviewProps) {
+  const [tab, setTab] = useState<"usage" | "conversation">(props.startOnUsage ? "usage" : "conversation");
+  const [day, setDay] = useState(props.day);
   const [photo, setPhoto] = useState<PhotoSelection | null>(null);
   const closePhoto = () => setPhoto(null);
 
   return (
     <Modal visible transparent animationType="fade" onRequestClose={photo ? closePhoto : props.onClose}>
       <View style={styles.backdrop}>
-        <View style={styles.panel} testID="conversation-review" aria-hidden={Boolean(photo)}
+        <View style={styles.panel} testID="user-detail-dashboard" aria-hidden={Boolean(photo)}
           accessibilityElementsHidden={Boolean(photo)} importantForAccessibility={photo ? "no-hide-descendants" : "auto"}
           pointerEvents={photo ? "none" : "auto"}>
-          <View style={styles.header}>
-            <View style={styles.headerTitle}>
-              <Text style={styles.title} accessibilityRole="header">问答复盘</Text>
-              <Text numberOfLines={1} style={styles.hint}>{props.userName}{props.day ? " · " + props.day : ""}</Text>
+          <View style={styles.layout} testID={tab === "conversation" ? "conversation-review" : undefined}>
+            <View style={styles.header}>
+              <View style={styles.headerTitle}>
+                <Text style={styles.title} accessibilityRole="header">用户详情</Text>
+                <Text numberOfLines={1} style={styles.label}>
+                  {props.userName}{tab === "conversation" && day ? " · " + day : ""}
+                </Text>
+                {props.userEmail && props.userEmail !== props.userName ? (
+                  <Text numberOfLines={1} style={styles.hint}>{props.userEmail}</Text>
+                ) : null}
+              </View>
+              <Action label="关闭" onPress={props.onClose} />
             </View>
-            <Action label="关闭" onPress={props.onClose} />
+            <View style={styles.tabs}>
+              <Action label="功能用量" selected={tab === "usage"} onPress={() => setTab("usage")} />
+              <Action label="对话记录" selected={tab === "conversation"} onPress={() => setTab("conversation")} />
+            </View>
+            {tab === "usage" ? <ScrollView style={styles.scroll}>{props.usage}</ScrollView> : <>
+              <View style={styles.timelineHeader}>
+                <Text style={styles.hint}>仅供授权人员复盘。点击照片查看原图。</Text>
+                {day ? <Action compact label="查看全部对话" onPress={() => setDay(undefined)} /> : null}
+              </View>
+              <ReviewPage key={day ?? "all"} {...props} day={day} onOpenPhoto={setPhoto} />
+            </>}
           </View>
-          <Text style={styles.hint}>仅供授权人员内部复盘。点击照片可查看原图。</Text>
-          <ReviewPage {...props} onOpenPhoto={setPhoto} />
         </View>
         {photo ? (
           <ConversationOriginalPhoto headers={props.headers} backend={props.backend}
@@ -339,9 +361,12 @@ function Action({ label, accessibilityLabel, onPress, disabled, compact, selecte
 
 const styles = StyleSheet.create({
   backdrop: { flex: 1, justifyContent: "center", alignItems: "center", padding: 16, backgroundColor: "#30233577" },
-  panel: { width: "100%", maxWidth: 820, height: "88%", maxHeight: 820, backgroundColor: "#FFF9F4", borderRadius: radius.lg, padding: 16, gap: 12 },
+  panel: { width: "100%", maxWidth: 940, height: "92%", maxHeight: 880, backgroundColor: "#FFF9F4", borderRadius: radius.lg, padding: 16 },
+  layout: { flex: 1, minHeight: 0, gap: spacing.sm },
   header: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: spacing.sm },
   headerTitle: { flex: 1, minWidth: 0 },
+  tabs: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm },
+  timelineHeader: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: spacing.xs },
   title: { fontSize: 21, fontWeight: "700", color: colors.onSurface },
   label: { color: colors.onSurface, fontSize: 13, fontWeight: "600" },
   hint: { color: colors.muted, fontSize: 12, lineHeight: 18 },
