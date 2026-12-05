@@ -4,6 +4,7 @@
 // Reads GET /admin/usage/overview, which does all the arithmetic; this file
 // only lays it out. Admin screens are not translated (see src/i18n).
 import { useCallback, useEffect, useMemo, useState } from "react";
+import type { ReactNode } from "react";
 import { CommunityReportsPanel } from "./CommunityReportsPanel";
 import {
   ActivityIndicator,
@@ -961,9 +962,62 @@ function featureActionsText(actions: FeatureActions): string {
   return ACTION_LABELS.flatMap(([key, label]) => (actions[key] ?? 0) > 0 ? [`${label} ${actions[key]}`] : []).join(" · ");
 }
 
+type FeatureUsageBar = { key: string; label: string; count: number; detail?: string };
+
+function FeatureUsageChart({ rows, testID, selectedKey, onSelect, detail }: {
+  rows: FeatureUsageBar[];
+  testID: string;
+  selectedKey?: string | null;
+  onSelect?: (key: string) => void;
+  detail?: ReactNode;
+}) {
+  const ranked = [...rows].sort((a, b) => b.count - a.count);
+  const max = ranked[0]?.count ?? 0;
+  return (
+    <View style={styles.featureChart} testID={testID}>
+      {max > 0 ? <View style={styles.featureChartAxis}>
+        <Text style={styles.featureChartTick}>0</Text>
+        <Text style={styles.featureChartTick}>{max} 次</Text>
+      </View> : null}
+      {ranked.map((row) => {
+        const selected = row.key === selectedKey;
+        const value = row.count ? `${row.count} 次` : "暂无记录";
+        const label = [row.label, value, row.detail].filter(Boolean).join(" · ");
+        const body = <>
+          <View style={styles.featureChartHeading}>
+            <Text style={styles.featureChartLabel}>{row.label}</Text>
+            <Text style={row.count ? styles.featureChartValue : styles.featureChartTick}>{value}</Text>
+          </View>
+          {row.detail ? <Text style={styles.featureChartDetail}>{row.detail}</Text> : null}
+          <View style={[styles.featureChartTrack, !row.count && styles.featureChartMissing]}
+            accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+            {row.count > 0 ? <View
+              testID={`feature-usage-bar-${row.key}`}
+              style={[styles.featureChartFill, selected && styles.featureChartFillSelected,
+                { width: `${row.count / max * 100}%` }]}
+            /> : null}
+          </View>
+        </>;
+        return (
+          <View key={row.key}>
+            {onSelect ? <Pressable style={[styles.featureChartRow, selected && styles.featureChartSelected]}
+              accessibilityRole="button" accessibilityLabel={label} aria-expanded={selected}
+              onPress={() => onSelect(row.key)}>{body}</Pressable>
+              : <View style={styles.featureChartRow}>{body}</View>}
+            {selected ? detail : null}
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
 function FeatureUsageSection({ data, testing }: { data: Overview; testing: boolean }) {
-  const [experiments, setExperiments] = useState(testing);
-  const [selection, setSelection] = useState<string | null>(null);
+  const [group, setGroup] = useState<"regular" | "alpha" | "all">(testing ? "alpha" : "regular");
+  const [view, setView] = useState<"features" | "accounts">("features");
+  const [featureId, setFeatureId] = useState<string | null>(null);
+  const [userId, setUserId] = useState<string | null>(null);
+  const [choosingUser, setChoosingUser] = useState(false);
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(0);
   const usage = useMemo(() => {
@@ -989,65 +1043,103 @@ function FeatureUsageSection({ data, testing }: { data: Overview; testing: boole
   }, [data.users]);
   const labels: Record<string, string> = FEATURE_LABELS;
   const keys = [...new Set([...Object.keys(labels), ...usage.keys()])]
-    .filter((key) => key.startsWith("alpha_") === experiments);
+    .filter((key) => group === "all" || key.startsWith("alpha_") === (group === "alpha"));
   const active = data.testers.active_in_window;
-  const activeFeature = keys.includes(selection ?? "") ? selection : null;
+  const account = userId ? data.users.find((user) => user.id === userId) : data.users[0];
   const matches = query.trim().toLowerCase();
   const accountMatches = (user: UsageUser) =>
     !matches || `${user.nickname} ${user.email}`.toLowerCase().includes(matches);
-  const people = [...(usage.get(activeFeature ?? "") ?? [])]
+  const people = [...(usage.get(featureId ?? "") ?? [])]
     .filter(([user]) => accountMatches(user))
     .sort((a, b) => b[1].count - a[1].count);
-  const accounts = !activeFeature && matches ? data.users.filter(accountMatches) : [];
-  const pages = Math.max(1, Math.ceil((activeFeature ? people.length : accounts.length) / DETAIL_PAGE_SIZE));
+  const accounts = view === "accounts" && (choosingUser || !account) ? data.users.filter(accountMatches) : [];
+  const pages = Math.max(1, Math.ceil((view === "features" ? people.length : accounts.length) / DETAIL_PAGE_SIZE));
   const current = Math.min(page, pages - 1);
+  const chartRows = keys.map((key): FeatureUsageBar => {
+    const users = usage.get(key);
+    const label = labels[key] ?? key;
+    if (view === "accounts") {
+      const row = account ? users?.get(account) : undefined;
+      return { key, label, count: row?.count ?? 0,
+        detail: row ? `${row.days} 天 · ${featureActionsText(row.actions)}` : undefined };
+    }
+    const count = [...(users?.values() ?? [])].reduce((total, row) => total + row.count, 0);
+    return { key, label, count, detail: users?.size ? `${users.size}/${active} 人（${pct(users.size, active)}）` : undefined };
+  });
+
+  function resetSearch() {
+    setQuery("");
+    setPage(0);
+  }
+
+  function selectAccount(user: UsageUser) {
+    setUserId(user.id);
+    setView("accounts");
+    setChoosingUser(false);
+    resetSearch();
+  }
+
+  const searchInput = (
+    <TextInput style={styles.featureSearch} accessibilityLabel="搜索使用账号" placeholder="按昵称或邮箱搜索"
+      value={query} onChangeText={(value) => { setQuery(value); setPage(0); }} />
+  );
+
   return (
     <View style={styles.panelBlock} testID="usage-feature-frequencies">
-      <View style={styles.panelHead}>
-        <Text style={styles.panelTitle}>功能使用频率</Text>
-        {testing ? <View style={styles.segment}>
-          <Chip small label="常规功能" active={!experiments} onPress={() => { setExperiments(false); setSelection(null); }} />
-          <Chip small label="Alpha 实验功能" active={experiments} onPress={() => { setExperiments(true); setSelection(null); }} />
+      <Text style={styles.detailTitle} accessibilityRole="header">功能使用频率</Text>
+      <View style={styles.featureControls}>
+        <View style={styles.featureControlGroup}>
+          <Chip label="按功能" active={view === "features"}
+            onPress={() => { setView("features"); resetSearch(); }} />
+          <Chip label="按用户" active={view === "accounts"}
+            onPress={() => { setView("accounts"); resetSearch(); }} />
+        </View>
+        {testing ? <View style={styles.featureControlGroup}>
+          {([["regular", "常规功能"], ["alpha", "Alpha 实验功能"], ["all", "全部功能"]] as const).map(([key, label]) => (
+            <Chip key={key} small label={label} active={group === key}
+              onPress={() => { setGroup(key); setFeatureId(null); resetSearch(); }} />
+          ))}
         </View> : null}
       </View>
-      <Text style={styles.hint}>使用率 = 有该功能记录的账号数 ÷ 所选期间 {active} 个活跃账号。次数按记录动作统计。</Text>
-      <Text style={styles.hint}>点击功能查看每个账号的次数和使用天数。「暂无记录」也包括当时还没开始记录的功能。</Text>
-      <View style={styles.filterRow}>
-        {keys.map((key) => {
-          const users = usage.get(key);
-          const total = [...(users?.values() ?? [])].reduce((n, row) => n + row.count, 0);
-          return <Chip key={key} small active={activeFeature === key}
-            label={`${labels[key] ?? key} · ${users?.size ? `${total} 次 · ${users.size}/${active} 人（${pct(users.size, active)}）` : "暂无记录"}`}
-            onPress={() => { setSelection(key); setPage(0); setQuery(""); }} />;
-        })}
-      </View>
-      <TextInput style={styles.featureSearch} accessibilityLabel="搜索使用账号" placeholder="按昵称或邮箱搜索"
-        value={query} onChangeText={(value) => { setQuery(value); setPage(0); }} />
-      {activeFeature ? <View style={styles.detailGroup} testID="usage-feature-users">
-        <Text style={styles.detailTitle}>{labels[activeFeature] ?? activeFeature} · 按账号</Text>
-        <Chip small label="查看账号的全部功能" active={false} onPress={() => { setSelection(null); setPage(0); }} />
-        {people.length ? people.slice(current * DETAIL_PAGE_SIZE, (current + 1) * DETAIL_PAGE_SIZE)
-          .map(([user, row]) => <View key={user.id} style={styles.detailGroup}>
-            <Text style={styles.detailTitle}>{user.nickname || user.email} · {row.count} 次 · {row.days} 天</Text>
-            {user.nickname && user.email ? <Text style={styles.hint}>{user.email}</Text> : null}
-            <Text style={styles.detailText}>{featureActionsText(row.actions)}</Text>
-          </View>) : <Text style={styles.hint}>{matches ? "没有匹配的账号。" : "所选期间没有可用的功能记录。"}</Text>}
-        <DetailPager page={current} pages={pages} onPage={setPage} />
-      </View> : matches ? <View style={styles.detailGroup} testID="usage-feature-accounts">
-        {accounts.length ? accounts.slice(current * DETAIL_PAGE_SIZE, (current + 1) * DETAIL_PAGE_SIZE).map((user) => {
-          const rows = keys.flatMap((key) => {
-            const row = usage.get(key)?.get(user);
-            return row ? [{ key, ...row }] : [];
-          }).sort((a, b) => b.count - a.count);
-          return <View key={user.id} style={styles.detailGroup}>
-            <Text style={styles.detailTitle}>{user.nickname || user.email}</Text>
-            {rows.length ? rows.map((row) => <Text style={styles.detailText} key={row.key}>
-              {labels[row.key] ?? row.key} · {row.count} 次 · {row.days} 天 · {featureActionsText(row.actions)}
-            </Text>) : <Text style={styles.hint}>这个账号暂无该组功能记录。</Text>}
-          </View>;
-        }) : <Text style={styles.hint}>没有匹配的账号。</Text>}
-        <DetailPager page={current} pages={pages} onPage={setPage} />
-      </View> : null}
+      {view === "features" ? <>
+        <Text style={styles.hint}>使用人数占所选期间 {active} 个活跃账号的比例。点击条形可查看使用账号。</Text>
+        <FeatureUsageChart rows={chartRows} testID="usage-feature-comparison" selectedKey={featureId}
+          onSelect={(key) => { setFeatureId(featureId === key ? null : key); resetSearch(); }}
+          detail={featureId ? <View style={styles.featureChartDrilldown} testID="usage-feature-users">
+            <Text style={styles.detailTitle}>{labels[featureId] ?? featureId} · 使用账号</Text>
+            {searchInput}
+            {people.length ? people.slice(current * DETAIL_PAGE_SIZE, (current + 1) * DETAIL_PAGE_SIZE)
+              .map(([user, row]) => <Pressable key={user.id} style={styles.featureAccountRow}
+                accessibilityRole="button" onPress={() => selectAccount(user)}>
+                <Text style={styles.detailTitle}>{user.nickname || user.email} · {row.count} 次 · {row.days} 天</Text>
+                {user.nickname && user.email ? <Text style={styles.featureChartDetail}>{user.email}</Text> : null}
+                <Text style={styles.detailText}>{featureActionsText(row.actions)}</Text>
+              </Pressable>) : <Text style={styles.hint}>{matches ? "没有匹配的账号。" : "所选期间暂无功能记录。"}</Text>}
+            <DetailPager page={current} pages={pages} onPage={setPage} />
+          </View> : null}
+        />
+      </> : <>
+        <View style={styles.featureControls}>
+          <View style={styles.featureAccountLabel}>
+            <Text style={styles.detailTitle}>{account?.nickname || account?.email || "选择一个账号"}</Text>
+            {account?.nickname && account.email ? <Text style={styles.featureChartDetail}>{account.email}</Text> : null}
+          </View>
+          {account && data.users.length > 1 ? <Chip small label={choosingUser ? "收起账号列表" : "更换账号"}
+            active={false} onPress={() => { setChoosingUser(!choosingUser); resetSearch(); }} /> : null}
+        </View>
+        {choosingUser || !account ? <View style={styles.featureChartDrilldown}>
+          {searchInput}
+          {accounts.length ? accounts.slice(current * DETAIL_PAGE_SIZE, (current + 1) * DETAIL_PAGE_SIZE)
+            .map((user) => <Pressable style={styles.featureAccountRow} key={user.id} accessibilityRole="button"
+              accessibilityLabel={`查看 ${user.nickname || user.email} 的功能用量`} onPress={() => selectAccount(user)}>
+              <Text style={styles.detailTitle}>{user.nickname || user.email}</Text>
+              {user.nickname && user.email ? <Text style={styles.featureChartDetail}>{user.email}</Text> : null}
+            </Pressable>) : <Text style={styles.hint}>{matches ? "没有匹配的账号。" : "所选条件下暂无可选账号。"}</Text>}
+          <DetailPager page={current} pages={pages} onPage={setPage} />
+        </View> : null}
+        {account ? <FeatureUsageChart rows={chartRows} testID="usage-feature-accounts" /> : null}
+      </>}
+      <Text style={styles.hint}>次数按记录动作统计。「暂无记录」包括该功能尚未开始统计的情况。</Text>
     </View>
   );
 }
@@ -1746,6 +1838,38 @@ const styles = StyleSheet.create({
   featureSearch: {
     color: INK, borderWidth: 1, borderColor: colors.border, borderRadius: radius.sm,
     paddingHorizontal: spacing.sm, paddingVertical: spacing.xs, marginTop: spacing.xs,
+  },
+  featureControls: {
+    flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between",
+    alignItems: "center", gap: spacing.sm, marginVertical: spacing.sm,
+  },
+  featureControlGroup: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 },
+  featureChart: {
+    borderRadius: radius.md, borderWidth: 1, borderColor: colors.border,
+    backgroundColor: colors.surface, padding: spacing.sm, marginVertical: spacing.sm,
+  },
+  featureChartAxis: {
+    flexDirection: "row", justifyContent: "space-between",
+    paddingHorizontal: spacing.sm, paddingBottom: 3,
+  },
+  featureChartTick: { color: INK_MUTED, fontSize: 11 },
+  featureChartRow: { paddingHorizontal: spacing.sm, paddingVertical: spacing.xs, borderRadius: radius.sm, gap: 4 },
+  featureChartSelected: { backgroundColor: colors.surfaceSecondary },
+  featureChartHeading: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: spacing.sm },
+  featureChartLabel: { color: INK, fontSize: 13, fontWeight: "600", flexShrink: 1 },
+  featureChartValue: { color: INK, fontSize: 13, fontWeight: "700", fontVariant: ["tabular-nums"] },
+  featureChartDetail: { color: INK_SECONDARY, fontSize: 11 },
+  featureChartTrack: { height: 12, borderRadius: radius.sm, backgroundColor: colors.border, overflow: "hidden" },
+  featureChartMissing: { height: StyleSheet.hairlineWidth, marginTop: 2 },
+  featureChartFill: { height: "100%", borderRadius: radius.sm, backgroundColor: MARK },
+  featureChartFillSelected: { backgroundColor: colors.brand },
+  featureChartDrilldown: {
+    paddingHorizontal: spacing.sm, paddingVertical: spacing.sm, borderLeftWidth: 2, borderLeftColor: MARK,
+    borderRadius: radius.sm, marginVertical: spacing.xs, backgroundColor: colors.surfaceSecondary,
+  },
+  featureAccountLabel: { flexShrink: 1, gap: 2 },
+  featureAccountRow: {
+    borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.border, paddingVertical: spacing.sm, gap: 2,
   },
   title: { fontSize: 18, fontWeight: "800", color: INK },
 

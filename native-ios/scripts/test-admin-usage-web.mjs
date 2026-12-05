@@ -119,7 +119,13 @@ async function serveFixture() {
           if (source === 'testing') {
             result.users[0].nickname = 'Testing fixture';
             result.users[0].by_day[day].features.alpha_live_voice = { use: 2 };
+            result.users[0].by_day[day].features.alpha_product_comparison = { use: 6 };
             result.users[0].by_day[previousDay].features = { alpha_live_voice: { use: 1 } };
+            result.users.push({
+              ...result.users[0], id: 'fixture-2', nickname: 'Second tester', email: 'fixture-2@example.invalid',
+              by_day: { [day]: { ...result.users[0].by_day[day], features: { alpha_live_voice: { use: 1 } } } },
+            });
+            result.testers.active_in_window = 2;
           }
         }
         if (pathname === '/admin/usage/conversations') result = conversationFixture(searchParams);
@@ -341,12 +347,35 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await expect(dashboard.getByRole('button', { name: '查看问答 Testing fixture' })).toBeVisible();
     const usage = dashboard.getByTestId('usage-feature-frequencies');
     await expect(usage.getByRole('button', { name: 'Alpha 实验功能' })).toBeVisible();
-    await expect(usage.getByRole('button', { name: /社区漂流瓶.*暂无记录/ })).toBeVisible();
-    await usage.getByRole('button', { name: /实时语音通话.*3 次.*1\/1 人/ }).click();
+    const comparison = usage.getByTestId('usage-feature-comparison');
+    await expect(comparison.getByRole('button', { name: /社区漂流瓶.*暂无记录/ })).toBeVisible();
+    await expect(comparison.getByTestId('feature-usage-bar-alpha_drift_bottle')).toHaveCount(0);
+    await expect(comparison.getByRole('button').first()).toHaveAccessibleName(/育儿用品比较.*6 次.*1\/2 人/);
+    const productBar = await comparison.getByTestId('feature-usage-bar-alpha_product_comparison').boundingBox();
+    const voiceBar = await comparison.getByTestId('feature-usage-bar-alpha_live_voice').boundingBox();
+    assert.ok(productBar && voiceBar && Math.abs(voiceBar.width / productBar.width - 4 / 6) < 0.02);
+    await shot(usage, 'feature-comparison');
+    await comparison.getByRole('button', { name: /实时语音通话.*4 次.*2\/2 人/ }).click();
     await expect(usage.getByTestId('usage-feature-users')).toContainText('Testing fixture · 3 次 · 2 天');
     await usage.getByRole('textbox', { name: '搜索使用账号' }).fill('fixture-1');
-    await usage.getByRole('button', { name: '查看账号的全部功能' }).click();
-    await expect(usage.getByTestId('usage-feature-accounts')).toContainText('实时语音通话 · 3 次 · 2 天');
+    await expect(usage.getByTestId('usage-feature-users')).not.toContainText('Second tester');
+    await usage.getByRole('button', { name: /Testing fixture.*3 次.*2 天/ }).click();
+    const accountChart = usage.getByTestId('usage-feature-accounts');
+    await expect(accountChart).toContainText(/实时语音通话\s*3 次\s*2 天/);
+    const accountProductBar = await accountChart.getByTestId('feature-usage-bar-alpha_product_comparison').boundingBox();
+    const accountVoiceBar = await accountChart.getByTestId('feature-usage-bar-alpha_live_voice').boundingBox();
+    assert.ok(accountProductBar && accountVoiceBar && Math.abs(accountVoiceBar.width / accountProductBar.width - 0.5) < 0.02);
+    await shot(usage, 'feature-account');
+    await usage.getByRole('button', { name: '更换账号', exact: true }).click();
+    await usage.getByRole('textbox', { name: '搜索使用账号' }).fill('fixture-2@');
+    await usage.getByRole('button', { name: '查看 Second tester 的功能用量' }).click();
+    await expect(accountChart).toContainText(/实时语音通话\s*1 次\s*1 天/);
+    await expect(accountChart.getByTestId('feature-usage-bar-alpha_product_comparison')).toHaveCount(0);
+    await usage.getByRole('button', { name: '全部功能', exact: true }).click();
+    await expect(accountChart).toContainText('每日文章');
+    await expect(accountChart).toContainText('实时语音通话');
+    await usage.getByRole('button', { name: '按功能', exact: true }).click();
+    await expect(comparison.getByRole('button', { name: /实时语音通话.*4 次/ })).toBeVisible();
     await expect(dashboard.getByRole('button', { name: '查看问答 Fixture 1' })).toHaveCount(0);
     await expect(dashboard.getByText('设为内部', { exact: true })).toHaveCount(0);
     await expect(page.getByTestId('usage-community-reports')).toHaveCount(0);
