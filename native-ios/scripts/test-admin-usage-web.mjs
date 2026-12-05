@@ -116,7 +116,11 @@ async function serveFixture() {
         let result = mockResponses[pathname];
         if (pathname === '/admin/usage/overview') {
           result = overview(searchParams);
-          if (source === 'testing') result.users[0].nickname = 'Testing fixture';
+          if (source === 'testing') {
+            result.users[0].nickname = 'Testing fixture';
+            result.users[0].by_day[day].features.alpha_live_voice = { use: 2 };
+            result.users[0].by_day[previousDay].features = { alpha_live_voice: { use: 1 } };
+          }
         }
         if (pathname === '/admin/usage/conversations') result = conversationFixture(searchParams);
         if (pathname === '/admin/usage/conversations/photos' && searchParams.get('user_id') === 'fixture-1'
@@ -335,6 +339,14 @@ for (const [name, viewport] of Object.entries(viewports)) {
     const sources = page.getByTestId('usage-data-sources');
     await sources.getByRole('button', { name: '测试库', exact: true }).click();
     await expect(dashboard.getByRole('button', { name: '查看问答 Testing fixture' })).toBeVisible();
+    const usage = dashboard.getByTestId('usage-feature-frequencies');
+    await expect(usage.getByRole('button', { name: 'Alpha 实验功能' })).toBeVisible();
+    await expect(usage.getByRole('button', { name: /社区漂流瓶.*暂无记录/ })).toBeVisible();
+    await usage.getByRole('button', { name: /实时语音通话.*3 次.*1\/1 人/ }).click();
+    await expect(usage.getByTestId('usage-feature-users')).toContainText('Testing fixture · 3 次 · 2 天');
+    await usage.getByRole('textbox', { name: '搜索使用账号' }).fill('fixture-1');
+    await usage.getByRole('button', { name: '查看账号的全部功能' }).click();
+    await expect(usage.getByTestId('usage-feature-accounts')).toContainText('实时语音通话 · 3 次 · 2 天');
     await expect(dashboard.getByRole('button', { name: '查看问答 Fixture 1' })).toHaveCount(0);
     await expect(dashboard.getByText('设为内部', { exact: true })).toHaveCount(0);
     await expect(page.getByTestId('usage-community-reports')).toHaveCount(0);
@@ -352,6 +364,7 @@ for (const [name, viewport] of Object.entries(viewports)) {
       source === 'testing' && params.index === '0'));
     await sources.getByRole('button', { name: '用户库', exact: true }).click();
     await expect(dashboard.getByRole('button', { name: '查看问答 Fixture 1' })).toBeVisible();
+    await expect(usage.getByRole('button', { name: 'Alpha 实验功能' })).toHaveCount(0);
     await expect(dashboard.getByRole('button', { name: '查看问答 Testing fixture' })).toHaveCount(0);
 
     assert.deepEqual(runtimeErrors, [], 'Unexpected browser runtime errors');

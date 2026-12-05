@@ -21,7 +21,9 @@ import { Collapsible, Note } from "./AdminParts";
 import ConversationReview from "./ConversationReview";
 
 // ── Types (mirror backend/usage_dashboard.py build_overview) ────────────────
-type FeatureActions = Partial<Record<"screen_view" | "open" | "system_push_open" | "source_click" | "chat_start", number>>;
+type FeatureActions = Partial<Record<
+  "screen_view" | "open" | "system_push_open" | "source_click" | "chat_start" | "use" | "send" | "reply" | "translate", number
+>>;
 type DayCell = {
   turns: number;
   online_seconds: number;
@@ -344,7 +346,7 @@ function UsageDashboardData({ adminKey, backend, source, readOnly }: DashboardPr
   const localTz = useMemo(browserTz, []);
   const [days, setDays] = useState<number>(14);
   const [tz, setTz] = useState<string>(localTz);
-  const [includeInternal, setIncludeInternal] = useState(false);
+  const [includeInternal, setIncludeInternal] = useState(source === "testing");
   const [data, setData] = useState<Overview | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -592,6 +594,7 @@ function UsageDashboardData({ adminKey, backend, source, readOnly }: DashboardPr
           </View>
 
           <RegistrationsSection data={data} />
+          <FeatureUsageSection data={data} testing={source === "testing"} />
 
           {/* ── Per-tester matrix ── */}
           <Text style={styles.sectionTitle}>每位测试者 · 每天</Text>
@@ -939,12 +942,115 @@ const FEATURE_LABELS = {
   family: "家庭资料",
   profile: "个人资料",
   notifications: "通知内容（含历史）",
+  alpha_live_voice: "实时语音通话",
+  alpha_nearby_events: "附近活动搜索",
+  alpha_local_recommendations: "附近活动推荐",
+  alpha_chat_media: "对话图文／视频推荐",
+  alpha_product_comparison: "育儿用品比较",
+  alpha_drift_bottle: "社区漂流瓶",
+  alpha_community_translation: "社区翻译",
 } as const;
 const PRIMARY_FEATURES = new Set<string>(["daily_article", "daily_video", "nearby_activity", "community", "other"]);
 const ACTION_LABELS = [
   ["screen_view", "浏览"], ["open", "打开"], ["system_push_open", "系统推送点击"],
   ["source_click", "点来源"], ["chat_start", "发起对话"],
+  ["use", "使用"], ["send", "发送"], ["reply", "回复"], ["translate", "翻译"],
 ] as const;
+
+function featureActionsText(actions: FeatureActions): string {
+  return ACTION_LABELS.flatMap(([key, label]) => (actions[key] ?? 0) > 0 ? [`${label} ${actions[key]}`] : []).join(" · ");
+}
+
+function FeatureUsageSection({ data, testing }: { data: Overview; testing: boolean }) {
+  const [experiments, setExperiments] = useState(testing);
+  const [selection, setSelection] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState(0);
+  const usage = useMemo(() => {
+    const result = new Map<string, Map<UsageUser, { count: number; days: number; actions: FeatureActions }>>();
+    for (const user of data.users) {
+      for (const cell of Object.values(user.by_day)) {
+        const features = { ...cell.features };
+        if (cell.turns) features.chat = { ...features.chat, send: cell.turns };
+        for (const [key, events] of Object.entries(features)) {
+          const count = ACTION_LABELS.reduce((total, [action]) => total + (events[action] ?? 0), 0);
+          if (!count) continue;
+          const byUser = result.get(key) ?? new Map();
+          result.set(key, byUser);
+          const row = byUser.get(user) ?? { count: 0, days: 0, actions: {} };
+          for (const [action] of ACTION_LABELS) {
+            if (events[action]) row.actions[action] = (row.actions[action] ?? 0) + events[action];
+          }
+          byUser.set(user, { count: row.count + count, days: row.days + 1, actions: row.actions });
+        }
+      }
+    }
+    return result;
+  }, [data.users]);
+  const labels: Record<string, string> = FEATURE_LABELS;
+  const keys = [...new Set([...Object.keys(labels), ...usage.keys()])]
+    .filter((key) => key.startsWith("alpha_") === experiments);
+  const active = data.testers.active_in_window;
+  const activeFeature = keys.includes(selection ?? "") ? selection : null;
+  const matches = query.trim().toLowerCase();
+  const accountMatches = (user: UsageUser) =>
+    !matches || `${user.nickname} ${user.email}`.toLowerCase().includes(matches);
+  const people = [...(usage.get(activeFeature ?? "") ?? [])]
+    .filter(([user]) => accountMatches(user))
+    .sort((a, b) => b[1].count - a[1].count);
+  const accounts = !activeFeature && matches ? data.users.filter(accountMatches) : [];
+  const pages = Math.max(1, Math.ceil((activeFeature ? people.length : accounts.length) / DETAIL_PAGE_SIZE));
+  const current = Math.min(page, pages - 1);
+  return (
+    <View style={styles.panelBlock} testID="usage-feature-frequencies">
+      <View style={styles.panelHead}>
+        <Text style={styles.panelTitle}>功能使用频率</Text>
+        {testing ? <View style={styles.segment}>
+          <Chip small label="常规功能" active={!experiments} onPress={() => { setExperiments(false); setSelection(null); }} />
+          <Chip small label="Alpha 实验功能" active={experiments} onPress={() => { setExperiments(true); setSelection(null); }} />
+        </View> : null}
+      </View>
+      <Text style={styles.hint}>使用率 = 有该功能记录的账号数 ÷ 所选期间 {active} 个活跃账号。次数按记录动作统计。</Text>
+      <Text style={styles.hint}>点击功能查看每个账号的次数和使用天数。「暂无记录」也包括当时还没开始记录的功能。</Text>
+      <View style={styles.filterRow}>
+        {keys.map((key) => {
+          const users = usage.get(key);
+          const total = [...(users?.values() ?? [])].reduce((n, row) => n + row.count, 0);
+          return <Chip key={key} small active={activeFeature === key}
+            label={`${labels[key] ?? key} · ${users?.size ? `${total} 次 · ${users.size}/${active} 人（${pct(users.size, active)}）` : "暂无记录"}`}
+            onPress={() => { setSelection(key); setPage(0); setQuery(""); }} />;
+        })}
+      </View>
+      <TextInput style={styles.featureSearch} accessibilityLabel="搜索使用账号" placeholder="按昵称或邮箱搜索"
+        value={query} onChangeText={(value) => { setQuery(value); setPage(0); }} />
+      {activeFeature ? <View style={styles.detailGroup} testID="usage-feature-users">
+        <Text style={styles.detailTitle}>{labels[activeFeature] ?? activeFeature} · 按账号</Text>
+        <Chip small label="查看账号的全部功能" active={false} onPress={() => { setSelection(null); setPage(0); }} />
+        {people.length ? people.slice(current * DETAIL_PAGE_SIZE, (current + 1) * DETAIL_PAGE_SIZE)
+          .map(([user, row]) => <View key={user.id} style={styles.detailGroup}>
+            <Text style={styles.detailTitle}>{user.nickname || user.email} · {row.count} 次 · {row.days} 天</Text>
+            {user.nickname && user.email ? <Text style={styles.hint}>{user.email}</Text> : null}
+            <Text style={styles.detailText}>{featureActionsText(row.actions)}</Text>
+          </View>) : <Text style={styles.hint}>{matches ? "没有匹配的账号。" : "所选期间没有可用的功能记录。"}</Text>}
+        <DetailPager page={current} pages={pages} onPage={setPage} />
+      </View> : matches ? <View style={styles.detailGroup} testID="usage-feature-accounts">
+        {accounts.length ? accounts.slice(current * DETAIL_PAGE_SIZE, (current + 1) * DETAIL_PAGE_SIZE).map((user) => {
+          const rows = keys.flatMap((key) => {
+            const row = usage.get(key)?.get(user);
+            return row ? [{ key, ...row }] : [];
+          }).sort((a, b) => b.count - a.count);
+          return <View key={user.id} style={styles.detailGroup}>
+            <Text style={styles.detailTitle}>{user.nickname || user.email}</Text>
+            {rows.length ? rows.map((row) => <Text style={styles.detailText} key={row.key}>
+              {labels[row.key] ?? row.key} · {row.count} 次 · {row.days} 天 · {featureActionsText(row.actions)}
+            </Text>) : <Text style={styles.hint}>这个账号暂无该组功能记录。</Text>}
+          </View>;
+        }) : <Text style={styles.hint}>没有匹配的账号。</Text>}
+        <DetailPager page={current} pages={pages} onPage={setPage} />
+      </View> : null}
+    </View>
+  );
+}
 
 function hasFeatureActivity(features?: DayCell["features"]): boolean {
   return Object.values(features ?? {}).some((actions) =>
@@ -1637,6 +1743,10 @@ const styles = StyleSheet.create({
   },
   titleRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginBottom: spacing.md },
   sourceBar: { marginBottom: spacing.sm },
+  featureSearch: {
+    color: INK, borderWidth: 1, borderColor: colors.border, borderRadius: radius.sm,
+    paddingHorizontal: spacing.sm, paddingVertical: spacing.xs, marginTop: spacing.xs,
+  },
   title: { fontSize: 18, fontWeight: "800", color: INK },
 
   filterRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, marginBottom: spacing.md },
