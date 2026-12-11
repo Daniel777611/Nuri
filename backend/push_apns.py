@@ -27,6 +27,8 @@ from typing import Any, Literal, Optional
 import httpx
 import jwt
 
+from backend import runtime
+
 APNS_SANDBOX_HOST = "https://api.sandbox.push.apple.com"
 APNS_PRODUCTION_HOST = "https://api.push.apple.com"
 
@@ -36,6 +38,7 @@ _NATIVE_APP_TOPICS = frozenset({
     "com.ordashtech.nuri.nativelab", "com.ordashtech.nuri.beta",
     "com.ordashtech.nuri.earlyaccess",
 })
+_ALPHA0_TOPIC = "com.ordashtech.nuri.alpha0"
 _TOPIC_UNSET = object()
 
 #: Apple rejects a provider token older than an hour. Refreshing at 50 minutes
@@ -68,9 +71,18 @@ def bundle_id() -> str:
 
 
 def is_allowed_topic(topic: object) -> bool:
-    return isinstance(topic, str) and bool(topic) and (
-        topic == bundle_id() or topic in _NATIVE_APP_TOPICS
-    )
+    if not isinstance(topic, str) or not topic:
+        return False
+    if topic == _ALPHA0_TOPIC:
+        # Vercel's Alpha Python runtime can omit the Git ref. In that case
+        # reuse the existing Alpha Preview + Nuri-Testing deployment guard.
+        ref = os.getenv("VERCEL_GIT_COMMIT_REF")
+        return (
+            os.getenv("NURI_ALPHA0_APNS_ENABLED") == "1"
+            and (not ref or runtime.is_alpha_backend())
+            and runtime.alpha_features_available()
+        )
+    return topic == bundle_id() or topic in _NATIVE_APP_TOPICS
 
 
 def configured() -> bool:

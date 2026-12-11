@@ -9,13 +9,14 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import community, main, push_apns, push_service
+from backend import community, main, push_apns, push_service, runtime
 from backend.push_apns import APNsResult
 from backend.tests.test_android_push import FCM_TOKEN, _register
 
 PRODUCTION = "com.ordashtech.nuri.nativelab"
 BETA = "com.ordashtech.nuri.beta"
 EARLY_ACCESS = "com.ordashtech.nuri.earlyaccess"
+ALPHA0 = "com.ordashtech.nuri.alpha0"
 LEGACY = "com.example.existing-primary"
 NOW = datetime(2026, 11, 4, 12, tzinfo=timezone.utc)
 
@@ -28,6 +29,7 @@ def anyio_backend():
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
     monkeypatch.setenv("APNS_BUNDLE_ID", LEGACY)
+    monkeypatch.delenv("NURI_ALPHA0_APNS_ENABLED", raising=False)
 
     def forbidden(*_args, **_kwargs):
         pytest.fail("topic tests must not access a live database or APNs provider")
@@ -43,8 +45,74 @@ def test_only_configured_primary_and_the_three_registered_native_topics_are_allo
     for topic in [None, "", " ", False, 42, {}, [], "com.other.app",
                   BETA + ".debug", BETA.upper(), PRODUCTION + " ",
                   EARLY_ACCESS + ".debug", EARLY_ACCESS.upper(), EARLY_ACCESS + " ",
-                  "com.ordashtech.nuri.preview"]:
+                  "com.ordashtech.nuri.preview", ALPHA0]:
         assert not push_apns.is_allowed_topic(topic)
+
+
+@pytest.fixture
+def alpha0_preview(monkeypatch):
+    monkeypatch.setenv("NURI_ALPHA0_APNS_ENABLED", "1")
+    monkeypatch.setenv("NURI_ALPHA_FEATURES", "1")
+    monkeypatch.setenv("VERCEL_GIT_COMMIT_REF", "Testing-Backend-Alpha")
+    monkeypatch.setenv("VERCEL_ENV", "preview")
+    monkeypatch.setattr(runtime, "SUPABASE_URL", "https://kyxnnrmyzmdutqylsxpw.supabase.co")
+    monkeypatch.setattr(runtime, "SUPABASE_SERVICE_ROLE_KEY", "offline-placeholder")
+
+
+@pytest.mark.parametrize(("ref", "environment", "enabled", "alpha_features", "testing_db", "expected"), [
+    ("Testing-Backend-Alpha", "preview", "1", None, True, True),
+    (None, "production", "1", "1", True, True),
+    ("Testing-Backend-Alpha", "preview", None, "1", True, False),
+    ("Testing-Backend-Alpha", "preview", "0", "1", True, False),
+    ("Testing-Backend-Alpha", "preview", "1", "1", False, False),
+    ("Testing-Backend-Beta", "preview", "1", "1", True, False),
+    ("Testing-Backend-Alpha-preview", "preview", "1", "1", True, False),
+    ("main", "production", "1", "1", True, False),
+    (None, "production", "1", None, True, False),
+])
+def test_alpha0_topic_requires_alpha_preview_opt_in_and_testing_database(
+    monkeypatch, alpha0_preview, ref, environment, enabled, alpha_features, testing_db, expected,
+):
+    for key, value in {
+        "VERCEL_GIT_COMMIT_REF": ref,
+        "VERCEL_ENV": environment,
+        "NURI_ALPHA0_APNS_ENABLED": enabled,
+        "NURI_ALPHA_FEATURES": alpha_features,
+    }.items():
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    if not testing_db:
+        monkeypatch.setattr(runtime, "SUPABASE_URL", "https://wrong-project.supabase.co")
+    assert push_apns.is_allowed_topic(ALPHA0) is expected
+    assert not push_apns.is_allowed_topic(ALPHA0 + ".debug")
+    assert not push_apns.is_allowed_topic(ALPHA0.upper())
+    assert push_apns.bundle_id() == LEGACY
+    assert all(push_apns.is_allowed_topic(topic) for topic in (LEGACY, PRODUCTION, BETA, EARLY_ACCESS))
+
+
+def test_primary_environment_value_cannot_bypass_alpha0_gate(monkeypatch):
+    monkeypatch.setenv("APNS_BUNDLE_ID", ALPHA0)
+    assert not push_apns.is_allowed_topic(ALPHA0)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_real_registration_accepts_exact_alpha0_topic_only_when_enabled(monkeypatch, alpha0_preview, enabled):
+    if not enabled:
+        monkeypatch.delenv("NURI_ALPHA0_APNS_ENABLED")
+    response, recorder = _register(
+        TestClient(main.app), monkeypatch, platform="ios", apns_token="ab" * 32,
+        apns_environment="production", bundle_id=ALPHA0,
+    )
+    if enabled:
+        assert response.status_code == 200
+        record = next(payload for table, operation, payload in recorder.writes
+                      if table == "push_devices" and operation == "upsert")
+        assert record["bundle_id"] == ALPHA0
+    else:
+        assert response.status_code == 422
+        assert not recorder.writes
 
 
 @pytest.mark.parametrize("topic", [LEGACY, PRODUCTION, BETA, EARLY_ACCESS])
@@ -116,6 +184,15 @@ async def test_sender_uses_the_exact_approved_topic_in_each_apns_environment(apn
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("environment", ["production", "sandbox"])
+async def test_alpha0_sender_uses_distinct_topic_without_changing_original(alpha0_preview, apns, environment):
+    assert (await send(topic=BETA, environment=environment)).accepted
+    assert (await send(topic=ALPHA0, environment=environment)).accepted
+    assert (await send(environment=environment)).accepted
+    assert [request["headers"]["apns-topic"] for _, request in apns.requests] == [BETA, ALPHA0, LEGACY]
+
+
+@pytest.mark.anyio
 async def test_only_an_omitted_legacy_sender_argument_uses_the_existing_primary(apns):
     assert (await send()).accepted
     assert apns.requests[0][1]["headers"]["apns-topic"] == LEGACY
@@ -123,7 +200,7 @@ async def test_only_an_omitted_legacy_sender_argument_uses_the_existing_primary(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("topic", [None, "", " ", False, 42, {}, [], "com.other.app", BETA + ".debug",
-                                 EARLY_ACCESS + ".debug", EARLY_ACCESS.upper(), EARLY_ACCESS + " "])
+                                 EARLY_ACCESS + ".debug", EARLY_ACCESS.upper(), EARLY_ACCESS + " ", ALPHA0])
 async def test_invalid_explicit_topic_never_signs_sends_retries_or_retires_a_device(topic):
     # The autouse fixture fails immediately if signing or networking is tried.
     result = await send(topic=topic)
