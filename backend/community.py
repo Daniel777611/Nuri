@@ -34,6 +34,7 @@ import json
 import math
 import os
 import random
+import re
 import time
 import uuid
 from collections import OrderedDict
@@ -1143,6 +1144,20 @@ _BOTTLE_TRANSLATION_FORMAT = {
     },
 }
 _bottle_translation_cache: OrderedDict[tuple[str, str, str, bytes], tuple[float, str | None]] = OrderedDict()
+_REPLY_HAN = re.compile(r"[\u3400-\u9fff\U00020000-\U0002ffff]")
+_REPLY_NON_LATIN_LETTERS = re.compile(r"[\u0400-\u052f\u0590-\u06ff\u0900-\u0dff\u0e00-\u0e7f\u3040-\u30ff\uac00-\ud7af]")
+
+
+def _reply_wrong_script(text: str, target: str) -> bool:
+    """Flag confidently foreign text the provider must not mark translated."""
+    text = re.sub(r"(?:https?://|www\.)\S+", "", text)
+    han = _REPLY_HAN.search(text)
+    if target.startswith("zh-"):
+        return not han and (len(re.findall(r"[A-Za-z]{2,}", text)) >= 4
+                            or len(_REPLY_NON_LATIN_LETTERS.findall(text)) >= 4)
+    return not re.search(r"[A-Za-z]{2,}", text) and (
+        len(_REPLY_HAN.findall(text)) >= 4 or len(_REPLY_NON_LATIN_LETTERS.findall(text)) >= 4
+    )
 
 
 def _ai_dto(row: dict) -> dict:
@@ -1176,15 +1191,22 @@ async def translate_message(uid: str, message_id: str, body: TranslationIn) -> d
     message = await _one("community_messages", lambda q: q.eq("id", message_id))
     if not message:
         raise _not_found("message")
-    conv, _other = await _member_conversation(uid, str(message["conversation_id"]))
+    conv, other = await _member_conversation(uid, str(message["conversation_id"]))
     if message["sender_id"] != uid:
         # Someone else's words go to a provider only with both parents' consent.
-        state = await _ai_state(conv)
-        if not state["purposes"]["translation"]["effective"]:
+        grant = (await _ai_state(conv))["purposes"]["translation"]
+        if not grant["effective"]:
             raise CommunityError("CONSENT_REQUIRED", "Both parents must allow translation in this conversation")
-        effective_from = state["purposes"]["translation"]["effective_from_seq"] or 0
+        effective_from = grant["effective_from_seq"] or 0
         if int(message["seq"]) <= int(effective_from):
-            raise CommunityError("CONSENT_REQUIRED", "This message predates the consent")
+            allowed = False
+            if message["sender_id"] == other and runtime.alpha_features_available():
+                from backend.alpha_community_bot_tester import bot_history_allowed
+
+                req = await _one("community_ai_consent_requests", lambda q: q.eq("id", grant["request_id"]))
+                allowed = bool(req and await bot_history_allowed(uid, other, await _consent_dto(uid, req)))
+            if not allowed:
+                raise CommunityError("CONSENT_REQUIRED", "This message predates the consent")
     fp = _fingerprint({"message_id": message_id, "target": body.target_language})
     existing = await _one("community_ai_requests", lambda q: q.eq("user_id", uid)
                           .eq("kind", "translation").eq("client_request_id", body.client_request_id))
@@ -1898,16 +1920,24 @@ async def translate_bottle_replies(uid: str, question_id: str, request: BottleRe
         raise CommunityError("STORAGE_OR_SERVICE_UNAVAILABLE", "Reply translation is temporarily unavailable") from exc
 
     cache_until = time.monotonic() + REPLY_TRANSLATION_CACHE_TTL_S
+    retryable_item_ids = []
     for (key, source), text in zip(pending.items(), texts, strict=True):
         translated = text.strip() if text is not None else None
-        if translated == source:
+        if translated == source.strip():
             translated = None
+        if (translated and _reply_wrong_script(translated, target)) or (
+            not translated and _reply_wrong_script(source, target)
+        ):
+            retryable_item_ids.append(key[1])
+            continue
         _bottle_translation_cache[key] = (cache_until, translated)
         _bottle_translation_cache.move_to_end(key)
         if translated:
             translations[key[1]] = translated
     while len(_bottle_translation_cache) > REPLY_TRANSLATION_CACHE_MAX:
         _bottle_translation_cache.popitem(last=False)
+    if retryable_item_ids:
+        result["retryable_item_ids"] = retryable_item_ids
     return result
 
 
@@ -2683,6 +2713,10 @@ async def ai_activity(uid: str, conversation_id: str) -> dict:
               "notice_version": AI_NOTICE_VERSION}
     if not runtime.alpha_features_available():
         return result
+    from backend.alpha_community_bot_tester import bot_history_allowed
+
+    if await bot_history_allowed(uid, other, requests["translation"]):
+        result["purposes"]["translation"]["bot_history_allowed"] = True
     result["notes_offer_eligible"] = False
     if requests["conversation_notes"] is not None:
         return result
@@ -3383,10 +3417,13 @@ def build_router(req_uid: Callable) -> APIRouter:
     @r.post("/conversations/{conversation_id}/ai-consent-requests")
     async def _p25(conversation_id: str, body: ConsentRequestIn, uid: str = U):
         result = await request_ai_consent(uid, conversation_id, body)
-        if body.purpose == "translation" and runtime.alpha_features_available():
-            from backend.alpha_community_bot_tester import allow_bot_translation
+        if runtime.alpha_features_available():
+            from backend.alpha_community_bot_tester import allow_bot_requests
 
-            return await allow_bot_translation(uid, conversation_id, result)
+            if await allow_bot_requests(uid, conversation_id, [result["request"]]):
+                req = await _one("community_ai_consent_requests",
+                                 lambda q: q.eq("id", result["request"]["request_id"]))
+                result["request"] = await _consent_dto(uid, req)
         return result
 
     @r.put("/ai-consent-requests/{request_id}/my-decision")
@@ -3399,7 +3436,15 @@ def build_router(req_uid: Callable) -> APIRouter:
         return await revoke_ai(uid, conversation_id, purpose)
 
     @r.get("/conversations/{conversation_id}/ai-participation")
-    async def _p28(conversation_id: str, uid: str = U): return await ai_activity(uid, conversation_id)
+    async def _p28(conversation_id: str, response: Response, uid: str = U):
+        response.headers["Cache-Control"] = "private, no-store"
+        result = await ai_activity(uid, conversation_id)
+        if runtime.alpha_features_available():
+            from backend.alpha_community_bot_tester import allow_bot_requests
+
+            if await allow_bot_requests(uid, conversation_id, result["requests"].values()):
+                return await ai_activity(uid, conversation_id)
+        return result
 
     @r.post("/messages/{message_id}/translations")
     async def _p29(message_id: str, body: TranslationIn, uid: str = U):

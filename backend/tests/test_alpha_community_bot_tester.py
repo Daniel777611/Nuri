@@ -50,19 +50,49 @@ def test_invite_synthetic_parent_and_translate_after_tester_consent(monkeypatch)
     assert replay.status_code == 200
     assert len(db.rows("community_messages")) == 1
 
+    # A request left pending by the previous server resolves on opening the
+    # chat, even with scheduled bot activity paused.
+    db.rows("alpha_community_bot_scheduler")[0]["enabled"] = False
+    bot_account = next(row for row in db.rows("users") if row["id"] == bot)
+    bot_account["hashed_password"] = "not-a-verified-app-account"
+    consent_path = f"/conversations/{chat_id}/ai-consent-requests"
+    participation = f"{community.PREFIX}/conversations/{chat_id}/ai-participation"
+    notes = post(consent_path, {
+        "purpose": "conversation_notes", "notice_version": community.AI_NOTICE_VERSION,
+        "client_request_id": "allow-notes-test",
+    })
+    assert notes.status_code == 200 and notes.json()["request"]["state"] == "pending"
+    assert client.get(participation, headers=headers).json()["effective"] is False
+
+    bot_account["hashed_password"] = PASSWORD_DISABLED
+    state = client.get(participation, headers=headers)
+    assert state.headers["Cache-Control"] == "private, no-store"
+    assert state.json()["requests"]["conversation_notes"]["state"] == "effective"
+    assert state.json()["requests"]["translation"] is None
+
     translate = f"/messages/{original['id']}/translations"
     body = {"target_language": "zh-CN", "ai_consent_version": community.NURI_AI_CONSENT_VERSION,
             "client_request_id": "translate-synthetic-he-test"}
     assert post(translate, body).status_code == 403
     assert calls == []
 
-    consent = post(f"/conversations/{chat_id}/ai-consent-requests", {
+    consent = post(consent_path, {
         "purpose": "translation", "notice_version": community.AI_NOTICE_VERSION,
         "client_request_id": "allow-translation-test",
     })
     assert consent.status_code == 200, consent.text
+    assert consent.json()["created"] is True
     assert consent.json()["request"]["effective"] is True
     assert consent.json()["request"]["initiated_by"] == "me"
+
+    # A legacy cutoff can include the bot's opening message only while the
+    # explicit translation grant and verified peer are current.
+    grant = next(row for row in db.rows("community_ai_consent_requests") if row["purpose"] == "translation")
+    grant["effective_from_seq"] = original["seq"]
+    assert client.get(participation, headers=headers).json()["purposes"]["translation"]["bot_history_allowed"]
+    bot_account["hashed_password"] = "not-a-verified-app-account"
+    assert post(translate, body).status_code == 403
+    bot_account["hashed_password"] = PASSWORD_DISABLED
 
     translated = post(translate, body)
     assert translated.status_code == 200, translated.text
@@ -71,7 +101,8 @@ def test_invite_synthetic_parent_and_translate_after_tester_consent(monkeypatch)
     assert data["translation"]["target_language"] == "zh-CN"
     assert len(calls) == 1
 
-    revoked = client.delete(f"{community.PREFIX}/conversations/{chat_id}/ai-participation",
-                            headers=headers, params={"purpose": "translation"})
+    revoked = client.delete(participation, headers=headers, params={"purpose": "translation"})
     assert revoked.status_code == 200
     assert post(translate, body).status_code == 403
+    assert client.get(participation, headers=headers).json()["effective"] is False
+    assert len(db.rows("community_ai_consent_decisions")) == 4

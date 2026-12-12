@@ -705,6 +705,33 @@ def test_translate_bottle_comment_scopes_and_retries_provider_error(env, bottle_
     assert calls == [[spanish], [spanish], [french]]
 
 
+def test_translate_bottle_retries_untranslated_foreign_reply_without_discarding_success(
+    bottle_translation, monkeypatch,
+):
+    bottle = bottle_translation
+    english = "We prepared a few portions ahead."
+    hebrew = "אנחנו מכינים מראש כמה מנות."
+    ben = bottle.reply("u_ben", english)
+    cat = bottle.reply("u_cat", hebrew)
+    calls = []
+
+    async def complete(_site, _uid, _system, text, **_options):
+        texts = json.loads(text)
+        calls.append(texts)
+        return json.dumps({"texts": [
+            (None if entry == english and len(calls) == 1 else "我们提前准备了几份。") for entry in texts
+        ]})
+
+    monkeypatch.setattr(community, "_complete", complete)
+    partial = ok(bottle.translate("u_ann", [ben, cat]))
+    assert partial["translations"] == {cat: "我们提前准备了几份。"}
+    assert partial["retryable_item_ids"] == [ben]
+    assert ok(bottle.translate("u_ann", [ben, cat]))["translations"] == {
+        ben: "我们提前准备了几份。", cat: "我们提前准备了几份。",
+    }
+    assert calls[-1] == [english]
+
+
 # ── P15–P19 Relationships ────────────────────────────────────────────────────
 
 def test_invitations_pending_accept_decline_and_crossing(env):

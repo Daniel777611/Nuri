@@ -5,6 +5,7 @@ import hmac
 import json
 import logging
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 import anyio
@@ -451,10 +452,19 @@ async def authorize_scheduler(authorization: str | None):
     return state
 
 
-async def verified_personas():
-    personas = {bot_user_id(parent["slug"]): parent for parent in load_personas()}
-    accounts = await community._select("users", lambda q: q.in_("id", list(personas))
-                                       .eq("hashed_password", PASSWORD_DISABLED).eq("is_internal", True))
+@lru_cache(maxsize=1)
+def registered_personas():
+    return {bot_user_id(parent["slug"]): parent for parent in load_personas()}
+
+
+async def verified_personas(only_user_id=None):
+    personas = registered_personas()
+    if only_user_id is not None and only_user_id not in personas:
+        return {}
+    ids = [only_user_id] if only_user_id is not None else list(personas)
+    accounts = await community._select("users", lambda q: q.in_("id", ids)
+                                       .eq("hashed_password", PASSWORD_DISABLED).eq("is_internal", True),
+                                       fields="id,email")
     return {row["id"]: personas[row["id"]] for row in accounts
             if row.get("email") == bot_email(personas[row["id"]]["slug"])}
 
