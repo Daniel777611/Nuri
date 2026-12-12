@@ -65,9 +65,9 @@ def _admit(account: bytes, now: float) -> None:
         _starts.popitem(last=False)
 
 
-async def _generate(key: bytes, account: bytes, text: str, uid: str, locale: str) -> bytes:
+async def _generate(key: bytes, account: bytes, text: str, uid: str, locale: str, voice: reply_speech.Voice) -> bytes:
     try:
-        audio = await reply_speech.synthesize_narration(text, uid, locale)
+        audio = await reply_speech.synthesize_narration(text, uid, locale, voice)
         _cache_result(key, audio)
         return audio
     finally:
@@ -84,9 +84,9 @@ def _observe(task: asyncio.Task[bytes]) -> None:
         task.exception()
 
 
-async def render_part(text: str, uid: str, locale: str) -> bytes:
+async def render_part(text: str, uid: str, locale: str, voice: reply_speech.Voice = reply_speech.VOICE) -> bytes:
     account = hmac.digest(runtime.JWT_SECRET.encode(), uid.encode(), "sha256")
-    key_input = "\0".join((reply_speech.MODEL, reply_speech.VOICE,
+    key_input = "\0".join((reply_speech.MODEL, voice,
                            reply_speech.NARRATION_STYLE_VERSION, locale, text))
     key = hashlib.sha256(account + key_input.encode()).digest()
     now = monotonic()
@@ -96,6 +96,6 @@ async def render_part(text: str, uid: str, locale: str) -> bytes:
     if task is None:
         _admit(account, now)
         _active[account] += 1
-        task = _pending[key] = asyncio.create_task(_generate(key, account, text, uid, locale))
+        task = _pending[key] = asyncio.create_task(_generate(key, account, text, uid, locale, voice))
         task.add_done_callback(_observe)
     return await asyncio.shield(task)

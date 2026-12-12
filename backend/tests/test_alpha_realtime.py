@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 from fastapi import FastAPI, Header, HTTPException
 import httpx
+import pytest
 
 from backend import alpha_realtime as voice
 from backend.nuri_core import Directive
@@ -66,7 +67,8 @@ def test_non_alpha_and_unsigned_requests_never_reach_provider(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_authenticated_create_and_owner_bound_hangup(monkeypatch):
+@pytest.mark.parametrize("selection,expected", [(None, "marin"), ("echo", "echo")])
+def test_authenticated_create_and_owner_bound_hangup(monkeypatch, selection, expected):
     requests = []
 
     def provider(request):
@@ -79,7 +81,7 @@ def test_authenticated_create_and_owner_bound_hangup(monkeypatch):
         assert request.url.path == "/v1/realtime/calls"
         body = request.content.decode()
         assert 'name="sdp"' in body and _AUDIO_OFFER in body and 'name="session"' in body
-        assert '"model": "gpt-realtime-2.1"' in body and '"voice": "marin"' in body
+        assert '"model": "gpt-realtime-2.1"' in body and f'"voice": "{expected}"' in body
         assert '"interrupt_response": true' in body and '"create_response": true' in body
         assert request.headers["openai-safety-identifier"] != "owner"
         return httpx.Response(201, text=_AUDIO_ANSWER, headers={"Location": "/v1/realtime/calls/rtc_protocol_test"})
@@ -93,7 +95,10 @@ def test_authenticated_create_and_owner_bound_hangup(monkeypatch):
             assert f"'sha256-{csp_value}'" in web_view.headers["content-security-policy"]
             assert "protocol-test-only" not in web_view.text and "start();" not in web_view.text
 
-            response = await client.post(_CALL, json={"locale": "zh-TW", "sdp": _AUDIO_OFFER},
+            offer = {"locale": "zh-TW", "sdp": _AUDIO_OFFER}
+            if selection:
+                offer["voice"] = selection
+            response = await client.post(_CALL, json=offer,
                                          headers={"x-fake-account": "owner"})
             assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
             assert "protocol-test-only" not in response.text and response.json()["sdp"] == _AUDIO_ANSWER

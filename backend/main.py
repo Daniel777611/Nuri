@@ -353,6 +353,7 @@ async def _http_error(_request: Request, exc: HTTPException):
 
 _CHAT_TURN_PATH = re.compile(r"/api/chat/sessions/[^/]+/messages(?:/stream)?$")
 _PUSH_NARRATION_PATH = "/api/push/narration"
+_VOICE_PREVIEW_PATH = "/api/voice/preview"
 
 
 @app.exception_handler(RequestValidationError)
@@ -422,7 +423,7 @@ async def _protect_personalized_feed_cache(request: Request, call_next):
         re.search(r"/feed/[^/]+/(?:detail|research)$", path)
     )
     is_private_chat = path.startswith("/api/chat/")
-    if is_private_feed or is_private_chat or is_narration:
+    if is_private_feed or is_private_chat or is_narration or path == _VOICE_PREVIEW_PATH:
         response.headers["Cache-Control"] = "private, no-store"
         response.headers["Vary"] = "Authorization"
     return response
@@ -5286,6 +5287,7 @@ async def _load_finished_ai_reply(sb, session_id: str, message_id: str) -> dict:
 
 @api.post("/chat/sessions/{session_id}/messages/{message_id}/audio")
 async def read_chat_reply(session_id: str, message_id: str, part: int = Query(0, ge=0, le=120),
+                          voice: reply_speech.Voice = reply_speech.VOICE,
                           uid: str = Depends(_req_uid)):
     if not runtime.alpha_features_available():
         raise HTTPException(404, "Reply audio is unavailable")
@@ -5296,14 +5298,14 @@ async def read_chat_reply(session_id: str, message_id: str, part: int = Query(0,
     if part >= len(pieces) or len(pieces) > 121:
         raise HTTPException(404, "Reply audio part is unavailable")
     try:
-        audio = await reply_speech.synthesize_reply(pieces[part], uid)
+        audio = await reply_speech.synthesize_reply(pieces[part], uid, voice)
     except reply_speech.SpeechBusy:
         raise HTTPException(429, "Reply audio is busy. Try again shortly.") from None
     except reply_speech.SpeechUnavailable:
         raise HTTPException(503, "Reply audio is temporarily unavailable") from None
     return JSONResponse(
         {"audio_base64": b64encode(audio).decode("ascii"), "mime_type": "audio/wav",
-         "voice": reply_speech.VOICE, "has_more": part + 1 < len(pieces)},
+         "voice": voice, "has_more": part + 1 < len(pieces)},
         headers={"Cache-Control": "private, no-store"},
     )
 
@@ -7186,32 +7188,59 @@ async def list_notifications(uid: str = Depends(_req_uid), limit: int = 30):
     } for row in rows]}
 
 
-class PushNarrationRequest(BaseModel):
-    text: str = Field(min_length=1, max_length=push_narration.MAX_TEXT_CHARS)
+class VoicePreviewRequest(BaseModel):
     locale: Literal["en", "zh-CN", "zh-TW"]
-    part: int = Field(ge=0, lt=push_narration.MAX_PARTS)
     ai_consent_version: str = Field(max_length=64)
+    voice: reply_speech.Voice = reply_speech.VOICE
+
+
+class PushNarrationRequest(VoicePreviewRequest):
+    text: str = Field(min_length=1, max_length=push_narration.MAX_TEXT_CHARS)
+    part: int = Field(ge=0, lt=push_narration.MAX_PARTS)
+
+
+_VOICE_PREVIEW_TEXT = {
+    "en": "Hi, I’m Nuri. Let's take a moment to slow down. When you're ready, we can begin.",
+    "zh-CN": "你好，我是 Nuri。先慢慢呼吸一下。等你准备好了，我们就开始。",
+    "zh-TW": "你好，我是 Nuri。先慢慢呼吸一下。等你準備好了，我們就開始。",
+}
+
+
+def _require_voice_consent(version: str) -> None:
+    if not runtime.alpha_features_available():
+        raise HTTPException(404, "Narration is unavailable")
+    if version != community.NURI_AI_CONSENT_VERSION:
+        raise HTTPException(403, "Current AI consent is required")
+
+
+async def _render_voice_piece(text: str, uid: str, body: VoicePreviewRequest) -> bytes:
+    try:
+        return await push_narration.render_part(text, uid, body.locale, body.voice)
+    except reply_speech.SpeechBusy:
+        raise HTTPException(429, "Narration is busy. Try again shortly.", headers={"Retry-After": "2"}) from None
+    except reply_speech.SpeechUnavailable:
+        raise HTTPException(503, "Narration is temporarily unavailable") from None
+
+
+@api.post("/voice/preview")
+async def preview_voice(body: VoicePreviewRequest, uid: str = Depends(_req_uid)):
+    _require_voice_consent(body.ai_consent_version)
+    audio = await _render_voice_piece(_VOICE_PREVIEW_TEXT[body.locale], uid, body)
+    return Response(audio, media_type="audio/wav", headers={"X-Nuri-Voice": body.voice})
 
 
 @api.post("/push/narration")
 async def read_push_narration(body: PushNarrationRequest, uid: str = Depends(_req_uid)):
-    if not runtime.alpha_features_available():
-        raise HTTPException(404, "Narration is unavailable")
-    if body.ai_consent_version != community.NURI_AI_CONSENT_VERSION:
-        raise HTTPException(403, "Current AI consent is required")
+    _require_voice_consent(body.ai_consent_version)
     parts = reply_speech.reply_parts(body.text)
     if not parts or len(parts) > push_narration.MAX_PARTS:
         raise HTTPException(422, "Narration text is empty or too long")
     if body.part >= len(parts):
         raise HTTPException(404, "Narration part is unavailable")
 
-    try:
-        audio = await push_narration.render_part(parts[body.part], uid, body.locale)
-    except reply_speech.SpeechBusy:
-        raise HTTPException(429, "Narration is busy. Try again shortly.", headers={"Retry-After": "2"}) from None
-    except reply_speech.SpeechUnavailable:
-        raise HTTPException(503, "Narration is temporarily unavailable") from None
+    audio = await _render_voice_piece(parts[body.part], uid, body)
     return Response(audio, media_type="audio/wav", headers={
+        "X-Nuri-Voice": body.voice,
         "X-Nuri-Narration-Part-Count": str(len(parts)),
         "X-Nuri-Narration-Has-More": str(body.part + 1 < len(parts)).lower(),
         "Cache-Control": "private, no-store",

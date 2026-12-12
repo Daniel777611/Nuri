@@ -47,9 +47,10 @@ def test_narration_that_alters_a_numeric_range_is_never_played():
 def test_podcast_voice_configures_locale_and_keeps_passage_separate():
     passage = "圖書館活動在上午 10:30。別忘了帶水。"
     socket = RealtimeConnection(passage)
-    asyncio.run(reply_speech._read_events(socket, passage, locale="zh-TW"))
+    asyncio.run(reply_speech._read_events(socket, passage, locale="zh-TW", voice="cedar"))
     session, request = socket.sent
     assert session["session"]["audio"]["output"]["speed"] == 0.95
+    assert session["session"]["audio"]["output"]["voice"] == "cedar"
     assert "Traditional Chinese" in session["session"]["instructions"]
     assert passage not in session["session"]["instructions"]
     assert request["response"]["input"][0]["content"][0]["text"] == passage
@@ -73,8 +74,8 @@ def test_narration_route_returns_all_parts_and_does_not_echo_large_text(monkeypa
     monkeypatch.setattr(main.runtime, "alpha_features_available", lambda: True)
     seen = []
 
-    async def audio(part, uid, locale):
-        seen.append((part, uid, locale))
+    async def audio(part, uid, locale, voice):
+        seen.append((part, uid, locale, voice))
         return b"wav"
 
     monkeypatch.setattr(push_narration, "render_part", audio)
@@ -84,24 +85,28 @@ def test_narration_route_returns_all_parts_and_does_not_echo_large_text(monkeypa
     first = client.post("/api/push/narration", json=body)
     assert first.status_code == 200
     assert first.headers["content-type"] == "audio/wav"
+    assert first.headers["x-nuri-voice"] == "marin"
     assert first.headers["x-nuri-narration-part-count"] == "2"
     assert first.headers["x-nuri-narration-has-more"] == "true"
-    last = client.post("/api/push/narration", json={**body, "part": 1})
+    last = client.post("/api/push/narration", json={**body, "part": 1, "voice": "coral"})
     assert last.headers["x-nuri-narration-has-more"] == "false"
-    assert " ".join(part for part, _, _ in seen).split() == text.split()
-    assert {(uid, locale) for _, uid, locale in seen} == {("parent-test", "en")}
+    assert last.headers["x-nuri-voice"] == "coral"
+    assert " ".join(part for part, _, _, _ in seen).split() == text.split()
+    assert {(uid, locale, voice) for _, uid, locale, voice in seen} == {
+        ("parent-test", "en", "marin"), ("parent-test", "en", "coral"),
+    }
     too_long = client.post("/api/push/narration", json={**body, "text": "private " * 5000})
     assert too_long.status_code == 422
     assert "private private private" not in too_long.text
 
 
-def test_narration_coalesces_in_flight_per_account_and_caches_audio(monkeypatch):
+def test_narration_cache_separates_accounts_and_voices(monkeypatch):
     rendered = []
 
-    async def provider(text, uid, locale):
+    async def provider(text, uid, locale, voice):
         await asyncio.sleep(0)
-        rendered.append((text, uid, locale))
-        return b"wav-" + uid.encode()
+        rendered.append((uid, voice))
+        return f"wav-{uid}-{voice}".encode()
 
     monkeypatch.setattr(reply_speech, "synthesize_narration", provider)
 
@@ -113,6 +118,32 @@ def test_narration_coalesces_in_flight_per_account_and_caches_audio(monkeypatch)
         )
         assert first == repeated == await push_narration.render_part("Test coalesced.", "cache-a", "en")
         assert first != other
+        echo = await push_narration.render_part("Test coalesced.", "cache-a", "en", "echo")
+        assert echo != first
+        assert echo == await push_narration.render_part("Test coalesced.", "cache-a", "en", "echo")
 
     asyncio.run(operation())
-    assert [uid for _, uid, _ in rendered] == ["cache-a", "cache-b"]
+    assert rendered == [("cache-a", "marin"), ("cache-b", "marin"), ("cache-a", "echo")]
+
+
+def test_voice_preview_is_gated_and_only_renders_the_fixed_sample(monkeypatch):
+    monkeypatch.setattr(main.runtime, "alpha_features_available", lambda: True)
+    calls = []
+
+    async def audio(text, uid, locale, voice):
+        calls.append((text, uid, locale, voice))
+        return b"preview"
+
+    monkeypatch.setattr(push_narration, "render_part", audio)
+    client = TestClient(main.app)
+    endpoint = "/api/voice/preview"
+    body = {"voice": "echo", "locale": "zh-TW", "ai_consent_version": main.community.NURI_AI_CONSENT_VERSION}
+    assert client.post(endpoint, json=body).status_code == 401
+    monkeypatch.setitem(main.app.dependency_overrides, main._req_uid, lambda: "preview-test")
+    assert client.post(endpoint, json={**body, "ai_consent_version": "old"}).status_code == 403
+    assert client.post(endpoint, json={**body, "voice": "custom"}).status_code == 422
+    response = client.post(endpoint, json={**body, "text": "Do not render supplied text"})
+    assert response.status_code == 200 and response.content == b"preview"
+    assert response.headers["x-nuri-voice"] == "echo"
+    assert response.headers["cache-control"] == "private, no-store"
+    assert calls == [(main._VOICE_PREVIEW_TEXT["zh-TW"], "preview-test", "zh-TW", "echo")]

@@ -23,7 +23,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 import httpx
 from pydantic import BaseModel, Field, StrictBool, field_validator
 
-from backend import alpha_usage, alpha_voice_context, alpha_voice_transcript, quota, runtime
+from backend import alpha_usage, alpha_voice_context, alpha_voice_transcript, quota, reply_speech, runtime
 from backend.nuri_core import CorePorts, dialogue
 from backend.nuri_core.dialogue_reply import NURI_PERSONA, get_style_rules_ctx
 
@@ -444,6 +444,7 @@ _HTML_HEADERS = {
 class _Offer(BaseModel):
     sdp: str = Field(min_length=20, max_length=_MAX_SDP)
     locale: Literal["en", "zh-CN", "zh-TW"]
+    voice: reply_speech.Voice = reply_speech.VOICE
     session_id: UUID | None = None
     share_context: StrictBool = False
     share_profile: StrictBool = False
@@ -502,7 +503,7 @@ def _call_id(location: str | None) -> str | None:
 
 def _session(
     locale: str, context: str, *, save_transcript: bool,
-    manual_turns: bool = False, style: str = "",
+    manual_turns: bool = False, style: str = "", voice: reply_speech.Voice = reply_speech.VOICE,
 ) -> dict:
     language = {"zh-CN": "简体中文", "zh-TW": "繁體中文", "en": "English"}[locale]
     model = os.getenv("OPENAI_REALTIME_MODEL", "gpt-realtime-2.1").strip()
@@ -534,6 +535,7 @@ def _session(
         "to contact their local emergency services promptly. "
         "Avoid soliciting a child's name, address, identity or other unnecessary details."
     )
+    instructions += "\n\nDelivery: " + reply_speech.VOICE_DELIVERY[voice]
     if context:
         instructions += (
             "\n\nThese are the family's confirmed account profile, any allowed memories and prior conversation. "
@@ -563,7 +565,7 @@ def _session(
                 "noise_reduction": {"type": "near_field"},
                 "turn_detection": turn_detection,
             },
-            "output": {"voice": "marin"},
+            "output": {"voice": voice},
         },
     }
     if save_transcript:
@@ -662,7 +664,7 @@ async def _exchange(uid: str, offer: _Offer, sb, load_owned_session) -> dict:
         )
         config = _session(
             offer.locale, context, save_transcript=offer.save_transcript,
-            manual_turns=offer.manual_turns, style=style,
+            manual_turns=offer.manual_turns, style=style, voice=offer.voice,
         )
         async with _provider_client(12) as client:
             response = await client.post(
