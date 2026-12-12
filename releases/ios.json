@@ -25,10 +25,10 @@
       "appId": "6846124832",
       "bundleId": "com.ordashtech.nuri.alpha0",
       "version": "0.1.0",
-      "build": "5",
+      "build": "6",
       "minimumOSVersion": "15.1",
-      "publishedAt": "2026-12-12T01:12:40.078Z",
-      "expiresAt": "2027-03-12T01:11:06.000Z",
+      "publishedAt": "2026-12-12T02:18:58.862Z",
+      "expiresAt": "2027-03-12T02:17:19.000Z",
       "installable": true
     }
   }
