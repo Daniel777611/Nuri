@@ -58,7 +58,7 @@ from backend.nuri_core import family_store as core_family_store
 from backend.nuri_core import audio_input as core_audio_input
 from backend.nuri_core import image_input as core_image_input
 from backend import apple_auth, google_auth
-from backend import alpha_chat_media, alpha_nearby_events, alpha_realtime, alpha_usage, community, reply_speech
+from backend import alpha_chat_media, alpha_nearby_events, alpha_realtime, alpha_usage, community, push_narration, reply_speech
 from backend import product_recommendations
 from backend.product_comparison import ProductLookup, lookup_product_comparison, product_lookup_reply
 from backend.display_name import CHINESE_NAME_TOO_LONG, exceeds_chinese_name_limit, generated_display_name
@@ -352,6 +352,7 @@ async def _http_error(_request: Request, exc: HTTPException):
 
 
 _CHAT_TURN_PATH = re.compile(r"/api/chat/sessions/[^/]+/messages(?:/stream)?$")
+_PUSH_NARRATION_PATH = "/api/push/narration"
 
 
 @app.exception_handler(RequestValidationError)
@@ -363,7 +364,7 @@ async def _validation_error(_request: Request, exc: RequestValidationError):
     """
     errors = exc.errors()
     path = _request.url.path
-    if path == "/api/auth/account" or path.startswith("/api/auth/apple") or _CHAT_TURN_PATH.fullmatch(path):
+    if path in ("/api/auth/account", _PUSH_NARRATION_PATH) or path.startswith("/api/auth/apple") or _CHAT_TURN_PATH.fullmatch(path):
         # Pydantic includes rejected values by default, including passwords and
         # private chat content.
         errors = [{key: value for key, value in error.items() if key not in {"input", "ctx"}}
@@ -396,17 +397,17 @@ async def _correlate_llm_calls(request: Request, call_next):
 
 @app.middleware("http")
 async def _protect_personalized_feed_cache(request: Request, call_next):
-    # A decoded image is capped at 2.5 MB. Base64 plus the surrounding JSON
-    # must remain below the serverless request ceiling and must not be allowed
-    # to consume an unbounded local worker before Pydantic can validate it.
-    if request.method == "POST" and _CHAT_TURN_PATH.fullmatch(request.url.path):
+    # Bound image and article request envelopes before Pydantic validation.
+    # Escaped Unicode can take up to 12 bytes per code point in article JSON.
+    is_narration = request.url.path == _PUSH_NARRATION_PATH
+    if request.method == "POST" and (_CHAT_TURN_PATH.fullmatch(request.url.path) or is_narration):
         raw_length = request.headers.get("content-length")
         if raw_length:
             try:
-                if int(raw_length) > 3_700_000:
+                if int(raw_length) > (320_000 if is_narration else 3_700_000):
                     return JSONResponse(
                         status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                        content={"detail": "Chat image request is too large"},
+                        content={"detail": "Narration request is too large" if is_narration else "Chat image request is too large"},
                     )
             except ValueError:
                 return JSONResponse(
@@ -421,7 +422,7 @@ async def _protect_personalized_feed_cache(request: Request, call_next):
         re.search(r"/feed/[^/]+/(?:detail|research)$", path)
     )
     is_private_chat = path.startswith("/api/chat/")
-    if is_private_feed or is_private_chat:
+    if is_private_feed or is_private_chat or is_narration:
         response.headers["Cache-Control"] = "private, no-store"
         response.headers["Vary"] = "Authorization"
     return response
@@ -7183,6 +7184,39 @@ async def list_notifications(uid: str = Depends(_req_uid), limit: int = 30):
         "body": row["body"],
         "sent_at": row["scheduled_at"],
     } for row in rows]}
+
+
+class PushNarrationRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=push_narration.MAX_TEXT_CHARS)
+    locale: Literal["en", "zh-CN", "zh-TW"]
+    part: int = Field(ge=0, lt=push_narration.MAX_PARTS)
+    ai_consent_version: str = Field(max_length=64)
+
+
+@api.post("/push/narration")
+async def read_push_narration(body: PushNarrationRequest, uid: str = Depends(_req_uid)):
+    if not runtime.alpha_features_available():
+        raise HTTPException(404, "Narration is unavailable")
+    if body.ai_consent_version != community.NURI_AI_CONSENT_VERSION:
+        raise HTTPException(403, "Current AI consent is required")
+    parts = reply_speech.reply_parts(body.text)
+    if not parts or len(parts) > push_narration.MAX_PARTS:
+        raise HTTPException(422, "Narration text is empty or too long")
+    if body.part >= len(parts):
+        raise HTTPException(404, "Narration part is unavailable")
+
+    try:
+        audio = await push_narration.render_part(parts[body.part], uid, body.locale)
+    except reply_speech.SpeechBusy:
+        raise HTTPException(429, "Narration is busy. Try again shortly.", headers={"Retry-After": "2"}) from None
+    except reply_speech.SpeechUnavailable:
+        raise HTTPException(503, "Narration is temporarily unavailable") from None
+    return Response(audio, media_type="audio/wav", headers={
+        "X-Nuri-Narration-Part-Count": str(len(parts)),
+        "X-Nuri-Narration-Has-More": str(body.part + 1 < len(parts)).lower(),
+        "Cache-Control": "private, no-store",
+        "Vary": "Authorization",
+    })
 
 
 @api.get("/notifications/{notification_id}")
