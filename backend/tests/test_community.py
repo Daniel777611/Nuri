@@ -615,6 +615,42 @@ def bottle_translation(env, monkeypatch):
     return SimpleNamespace(question_id=question_id, reply=reply, translate=translate)
 
 
+@pytest.mark.parametrize("site", ["community.translate", "community.translate_bottle_replies"])
+def test_alpha_translation_uses_dedicated_model_and_tracks_actual_usage(site, monkeypatch):
+    import asyncio
+    calls, logs = [], []
+
+    async def create(**options):
+        calls.append(options)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="译文"))])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(runtime, "aoai", client)
+    monkeypatch.setattr(runtime, "alpha_features_available", lambda: True)
+    monkeypatch.setattr(community, "AI_MODEL", "gpt-5-mini")
+    monkeypatch.setattr(community, "TRANSLATION_MODEL", "gpt-5.4-mini")
+    monkeypatch.setattr(community.llm_usage, "record", lambda s, m, **kw: logs.append((s, m)))
+    options = {"response_format": community._BOTTLE_TRANSLATION_FORMAT} if "bottle" in site else {}
+
+    def run(name):
+        return asyncio.run(community._complete(name, "test", "Translate", "hello", **options))
+
+    assert run(site) == "译文"
+    assert calls[-1]["model"] == "gpt-5.4-mini" and calls[-1]["store"] is False
+    assert "reasoning_effort" not in calls[-1]
+    assert calls[-1].get("response_format") == options.get("response_format")
+    assert logs[-1] == (site, "gpt-5.4-mini")
+    run("community.polish")
+    assert calls[-1]["model"] == "gpt-5-mini"
+    monkeypatch.setattr(community, "TRANSLATION_MODEL", "gpt-5-mini")
+    run(site)
+    assert calls[-1]["reasoning_effort"] == "minimal"
+    monkeypatch.setattr(community, "TRANSLATION_MODEL", "gpt-5.4-mini")
+    monkeypatch.setattr(runtime, "alpha_features_available", lambda: False)
+    run(site)
+    assert calls[-1]["model"] == "gpt-5-mini"
+
+
 def test_translate_bottle_replies_uses_reader_target_keeps_original_and_checks_visibility(
     env, bottle_translation, monkeypatch,
 ):
@@ -628,7 +664,6 @@ def test_translate_bottle_replies_uses_reader_target_keeps_original_and_checks_v
     async def complete(site, uid, system, text, **options):
         assert site == "community.translate_bottle_replies"
         assert options["response_format"]["type"] == "json_schema"
-        assert options["reasoning_effort"] == "minimal"
         assert options["store"] is False
         texts = json.loads(text)
         calls.append((uid, texts))

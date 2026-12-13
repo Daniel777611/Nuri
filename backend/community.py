@@ -86,6 +86,9 @@ MEDIA_BUCKET = os.getenv("COMMUNITY_MEDIA_BUCKET", "community-media")
 MEDIA_MAX_BYTES = 2_500_000  # the existing NURI single-image ceiling
 MEDIA_MIMES = {"image/jpeg": "jpeg", "image/png": "png", "image/webp": "webp"}
 AI_MODEL = os.getenv("COMMUNITY_AI_MODEL", "gpt-5-mini")
+# Translation has a separate model so that changes to matching/polishing
+# cannot break both message and bottle translation at the same time.
+TRANSLATION_MODEL = os.getenv("COMMUNITY_TRANSLATION_MODEL", "").strip() or "gpt-5.4-mini"
 AI_TIMEOUT_S = float(os.getenv("COMMUNITY_AI_TIMEOUT_S", "20"))
 #: The app's own NURI AI consent version (native-ios/src/aiConsent.ts). The
 #: client sends what the parent agreed to; a stale version is CONSENT_REQUIRED.
@@ -1088,19 +1091,25 @@ async def _complete(call_site: str, uid: str, system: str, text: str, **completi
     client = runtime.aoai
     if not client:
         raise CommunityError("STORAGE_OR_SERVICE_UNAVAILABLE", "AI is unavailable")
+    model = AI_MODEL
+    if call_site in ("community.translate", "community.translate_bottle_replies") and runtime.alpha_features_available():
+        model = TRANSLATION_MODEL
+        completion_options["store"] = False
+        if model.startswith("gpt-5-mini"):
+            completion_options["reasoning_effort"] = "minimal"
     started = time.perf_counter()
     try:
         resp = await client.chat.completions.create(
-            model=AI_MODEL,
+            model=model,
             messages=[{"role": "system", "content": system}, {"role": "user", "content": text}],
             timeout=AI_TIMEOUT_S,
             **completion_options,
         )
     except Exception as exc:  # noqa: BLE001
-        llm_usage.record(call_site, AI_MODEL, user_id=uid, status="error",
+        llm_usage.record(call_site, model, user_id=uid, status="error",
                          duration_ms=runtime.elapsed_ms(started), error=type(exc).__name__)
         raise CommunityError("STORAGE_OR_SERVICE_UNAVAILABLE", "AI request failed") from exc
-    llm_usage.record(call_site, AI_MODEL, usage=getattr(resp, "usage", None), user_id=uid,
+    llm_usage.record(call_site, model, usage=getattr(resp, "usage", None), user_id=uid,
                      duration_ms=runtime.elapsed_ms(started))
     out = (resp.choices[0].message.content or "").strip() if getattr(resp, "choices", None) else ""
     if not out:
@@ -1902,13 +1911,12 @@ async def translate_bottle_replies(uid: str, question_id: str, request: BottleRe
 
     # Keep the original list routes independent from AI. Send only the visible
     # reply text, with one bounded model call for the batch and no account data.
-    model_options = {"reasoning_effort": "minimal"} if AI_MODEL.startswith("gpt-5-mini") else {}
     try:
         output = await asyncio.wait_for(
             _complete("community.translate_bottle_replies", uid,
                       _BOTTLE_TRANSLATION_SYSTEM.format(language=_BOTTLE_TRANSLATION_LANGUAGES[target]),
                       json.dumps(list(pending.values()), ensure_ascii=False),
-                      response_format=_BOTTLE_TRANSLATION_FORMAT, store=False, **model_options),
+                      response_format=_BOTTLE_TRANSLATION_FORMAT, store=False),
             timeout=REPLY_TRANSLATION_TIMEOUT_S,
         )
         texts = json.loads(output)["texts"]
