@@ -106,3 +106,40 @@ def test_invite_synthetic_parent_and_translate_after_tester_consent(monkeypatch)
     assert post(translate, body).status_code == 403
     assert client.get(participation, headers=headers).json()["effective"] is False
     assert len(db.rows("community_ai_consent_decisions")) == 4
+
+
+def test_uncached_translation_probe_is_gated_and_uses_only_fixed_inputs(monkeypatch):
+    from backend import alpha_community_bots
+
+    client = TestClient(main.app)
+    path = "/api/internal/alpha-community-bots/verify-translation/live"
+    monkeypatch.setattr(runtime, "alpha_features_available", lambda: True)
+    calls = []
+
+    async def complete(site, uid, system, text, **opts):
+        assert uid is None
+        calls.append(site)
+        if site == "community.translate":
+            assert text == "My child likes reading books."
+            return "我的孩子喜欢读书。"
+        assert opts["response_format"] == community._BOTTLE_TRANSLATION_FORMAT
+        assert opts["store"] is False
+        return '{"texts":["我们喜欢去公园。",null]}'
+
+    async def authorize(_):
+        return {"enabled": enabled}
+
+    monkeypatch.setattr(community, "_complete", complete)
+    assert client.post(path).status_code == 401
+    monkeypatch.setattr(alpha_community_bots, "authorize_scheduler", authorize)
+    enabled = False
+    assert client.post(path).status_code == 409
+    assert not calls
+    enabled = True
+    for _ in range(2):
+        result = client.post(path).json()
+        assert result == {"ok": True, "message": True, "bottle": True, "target_language": "zh-CN",
+                          "model": community.TRANSLATION_MODEL}
+    assert calls == ["community.translate", "community.translate_bottle_replies"] * 2
+    monkeypatch.setattr(runtime, "alpha_features_available", lambda: False)
+    assert client.post(path).status_code == 404

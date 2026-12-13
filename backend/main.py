@@ -7853,15 +7853,17 @@ async def internal_alpha_local_activities_tick(
 
 @api.post("/internal/alpha-community-bots/verify-translation/{language}", include_in_schema=False)
 async def internal_alpha_community_bots_verify_translation(
-    language: Literal["zh-CN", "zh-TW", "en", "es", "fr", "he", "ja", "ko"],
+    language: Literal["zh-CN", "zh-TW", "en", "es", "fr", "he", "ja", "ko", "live"],
     authorization: Optional[str] = Header(default=None),
 ):
     from backend.alpha_community_bots import authorize_scheduler, verified_personas
-    from backend.alpha_community_bot_translation import verify_one_language
+    from backend.alpha_community_bot_translation import verify_one_language, verify_live_translation
 
     state = await authorize_scheduler(authorization)
     if not state["enabled"]:
         raise HTTPException(409, "Alpha community simulation is paused")
+    if language == "live":
+        return await verify_live_translation()
     return await verify_one_language(await verified_personas(), language)
 
 

@@ -133,3 +133,36 @@ async def verify_one_language(personas: dict[str, dict], language: str) -> dict:
         "original_preserved": True, "message_id": message_id,
         "original_text": source, "translated_text": translated,
     }
+
+
+async def verify_live_translation() -> dict:
+    """Alpha scheduler only. Fixed provider checks without a conversation, user text or a cached answer."""
+    import asyncio
+    import json
+
+    if not runtime.alpha_features_available():
+        raise HTTPException(404, "Not found")
+
+    target = "zh-CN"
+    message = await community._complete(
+        "community.translate", None, community._TRANSLATE_SYSTEM.format(lang=target),
+        "My child likes reading books.",
+    )
+    raw = await asyncio.wait_for(
+        community._complete(
+            "community.translate_bottle_replies", None,
+            community._BOTTLE_TRANSLATION_SYSTEM.format(language=community._BOTTLE_TRANSLATION_LANGUAGES[target]),
+            json.dumps(["We like going to the park.", "我们喜欢去公园。"], ensure_ascii=False),
+            response_format=community._BOTTLE_TRANSLATION_FORMAT, store=False,
+        ),
+        timeout=community.REPLY_TRANSLATION_TIMEOUT_S,
+    )
+    try:
+        replies = json.loads(raw)["texts"]
+        bottle_ok = (isinstance(replies, list) and len(replies) == 2 and isinstance(replies[0], str)
+                     and "公园" in replies[0] and replies[1] is None)
+    except (TypeError, KeyError, ValueError):
+        bottle_ok = False
+    message_ok = "书" in message
+    return {"ok": message_ok and bottle_ok, "message": message_ok, "bottle": bottle_ok,
+            "target_language": target, "model": community.TRANSLATION_MODEL}
