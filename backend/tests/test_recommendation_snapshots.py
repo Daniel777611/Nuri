@@ -35,7 +35,7 @@ TEST_SNAPSHOT_SECRET = "unit-test-snapshot-secret"
 @pytest.fixture(autouse=True)
 def _stable_snapshot_secret(monkeypatch):
     monkeypatch.setattr(
-        main, "RECOMMENDATION_SNAPSHOT_SECRET", TEST_SNAPSHOT_SECRET
+        stores, "RECOMMENDATION_SNAPSHOT_SECRET", TEST_SNAPSHOT_SECRET
     )
 
 
@@ -324,12 +324,32 @@ class _SettingsTable:
         return _Result([{"value": value}] if value is not None else [])
 
 
+class _FeedbackRevoke:
+    def __init__(self, owner):
+        self.owner = owner
+
+    def update(self, values):
+        assert values["training_eligible"] is False
+        return self
+
+    def eq(self, key, value):
+        assert key == "user_id"
+        self.uid = value
+        return self
+
+    def execute(self):
+        self.owner.revoked_for = self.uid
+        return _Result([])
+
+
 class _SettingsSupabase:
     def __init__(self, *, fail_delete=False):
         self.store = {}
         self.fail_delete = fail_delete
 
     def table(self, name):
+        if name == "chat_message_feedback":
+            return _FeedbackRevoke(self)
         if name == "recommendation_events":
             exc = RuntimeError(
                 "Could not find recommendation_events in the schema cache"
@@ -631,6 +651,11 @@ def test_profile_only_category_feed_loads_events_and_attaches_age_before_cards(
 
 
 def test_snapshot_survives_process_cache_and_restores_detail_reason(monkeypatch):
+    async def no_profile(uid, **kwargs):
+        assert uid == "parent-1"
+        return {}, []
+
+    monkeypatch.setattr(core_family_store, "load_profile", no_profile)
     supabase = _SettingsSupabase()
     monkeypatch.setattr(runtime, "get_supabase", lambda: supabase)
     monkeypatch.setattr(memstore, "recommendation_snapshots", {})
@@ -885,6 +910,11 @@ def test_persistent_ready_snapshot_wins_over_stale_process_cache(monkeypatch):
 
 
 def test_feed_exposes_recommendation_ids_per_card_only(monkeypatch):
+    async def no_profile(uid, **kwargs):
+        assert uid == "parent-1"
+        return {}, []
+
+    monkeypatch.setattr(core_family_store, "load_profile", no_profile)
     supabase = _SettingsSupabase()
     monkeypatch.setattr(runtime, "get_supabase", lambda: supabase)
     monkeypatch.setattr(memstore, "recommendation_snapshots", {})
@@ -1184,6 +1214,7 @@ def test_disabling_history_invalidates_old_recommendation_link(monkeypatch):
         )
     )
 
+    assert supabase.revoked_for == "parent-1"
     assert asyncio.run(
         stores.get_snapshot("parent-1", rec_id)
     ) is None

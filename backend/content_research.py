@@ -97,6 +97,8 @@ DELIVERY_SOURCE_CONTRACT_VERSION = "source-lanes-v5-case-reader-experience"
 
 _FEEDBACK_PREFERENCE_CODES = frozenset(
     {
+        "replace_resource",
+        "format_mismatch",
         "wrong_language",
         "repetitive",
         "already_seen",
@@ -678,6 +680,8 @@ def _feedback_preference_guidance(values: Optional[Iterable[object]]) -> str:
     if not preferences:
         return "没有可用的结构化反馈代码；按当前主题正常检索。"
     guidance = {
+        "replace_resource": "更换这次的具体资源，不据此排除整类主题。",
+        "format_mismatch": "在当前内容类型要求内尝试不同的讲解形式，保留同一主题。",
         "wrong_language": "严格执行目标文字语言与视频口语门槛；中文视频必须是普通话/国语/华语。",
         "repetitive": "避开同主题的泛化内容和旧 URL，优先更具体的新角度。",
         "already_seen": "避开同主题的泛化内容和旧 URL，提供此前未展示的新资源。",

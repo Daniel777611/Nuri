@@ -36,6 +36,7 @@ LEARNING_EVENT_NAMES = frozenset(
         # Internal delivery event.  It is intentionally absent from the
         # public Pydantic request contract in main.py.
         "resource_delivered",
+        "push_feedback",  # server-only, emitted with the successful state transaction
     }
 )
 
@@ -216,6 +217,23 @@ def normalize_event(
         if isinstance(value, str) and value.strip():
             result[field] = value.strip()[:limit]
 
+    if event == "push_feedback":
+        revision = payload.get("revision")
+        content_id = str(payload.get("content_id") or "")
+        action = payload.get("action")
+        if (type(revision) is not int or revision < 1 or not re.fullmatch(r"pc_[a-f0-9]{32}", content_id)
+                or action not in ("save", "unsave", "dislike", "undo_dislike", "set_reasons")
+                or payload.get("template") not in ("U1", "U2", "U3", "U4", "U6")):
+            return None
+        result.update(content_id=content_id, revision=revision, action=action, template=payload["template"])
+        for key in ("content_version", "prepared_content_set_id"):
+            value = payload.get(key)
+            if isinstance(value, str) and re.fullmatch(r"(?:pcs|ver)_[a-f0-9]{24,32}", value):
+                result[key] = value
+        reasons = payload.get("reason_ids")
+        if isinstance(reasons, list):
+            result["reason_ids"] = [r for r in reasons[:12] if isinstance(r, str) and re.fullmatch("[a-z_]{1,32}", r)]
+
     stored_url_hash = payload.get("resource_url_hash")
     if isinstance(stored_url_hash, str) and re.fullmatch(
         r"[0-9a-f]{64}", stored_url_hash
@@ -311,6 +329,38 @@ def recent_resource_urls(
     return urls
 
 
+def effective_signals(events: Iterable[dict]) -> Iterable[dict]:
+    """Project only the newest revision per dimension. Never convert an
+    unsave into rejection or infer topic rejection from one disliked article.
+    Legacy clients retain their original event semantics.
+    """
+    latest = {}
+    for item in events:
+        if item.get("event") != "push_feedback":
+            yield item
+            continue
+        dimension = "saved" if item["action"] in ("save", "unsave") else "disliked"
+        key = (item["content_id"], dimension)
+        if key not in latest or latest[key]["revision"] < item["revision"]:
+            latest[key] = item
+    for item in latest.values():
+        if item["action"] == "save":
+            yield {**item, "event": "favorite", "value": 1}
+        elif item["action"] in ("dislike", "set_reasons"):
+            # Resource replacement is distinct from removing a whole topic.
+            # Keep the actual UI reasons in the audit row even if several
+            # reasons lead to the same existing content-refresh action.
+            reasons = item.get("reason_ids") or []
+            reason = next((r for r in reasons if r in {
+                "already_seen", "repetitive", "wrong_language", "source_not_useful",
+                "not_now", "too_long", "too_commercial",
+            }), None)
+            if not reason:
+                reason = ("source_not_useful" if "concern" in reasons else
+                          "format_mismatch" if "format_mismatch" in reasons else "replace_resource")
+            yield {**item, "event": "not_relevant", "reason": reason}
+
+
 def card_behavior_signal(
     card_id: str,
     events: Iterable[dict],
@@ -337,7 +387,7 @@ def card_behavior_signal(
     last_positive: Optional[datetime] = None
     last_3_days = current - timedelta(days=3)
 
-    for item in events:
+    for item in effective_signals(events):
         if str(item.get("card_id") or "") != card_id:
             continue
         timestamp = _parse_timestamp(item.get("occurred_at"))
@@ -358,6 +408,8 @@ def card_behavior_signal(
                     timestamp,
                 )
             elif reason in {
+                "replace_resource",
+                "format_mismatch",
                 "already_seen",
                 "repetitive",
                 "wrong_language",
@@ -485,7 +537,7 @@ def category_preference_mix(
     current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     cutoff = current - timedelta(days=30)
     adjustments = {category: 0.0 for category in CONTENT_CATEGORY_NAMES}
-    for item in events:
+    for item in effective_signals(events):
         category = str(item.get("content_category") or "")
         if category not in adjustments:
             continue

@@ -272,6 +272,11 @@ def test_supabase_long_current_chat_keeps_substantive_cross_session_goal(monkeyp
     async def skip_snapshots(_uid, cards, _context):
         return cards
 
+    async def no_profile(uid, **kwargs):
+        assert uid == "parent-1"
+        return {}, []
+
+    monkeypatch.setattr(main.core_family_store, "load_profile", no_profile)
     monkeypatch.setattr(stores, "get_privacy", verified_privacy)
     monkeypatch.setattr(feed_delivery, "attach_recommendation_snapshots", skip_snapshots)
 

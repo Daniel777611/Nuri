@@ -127,7 +127,7 @@ class _PrepareHarness:
 
         if persistent:
             supabase = _SettingsSupabase()
-            monkeypatch.setattr(main, "RECOMMENDATION_SNAPSHOT_SECRET", TEST_SNAPSHOT_SECRET)
+            monkeypatch.setattr(stores, "RECOMMENDATION_SNAPSHOT_SECRET", TEST_SNAPSHOT_SECRET)
             monkeypatch.setattr(runtime, "get_supabase", lambda: supabase)
             monkeypatch.setattr(memstore, "recommendation_snapshots", {})
             assert asyncio.run(

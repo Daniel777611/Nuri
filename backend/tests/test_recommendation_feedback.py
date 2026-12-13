@@ -313,7 +313,10 @@ def test_not_relevant_suppresses_exact_static_card():
         count=4,
         session_id="main-session",
         context_created_at="2026-08-01T12:00:00+00:00",
-        behavior_events=[_event("not_relevant", "learn_sleep_routine")],
+        # Ranking uses the real clock. Keep this event inside the suppression
+        # window even when the fixed NOW fixture is months old.
+        behavior_events=[dict(_event("not_relevant", "learn_sleep_routine"),
+                              occurred_at=datetime.now(timezone.utc).isoformat())],
     )
     assert cards[0]["id"] != "learn_sleep_routine"
     assert not any(card.get("is_dynamic_research_card") for card in cards)

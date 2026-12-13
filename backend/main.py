@@ -57,7 +57,7 @@ from backend.nuri_core import family as core_family
 from backend.nuri_core import family_store as core_family_store
 from backend.nuri_core import audio_input as core_audio_input
 from backend.nuri_core import image_input as core_image_input
-from backend import apple_auth, google_auth
+from backend import apple_auth, google_auth, push_branches
 from backend import alpha_chat_media, alpha_nearby_events, alpha_realtime, alpha_usage, community, push_narration, reply_speech
 from backend import product_recommendations
 from backend.product_comparison import ProductLookup, lookup_product_comparison, product_lookup_reply
@@ -69,6 +69,7 @@ from backend import (
 from backend.feed import checkin as feed_checkin
 from backend.feed import daily_post as feed_daily_post
 from backend.feed import daily_video as feed_daily_video
+from backend.feed import push_content, push_feedback
 from backend.feed import delivery as feed_delivery
 from backend.feed import local_activity_service as local_activities
 from backend.feed import signals as feed_signals
@@ -351,7 +352,7 @@ async def _http_error(_request: Request, exc: HTTPException):
     )
 
 
-_CHAT_TURN_PATH = re.compile(r"/api/chat/sessions/[^/]+/messages(?:/stream)?$")
+_CHAT_TURN_PATH = re.compile(r"/api/chat/(?:sessions|push-branches)/[^/]+/messages(?:/stream)?$")
 _PUSH_NARRATION_PATH = "/api/push/narration"
 _VOICE_PREVIEW_PATH = "/api/voice/preview"
 
@@ -365,7 +366,8 @@ async def _validation_error(_request: Request, exc: RequestValidationError):
     """
     errors = exc.errors()
     path = _request.url.path
-    if path in ("/api/auth/account", _PUSH_NARRATION_PATH) or path.startswith("/api/auth/apple") or _CHAT_TURN_PATH.fullmatch(path):
+    if (path in ("/api/auth/account", _PUSH_NARRATION_PATH)
+            or path.startswith(("/api/auth/apple", "/api/chat/push-branches")) or _CHAT_TURN_PATH.fullmatch(path)):
         # Pydantic includes rejected values by default, including passwords and
         # private chat content.
         errors = [{key: value for key, value in error.items() if key not in {"input", "ctx"}}
@@ -1936,6 +1938,8 @@ async def get_daily_post_by_id(row_id: str, locale: Optional[Literal["en", "zh-C
         raise HTTPException(503, "Summary translation is temporarily unavailable. Please retry.")
     if not card:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "daily post not found")
+    if runtime.alpha_features_available():
+        card = push_content.enrich("daily_post", card)
     return {"state": "ready", "day": card.get("day"), "card": card}
 
 
@@ -1974,6 +1978,8 @@ async def get_daily_video_by_id(
     card = await feed_daily_video.get_card(uid, row_id, locale=locale)
     if not card:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "daily video not found")
+    if runtime.alpha_features_available():
+        card = push_content.enrich("daily_video", card)
     return {"state": "ready", "day": card.get("day"), "card": card}
 
 
@@ -2014,7 +2020,10 @@ async def get_personalized_feed(
     """Return learning topics tied to this parent's real main conversation."""
 
     context = await feed_signals.load_recent_main_chat(uid)
-    await core_family_store.attach_child_recommendation_context(uid, context)
+    # A failed privacy/history lookup must stay a generic feed. Do not fetch
+    # more family data from the unavailable store or personalize the fallback.
+    if context.get("state") != "unavailable":
+        await core_family_store.attach_child_recommendation_context(uid, context)
     has_profile_category_context = bool(
         context.get("help_preference") or context.get("info_source")
     )
@@ -2748,6 +2757,20 @@ async def get_card_detail(
     preferred_locale: Optional[Literal["zh-CN", "zh-TW", "en"]] = None,
     uid: Optional[str] = Depends(_opt_uid),
 ):
+    card = await _resolve_card_detail(
+        card_id, session_id=session_id, context_created_at=context_created_at,
+        recommendation_id=recommendation_id, prepared_content_set_id=prepared_content_set_id,
+        content_category=content_category, preferred_locale=preferred_locale, uid=uid, record_delivery=True,
+    )
+    if uid and runtime.alpha_features_available():
+        return push_content.enrich("learning_card", card)
+    return card
+
+
+async def _resolve_card_detail(
+    card_id, *, uid, record_delivery, session_id=None, context_created_at=None,
+    recommendation_id=None, prepared_content_set_id=None, content_category=None, preferred_locale=None,
+):
     is_dynamic_request = card_id.startswith(feed_signals.DYNAMIC_RESEARCH_CARD_PREFIX)
     if card_id in LEARNING_CONTENT_BY_ID or is_dynamic_request:
         snapshot = (
@@ -2923,7 +2946,7 @@ async def get_card_detail(
             card["summary"] = article.get("description") or card.get("summary")
             card["publisher"] = article.get("publisher") or card.get("publisher")
             card["headline_source"] = "prepared_article"
-            if uid:
+            if record_delivery and uid:
                 await feed_delivery.record_resource_delivery(
                     uid=uid,
                     card_id=card_id,
@@ -2971,7 +2994,7 @@ async def get_card_detail(
             )
             card["prepared_content_set_id"] = None
         if (
-            uid
+            record_delivery and uid
             and not prepared_pair
             and card.get("resource_readiness") == "ready"
             and card.get("resources")
@@ -3537,6 +3560,19 @@ async def track_event(ev: AnalyticsIn):
     return {"ok": True}
 
 
+@api.get("/push/feedback")
+async def push_feedback_list(
+    limit: int = Query(100, ge=1, le=100), offset: int = Query(0, ge=0),
+    include_cleared: bool = False, uid: str = Depends(_req_uid),
+):
+    return await push_feedback.list_states(uid, limit, offset, include_cleared)
+
+
+@api.post("/push/feedback")
+async def push_feedback_update(body: push_feedback.FeedbackIn, uid: str = Depends(_req_uid)):
+    return await push_feedback.update(uid, body)
+
+
 @api.post("/recommendations/events", status_code=status.HTTP_202_ACCEPTED)
 async def track_recommendation_event(
     body: RecommendationEventIn,
@@ -3803,7 +3839,8 @@ async def get_main_chat_preview(uid: str = Depends(_req_uid)):
         # A deterministic empty AI row can temporarily hold the distributed
         # generation claim. It must never replace the parent's last real
         # message on the home card.
-        visible_recent = _visible_chat_messages(list(message_res.data or []))
+        visible_recent = [m for m in _visible_chat_messages(list(message_res.data or []))
+                          if (m.get("transition") or {}).get("kind") != "push_branch"]
         last_message = (visible_recent or [None])[0]
         last_user_message = (user_message_res.data or [None])[0]
         memory_preview = (
@@ -5257,8 +5294,12 @@ async def get_chat_message_photos(
         })
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, _CHAT_STORAGE_UNAVAILABLE) from None
     row = (result.data or [None])[0]
+    return await _chat_photo_response((row or {}).get("image_base64"), index)
+
+
+async def _chat_photo_response(image, index):
     try:
-        photos = await anyio.to_thread.run_sync(core_image_input.stored_chat_photos, (row or {}).get("image_base64"))
+        photos = await anyio.to_thread.run_sync(core_image_input.stored_chat_photos, image)
     except core_image_input.InvalidChatImage:
         raise HTTPException(404, "Chat photo unavailable") from None
     if not photos or (index is not None and index >= len(photos)):
@@ -5294,7 +5335,11 @@ async def read_chat_reply(session_id: str, message_id: str, part: int = Query(0,
     sb = _require_chat_storage()
     await _load_owned_session(session_id, uid, sb)
     message = await _load_finished_ai_reply(sb, session_id, message_id)
-    pieces = reply_speech.reply_parts(message["text"])
+    return await _chat_audio_response(message["text"], part, voice, uid)
+
+
+async def _chat_audio_response(text, part, voice, uid):
+    pieces = reply_speech.reply_parts(text)
     if part >= len(pieces) or len(pieces) > 121:
         raise HTTPException(404, "Reply audio part is unavailable")
     try:
@@ -5456,7 +5501,9 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
             .execute()
         )
         raw_messages = list(mr.data or [])
-        msgs = _visible_chat_messages(raw_messages)
+        # A push branch is a navigation anchor, never main-conversation context.
+        msgs = [m for m in _visible_chat_messages(raw_messages)
+                if (m.get("transition") or {}).get("kind") != "push_branch"]
         existing_user = next(
             (message for message in msgs if message.get("id") == user_msg["id"]),
             None,
@@ -6704,6 +6751,103 @@ async def post_message_stream(
         },
     )
 
+
+# Branches reuse the chat transport, never the main timeline for user text.
+# All new routes are unavailable outside the isolated Alpha deployment.
+class PushBranchMessageIn(UserMessageIn):
+    reuse_image: bool = Field(False, strict=True)
+
+    @field_validator("image_base64")
+    @classmethod
+    def validate_image_base64(cls, value: Optional[str]) -> Optional[str]:
+        # Alpha's fallback (feature flag + dedicated DB) also supports batches.
+        try:
+            return core_image_input.validate_chat_image_input(value)
+        except core_image_input.InvalidChatImage as exc:
+            raise ValueError(str(exc)) from exc
+
+    client_message_id: str = Field(min_length=8, max_length=160, pattern=r"^[A-Za-z0-9._:-]+$")
+    generation_id: Optional[str] = Field(None, min_length=8, max_length=160, pattern=r"^[A-Za-z0-9._:-]+$")
+
+
+class PushBranchStopIn(BaseModel):
+    client_message_id: str = Field(min_length=8, max_length=160, pattern=r"^[A-Za-z0-9._:-]+$")
+    generation_id: str = Field(min_length=8, max_length=160, pattern=r"^[A-Za-z0-9._:-]+$")
+
+
+def _push_chat_storage():
+    if not runtime.alpha_features_available():
+        raise HTTPException(404, "Push discussions unavailable")
+    return _require_chat_storage()
+
+
+async def _push_main_session(uid: str):
+    existing = await _existing_session_for(uid)
+    return existing or await start_session(StartChatRequest(), uid)
+
+
+@api.post("/chat/push-branches")
+async def open_push_branch(body: push_feedback.PushReference, uid: str = Depends(_req_uid)):
+    return await push_branches.ensure(_push_chat_storage(), uid, body, _push_main_session)
+
+
+@api.get("/chat/push-branches/{branch_id}")
+async def push_branch_history(branch_id: uuid.UUID, before: Optional[int] = Query(None, ge=1, le=2**63-1),
+                              uid: str = Depends(_req_uid)):
+    sb = _push_chat_storage()
+    branch = await push_branches.owned(sb, uid, str(branch_id))
+    return await push_branches.history(sb, branch, before)
+
+
+@api.post("/chat/push-branches/{branch_id}/messages")
+@api.post("/chat/push-branches/{branch_id}/messages/stream")
+async def send_push_branch_message(branch_id: uuid.UUID, body: PushBranchMessageIn, request: Request,
+                                   uid: str = Depends(_req_uid)):
+    stream = request.url.path.endswith("/stream")
+    return await push_branches.answer(
+        _push_chat_storage(), uid, str(branch_id), body, _TurnMetrics(streamed=stream),
+        stream=stream, sse=_sse, strip=_strip_citation_markers,
+    )
+
+
+@api.post("/chat/push-branches/{branch_id}/stop")
+async def stop_push_branch_reply(branch_id: uuid.UUID, body: PushBranchStopIn, uid: str = Depends(_req_uid)):
+    return await push_branches.stop(_push_chat_storage(), uid, str(branch_id), body)
+
+
+@api.get("/chat/push-branches/{branch_id}/messages/{message_id}/photos")
+async def push_branch_photos(branch_id: uuid.UUID, message_id: uuid.UUID, index: Optional[int] = None,
+                             uid: str = Depends(_req_uid)):
+    if index is not None and not 0 <= index < core_image_input.MAX_BATCH_IMAGES:
+        raise HTTPException(422, "Invalid chat photo index")
+    image = await push_branches.load_media(_push_chat_storage(), uid, str(branch_id), str(message_id), photo=True)
+    return await _chat_photo_response(image, index)
+
+
+@api.post("/chat/push-branches/{branch_id}/messages/{message_id}/audio")
+async def push_branch_audio(branch_id: uuid.UUID, message_id: uuid.UUID, part: int = Query(0, ge=0, le=120),
+                            voice: reply_speech.Voice = reply_speech.VOICE, uid: str = Depends(_req_uid)):
+    text = await push_branches.load_media(_push_chat_storage(), uid, str(branch_id), str(message_id), photo=False)
+    return await _chat_audio_response(text, part, voice, uid)
+
+
+@api.put("/chat/push-branches/{branch_id}/messages/{message_id}/feedback")
+async def rate_push_branch_answer(branch_id: uuid.UUID, message_id: uuid.UUID, body: ChatMessageFeedbackIn,
+                                  uid: str = Depends(_req_uid)):
+    await push_branches.annotate(_push_chat_storage(), uid, str(branch_id), str(message_id),
+                                 {"feedback_rating": body.rating})
+    return {"message_id": str(message_id), "rating": body.rating}
+
+
+@api.post("/chat/push-branches/{branch_id}/messages/{message_id}/report")
+async def report_push_branch_answer(branch_id: uuid.UUID, message_id: uuid.UUID, body: ChatMessageReportIn,
+                                    uid: str = Depends(_req_uid)):
+    now = _now()
+    await push_branches.annotate(_push_chat_storage(), uid, str(branch_id), str(message_id), {
+        "report_reason": body.reason, "report_note": (body.note or "").strip() or None, "reported_at": now,
+    })
+    return {"message_id": str(message_id), "reason": body.reason, "reported": True, "updated_at": now}
+
 # ── Privacy ───────────────────────────────────────────────────────────────────
 # Privacy settings and the wipe are per account. Without a token they used to
 # read and write one shared default — and the wipe, with no token at all,
@@ -6761,6 +6905,7 @@ _PRIVACY_WIPE_USER_TABLES = (
     "nuri_turn_traces",
     "email_logs",
     "user_visits",
+    "push_content_states",  # scoped receipts cascade with this library
     "daily_post_cards",
     "daily_video_cards",
     "conversation_checkins",
@@ -7135,7 +7280,7 @@ async def _read_local_activity(item_id: str, uid: str):
 async def read_local_activity(item_id: str, uid: str = Depends(_req_uid)):
     item = await _read_local_activity(item_id, uid)
     await alpha_usage.record(uid, "alpha_local_recommendations", "open", target_id=item_id)
-    return item
+    return push_content.enrich("local_activity", item) if runtime.alpha_features_available() else item
 
 
 class LocalActivityEventIn(BaseModel):
