@@ -6770,6 +6770,10 @@ class PushBranchMessageIn(UserMessageIn):
     generation_id: Optional[str] = Field(None, min_length=8, max_length=160, pattern=r"^[A-Za-z0-9._:-]+$")
 
 
+class PushBranchFeedbackIn(BaseModel):
+    rating: Literal["like", "dislike", "clear"]
+
+
 class PushBranchStopIn(BaseModel):
     client_message_id: str = Field(min_length=8, max_length=160, pattern=r"^[A-Za-z0-9._:-]+$")
     generation_id: str = Field(min_length=8, max_length=160, pattern=r"^[A-Za-z0-9._:-]+$")
@@ -6832,10 +6836,13 @@ async def push_branch_audio(branch_id: uuid.UUID, message_id: uuid.UUID, part: i
 
 
 @api.put("/chat/push-branches/{branch_id}/messages/{message_id}/feedback")
-async def rate_push_branch_answer(branch_id: uuid.UUID, message_id: uuid.UUID, body: ChatMessageFeedbackIn,
+async def rate_push_branch_answer(branch_id: uuid.UUID, message_id: uuid.UUID, body: PushBranchFeedbackIn,
                                   uid: str = Depends(_req_uid)):
-    await push_branches.annotate(_push_chat_storage(), uid, str(branch_id), str(message_id),
-                                 {"feedback_rating": body.rating})
+    sb = _push_chat_storage()
+    if body.rating == "clear":
+        await push_branches.clear_dislike(sb, uid, str(branch_id), str(message_id))
+    else:
+        await push_branches.annotate(sb, uid, str(branch_id), str(message_id), {"feedback_rating": body.rating})
     return {"message_id": str(message_id), "rating": body.rating}
 
 

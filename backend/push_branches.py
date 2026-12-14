@@ -270,6 +270,21 @@ async def annotate(sb, uid, branch_id, message_id, patch):
         raise HTTPException(404, "Reply not found")
 
 
+async def clear_dislike(sb, uid, branch_id, message_id):
+    await owned(sb, uid, branch_id)
+    target = {"branch_id": branch_id, "answer_id": message_id, "state": "complete"}
+    # Compare and clear in one UPDATE. A delayed retry must not erase a newer like.
+    changed = await _query(lambda: sb.table(TURNS).update({"feedback_rating": None})
+                           .match(target).eq("feedback_rating", "dislike"))
+    if changed:
+        return
+    rows = await _query(lambda: sb.table(TURNS).select("feedback_rating").match(target).limit(1))
+    if not rows:
+        raise HTTPException(404, "Reply not found")
+    if rows[0]["feedback_rating"] is not None:
+        raise HTTPException(409, "PUSH_FEEDBACK_CHANGED")
+
+
 async def load_media(sb, uid, branch_id, message_id, *, photo):
     await owned(sb, uid, branch_id)
     key, column = ("id", "image_base64") if photo else ("answer_id", "answer")

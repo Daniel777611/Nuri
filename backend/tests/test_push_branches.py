@@ -41,6 +41,8 @@ class Table:
         if self.new:
             row = {"sequence":len(self.store)+1, "created_at": main._now(), **self.new}
             row["has_image"] = bool(row.get("image_base64"))
+            if "answer_id" in row:
+                row.setdefault("feedback_rating", None)
             self.store.insert(0, row)
             return SimpleNamespace(data=[dict(row)])
         matched = [r for r in self.store if all(f(r) for f in self.criteria)]
@@ -212,6 +214,60 @@ def test_photos_reply_audio_rating_report_and_pagination(env, monkeypatch):
     assert older["messages"][0]["has_image"] and "image_base64" not in str(older)
     assert older["messages"][1]["feedback_rating"] == "like"
     assert older["messages"][1]["reported"]
+
+
+def test_clear_branch_dislike_is_idempotent_and_not_a_main_chat_rating(env):
+    url = open_branch(env)
+    result = env.client.post(url + "/messages", json=BODY).json()
+    reply = result["ai_messages"][0]["id"]
+    path = f"{url}/messages/{reply}/feedback"
+    assert env.client.put(path, json={"rating": "dislike"}).status_code == 200
+    assert env.client.get(url).json()["messages"][1]["feedback_rating"] == "dislike"
+    for _ in range(2):
+        cleared = env.client.put(path, json={"rating": "clear"})
+        assert cleared.status_code == 200 and cleared.json() == {"message_id": reply, "rating": "clear"}
+        assert env.client.get(url).json()["messages"][1]["feedback_rating"] is None
+    assert env.client.put(path, json={"rating": None}).status_code == 422
+    assert env.client.put(f"/api/chat/sessions/main-parent/messages/{reply}/feedback",
+                          json={"rating": "clear"}).status_code == 422
+
+
+def test_clear_branch_dislike_rejects_a_concurrent_like(env, monkeypatch):
+    url = open_branch(env)
+    reply = env.client.post(url + "/messages", json=BODY).json()["ai_messages"][0]["id"]
+    path = f"{url}/messages/{reply}/feedback"
+    assert env.client.put(path, json={"rating": "dislike"}).status_code == 200
+    execute = Table.execute
+
+    def change_before_update(table):
+        if table.change == {"feedback_rating": None}:
+            table.store[0]["feedback_rating"] = "like"
+        return execute(table)
+
+    monkeypatch.setattr(Table, "execute", change_before_update)
+    for _ in range(2):
+        assert env.client.put(path, json={"rating": "clear"}).status_code == 409
+        assert env.client.get(url).json()["messages"][1]["feedback_rating"] == "like"
+
+
+def test_clear_branch_dislike_requires_alpha_owner_and_completed_answer(env):
+    url = open_branch(env)
+    result = env.client.post(url + "/messages", json=BODY).json()
+    suffix = "/messages/" + result["ai_messages"][0]["id"] + "/feedback"
+    payload = {"rating": "clear"}
+    assert env.client.put(url + suffix, json={"rating": "dislike"}).status_code == 200
+    assert env.client.put(url + "/messages/" + result["user_message"]["id"] + "/feedback",
+                          json=payload).status_code == 404
+    other = open_branch(env, {**REF, "item_id": "tip-2"})
+    assert env.client.put(other + suffix, json=payload).status_code == 404
+    env.alpha = False
+    assert env.client.put(url + suffix, json=payload).status_code == 404
+    env.alpha, env.user = True, "different"
+    assert env.client.put(url + suffix, json=payload).status_code == 404
+    env.user = "parent"
+    env.tables[branches.TURNS][0]["state"] = "failed"
+    assert env.client.put(url + suffix, json=payload).status_code == 404
+    assert env.tables[branches.TURNS][0]["feedback_rating"] == "dislike"
 
 
 def test_invalid_images_and_injected_content_are_redacted(env):
