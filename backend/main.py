@@ -7269,13 +7269,15 @@ async def list_local_activities(
         return {"state": "unavailable", "items": []}
 
 
-async def _read_local_activity(item_id: str, uid: str):
+async def _read_local_activity(item_id: str, uid: str, *, allow_ended: bool = False):
     if not local_activities.enabled() or not re.fullmatch(r"[0-9a-f]{32}", item_id):
         raise HTTPException(404, "Local activity not found")
     try:
         sb = _require_push_storage()
         now, day = await _local_activity_clock(sb, uid)
-        item = await local_activities.find_activity(sb, uid, item_id, now=now, day=day)
+        item = await local_activities.find_activity(
+            sb, uid, item_id, now=now, day=day, allow_ended=allow_ended,
+        )
     except Exception as exc:
         raise HTTPException(503, "Local activity unavailable") from exc
     if not item:
@@ -7285,7 +7287,7 @@ async def _read_local_activity(item_id: str, uid: str):
 
 @api.get("/feed/local-activities/{item_id}")
 async def read_local_activity(item_id: str, uid: str = Depends(_req_uid)):
-    item = await _read_local_activity(item_id, uid)
+    item = await _read_local_activity(item_id, uid, allow_ended=True)
     await alpha_usage.record(uid, "alpha_local_recommendations", "open", target_id=item_id)
     return push_content.enrich("local_activity", item) if runtime.alpha_features_available() else item
 

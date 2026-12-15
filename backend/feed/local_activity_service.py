@@ -157,37 +157,45 @@ def _moment(value: object) -> datetime | None:
     return result if result.utcoffset() is not None else None
 
 
-def active_on(item: dict, day: date, now: datetime | None = None) -> bool:
+def _verified_end(item: dict) -> datetime | None:
+    """Validate the organizer and event independently of whether it has ended."""
     from backend.feed.local_activities import _organizer_event_url
 
     if item.get("kind") != "dated_event" or item.get("event_source_verified") is not True:
-        return False
+        return None
     required = ("id", "title", "venue_name", "address", "description", "age_label", "source_url", "time_zone")
     if any(not isinstance(item.get(field), str) or not item[field].strip() for field in required):
-        return False
+        return None
     source = item["source_url"]
     try:
         if _organizer_event_url(source) != source:
-            return False
+            return None
     except ValueError:
-        return False
+        return None
     registration_url = item.get("registration_url")
     if registration_url is not None and not (
         source.startswith("https://www.fortbendlibraries.gov/event/")
         and registration_url == f"{source}#lc-registration-ui-registration-form-opener-form"
     ):
-        return False
+        return None
     starts, ends = _moment(item.get("starts_at")), _moment(item.get("ends_at"))
     if not starts or not ends or starts >= ends:
-        return False
+        return None
     try:
         zone = ZoneInfo(item["time_zone"])
     except (ValueError, ZoneInfoNotFoundError):
-        return False
+        return None
     if any(moment.utcoffset() != moment.astimezone(zone).utcoffset() for moment in (starts, ends)):
-        return False
+        return None
     if (_date_value(item.get("start_date")) != starts.date()
             or _date_value(item.get("end_date")) != ends.date()):
+        return None
+    return ends
+
+
+def active_on(item: dict, day: date, now: datetime | None = None) -> bool:
+    ends = _verified_end(item)
+    if ends is None:
         return False
     return now < ends if now is not None else day <= ends.date()
 
@@ -322,18 +330,17 @@ async def recommendations(sb: Any, uid: str, *, locale: str, now: datetime,
         items = _merge_results(good, revision, day, now, children, locale)
         if not items and len(good) != len(groups):
             return _result(previous) if previous else _state("unavailable")
-        # Keep active prior in-app detail links while a new snapshot rotates
-        # presentation. Any change of area/consent invalidates the whole set.
-        old = _eligible_items(
-            [*(snapshot.get("items") or []), *(snapshot.get("recent") or [])], day, now,
-        ) if _snapshot_age(area, now) is not None else []
+        # Keep historical details across rotation without refreshing their expiry.
+        # Only "items" can surface on the feed. Consent changes clear both lists.
         ids = {item["id"] for item in items}
         retained = {}
-        for item in old:
-            item_id = item["id"]
-            if item_id not in ids and _date_value(item.get("_valid_through")):
-                if day <= _date_value(item["_valid_through"]):
-                    retained.setdefault(item_id, item)
+        if _snapshot_age(area, now) is not None:
+            for item in [*(snapshot.get("items") or []), *(snapshot.get("recent") or [])]:
+                if not isinstance(item, dict) or _verified_end(item) is None:
+                    continue
+                through = _date_value(item.get("_valid_through"))
+                if item["id"] not in ids and through is not None and day <= through:
+                    retained.setdefault(item["id"], item)
         persisted = [
             {**item, "_valid_through": (day + timedelta(days=2)).isoformat()} for item in items
         ]
@@ -357,7 +364,9 @@ async def recommendations(sb: Any, uid: str, *, locale: str, now: datetime,
 
 
 async def find_activity(sb: Any, uid: str, item_id: str, *,
-                        now: datetime, day: date, revision: str | None = None) -> dict | None:
+                        now: datetime, day: date, revision: str | None = None,
+                        allow_ended: bool = False) -> dict | None:
+    """Only an explicit read of an existing detail link may include a past event."""
     if not enabled():
         return None
     area = await load_area(sb, uid)
@@ -366,12 +375,23 @@ async def find_activity(sb: Any, uid: str, item_id: str, *,
     if revision is not None and revision != str(area.get("revision")):
         return None
     snapshot = area.get("snapshot") or {}
-    for item in _eligible_items([*(snapshot.get("items") or []), *(snapshot.get("recent") or [])], day, now):
-        if item.get("id") == item_id:
-            through = _date_value(item.get("_valid_through"))
-            if through is not None and day <= through:
-                _, children = await family_store.load_profile(uid)
-                locale = (snapshot.get("scope") or {}).get("locale", "zh-CN")
-                scoped = _for_family(item, children, locale)
-                return {k: v for k, v in scoped.items() if not k.startswith("_")} if scoped else None
+    for item in [*(snapshot.get("items") or []), *(snapshot.get("recent") or [])]:
+        if not isinstance(item, dict) or item.get("id") != item_id:
+            continue
+        through = _date_value(item.get("_valid_through"))
+        ends = _verified_end(item)
+        if through is None or day > through or ends is None or (now >= ends and not allow_ended):
+            continue
+        _, children = await family_store.load_profile(uid)
+        locale = (snapshot.get("scope") or {}).get("locale", "zh-CN")
+        scoped = _for_family(item, children, locale)
+        if not scoped:
+            return None
+        public = {k: v for k, v in scoped.items() if not k.startswith("_")}
+        if now >= ends:
+            public["event_ended"] = True
+            # Older clients display a booking button whenever a URL is present.
+            for key in ("registration_url", "registration_required", "registration_closes_at", "registration_notes"):
+                public.pop(key, None)
+        return public
     return None

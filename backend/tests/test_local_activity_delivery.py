@@ -225,6 +225,88 @@ def test_two_child_bands_and_account_scoped_revocation(rig):
     assert db.rows[activities.TABLE][0]["snapshot"] == {}
 
 
+@pytest.fixture
+def recent_activity(rig, monkeypatch):
+    db, _, client = rig
+    discover = local_activities.discover_local_activities
+
+    async def same_day_event(**kwargs):
+        rows = await discover(**kwargs)
+        if kwargs["age_band"] != "infant":
+            return rows
+        if kwargs["today"] != NOW.date():
+            return []
+        day = NOW.date().isoformat()
+        rows[0].update(
+            start_date=day, end_date=day, starts_at=f"{day}T10:30:00-06:00",
+            ends_at=f"{day}T11:15:00-06:00", registration_required=True,
+            registration_closes_at=f"{day}T10:00:00-06:00",
+            registration_url=rows[0]["source_url"] + "#lc-registration-ui-registration-form-opener-form",
+        )
+        return rows
+
+    async def noop(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(local_activities, "discover_local_activities", same_day_event)
+    monkeypatch.setattr(activities.runtime, "alpha_features_available", lambda: True)
+    monkeypatch.setattr(activities.runtime, "get_supabase", lambda: db)
+    monkeypatch.setattr(main.alpha_usage, "record", noop)
+    client.patch(PATH, headers=PARENT_A, json=CITY)
+    first, other = client.get(FEED, headers=PARENT_A).json()["items"]
+    db.now = datetime.fromisoformat(first["ends_at"]).astimezone(timezone.utc)
+    return db, client, first, other
+
+
+@pytest.mark.anyio
+async def test_ended_activity_is_readable_only_as_detail(recent_activity):
+    db, client, item, other = recent_activity
+    url = f"{FEED}/{item['id']}"
+    db.now -= timedelta(seconds=1)
+    active = client.get(url, headers=PARENT_A).json()
+    assert active["registration_url"] == item["registration_url"]
+    assert not active.get("event_ended")
+    db.now += timedelta(seconds=1)
+    assert client.get(FEED, headers=PARENT_A).json()["items"] == [other]
+    detail = client.get(url, headers=PARENT_A).json()
+    assert detail["event_ended"] is True and detail["push_template"] == "U6"
+    assert all(detail[key] == item[key] for key in ("id", "title", "description", "ends_at", "source_url"))
+    assert not {"registration_url", "registration_required", "registration_closes_at",
+                "_valid_through", "_age_ranges"}.intersection(detail)
+    assert client.get(f"{FEED}/{other['id']}", headers=PARENT_A).status_code == 200
+    assert client.get(url, headers=PARENT_B).status_code == 404
+    assert await activities.find_activity(db, "family-a", item["id"], now=db.now, day=db.now.date()) is None
+    assert await activities.find_activity(db, "family-a", item["id"], now=db.now, day=db.now.date(),
+                                          revision="old", allow_ended=True) is None
+    assert client.post(url + "/events", headers=PARENT_A, json={"event": "registration_click"}).status_code == 404
+    for action in ("save", "dislike"):
+        assert client.post("/api/push/feedback", headers=PARENT_A, json={
+            "kind": "local_activity", "item_id": item["id"], "action": action, "client_event_id": str(uuid4()),
+        }).status_code == 404
+    client.patch(PATH, headers=PARENT_A, json={"enabled": False})
+    assert client.get(url, headers=PARENT_A).status_code == 404
+
+
+def test_snapshot_rotation_preserves_history_without_extending_retention(recent_activity):
+    db, client, item, other = recent_activity
+    url = f"{FEED}/{item['id']}"
+    db.now = NOW + timedelta(days=1)
+    assert [row["id"] for row in client.get(FEED, headers=PARENT_A).json()["items"]] == [other["id"]]
+    assert client.get(url, headers=PARENT_A).json()["event_ended"] is True
+    db.now = NOW + timedelta(days=3)
+    assert client.get(url, headers=PARENT_A).status_code == 404
+
+
+@pytest.mark.parametrize("invalid", [
+    {"event_source_verified": False}, {"_age_ranges": []}, {"end_date": "2026-11-25"},
+    {"ends_at": "2026-11-24T11:15:00+04:00"}, {"source_url": "https://example.org/"},
+])
+def test_history_never_bypasses_family_or_organizer_checks(recent_activity, invalid):
+    db, client, item, _ = recent_activity
+    db.rows[activities.TABLE][0]["snapshot"]["items"][0].update(invalid)
+    assert client.get(f"{FEED}/{item['id']}", headers=PARENT_A).status_code == 404
+
+
 @pytest.mark.anyio
 async def test_snapshot_without_organizer_date_verification_is_replaced(rig):
     db, requests, client = rig

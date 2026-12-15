@@ -197,7 +197,7 @@ def test_detail_enrichment_uses_original_scope_without_changing_old_fields(clien
     async def learning(item, **kw):
         assert item == article["id"] and kw["uid"] == "A" and kw["record_delivery"]
         return article
-    async def local(item, uid):
+    async def local(item, uid, *, allow_ended=False):
         assert item == activity["id"] and uid == "A"
         return activity
     async def noop(*args, **kwargs): pass
