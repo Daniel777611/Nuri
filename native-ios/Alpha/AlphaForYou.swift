@@ -667,35 +667,42 @@ private struct ForYouDetail: View {
 
     private func readerHeading(_ article: ForYouArticle) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let date = article.item.published {
-                Text(readerDate(date)).font(NuriTheme.font(12))
-                    .lineLimit(1).minimumScaleFactor(0.8)
-                    .padding(.trailing, article.item.canListen ? 76 : 0)
-                    .frame(minHeight: 21)
+            if article.item.published != nil || article.item.canListen {
+                // Reserve the control's measured height without moving its original upper-right anchor.
+                HStack(alignment: .top, spacing: 8) {
+                    if let date = article.item.published {
+                        Text(readerDate(date)).font(NuriTheme.font(12))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(minHeight: 21)
+                    }
+                    Spacer(minLength: 0)
+                    if article.item.canListen {
+                        Button { showingPlayer = true } label: {
+                            HStack(spacing: 4) {
+                                NuriIcon(name: "headphones", size: 16, tint: NuriTheme.ink)
+                                Text(language.copy("Listen", "听全文", "聽全文")).lineLimit(1)
+                            }.font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+                                .padding(.horizontal, 7).frame(minWidth: 70, minHeight: 32)
+                                .background { Capsule().fill(.white.opacity(0.55))
+                                    .shadow(color: NuriTheme.ink.opacity(0.14), radius: 9, y: 2) }
+                                .frame(minHeight: 44).contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityIdentifier("push-article-listen")
+                            .fixedSize()
+                    }
+                }
+                .padding(.leading, NuriMetrics.cardInset)
             }
             Text(article.item.title).font(NuriTheme.font(32, bold: true, serif: true))
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, minHeight: 84, alignment: .bottomLeading)
                 .accessibilityAddTraits(.isHeader)
+                .padding(.horizontal, NuriMetrics.cardInset)
             Text(readingLabel(article))
                 .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary).frame(minHeight: 22)
+                .padding(.horizontal, NuriMetrics.cardInset)
         }
         .foregroundColor(NuriTheme.title)
-        .padding(.horizontal, 20).padding(.bottom, 7)
-        .overlay(alignment: .topTrailing) {
-            if article.item.canListen {
-                Button { showingPlayer = true } label: {
-                    HStack(spacing: 4) {
-                        NuriIcon(name: "headphones", size: 16, tint: NuriTheme.ink)
-                        Text(language.copy("Listen", "听全文", "聽全文")).lineLimit(1)
-                    }.font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
-                        .padding(.horizontal, 7).frame(minWidth: 70, minHeight: 32)
-                        .background { Capsule().fill(.white.opacity(0.55))
-                            .shadow(color: NuriTheme.ink.opacity(0.14), radius: 9, y: 2) }
-                        .frame(minHeight: 44).contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityIdentifier("push-article-listen")
-            }
-        }
+        .padding(.bottom, 7)
     }
 
     @ViewBuilder private func story(_ article: ForYouArticle) -> some View {
