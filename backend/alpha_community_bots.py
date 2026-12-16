@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from zoneinfo import ZoneInfo
@@ -23,6 +24,10 @@ MIN_ACTION_SPACING_MINUTES = {
 }
 DAILY_QUESTION_LIMIT = 36
 TICK_MINUTES = 10
+# Only an explicitly time-limited trial on the gated Alpha scheduler uses these
+# intervals. The steady background budgets exclude replies to waiting testers.
+BOOST_INTERVALS = {"questions": 40, "replies": 12, "follow_ups": 14}
+BOOST_PERSONAL_LIMIT = 5
 SYSTEM = (
     "Write a single message as the specified fictional parent in a private Alpha community test. "
     "Use their language, perspective, experiences, voice, and family story consistently. "
@@ -46,22 +51,42 @@ def request_key(action: str, *parts: str) -> str:
     return f"alpha-parent-{action}-{digest}"
 
 
-def eligible_parents(personas, activity, scenes, now, *, action):
+def eligible_parents(personas, activity, scenes, now, *, action, boosted=False):
     eligible = []
     for uid, parent in personas.items():
         scene = scenes.get(uid)
         jitter = int(hashlib.sha256(uid.encode()).hexdigest()[:2], 16)
         last = activity.get(uid, 0)
         delay_minutes = MIN_ACTION_SPACING_MINUTES[action][parent["activity"]] + jitter % 11
+        if boosted:
+            delay_minutes = max(2, delay_minutes // 5)
         if (scene is not None and now.timestamp() - last >= delay_minutes * 60
-                and routines.participates(uid, parent, scene, now, action=action)):
+                and (boosted or routines.participates(uid, parent, scene, now, action=action))):
             eligible.append(uid)
     return sorted(eligible, key=lambda uid: (activity.get(uid, 0), request_key("order", uid, now.date().isoformat())))
 
 
-async def write_as(uid, parent, task, *, now, pass_result=None, **context):
+def activity_scene(parent, routine, now, *, boosted):
+    if routine is None:
+        return None
+    scene = routines.current_scene(parent, routine, now)
+    if scene is not None or not boosted:
+        return scene
+    # A test-only off-hours visit. Keep the same fictional family and local
+    # clock, without claiming the parent is doing an activity from another shift.
+    local = now.astimezone(ZoneInfo(parent["timeZone"]))
+    return routines.Scene(
+        story=routine.story, description="A quiet moment to check in with other parents.",
+        kind="free", local_date=local.date().isoformat(), weekday=local.strftime("%A"),
+        local_hour=local.hour, window_key=f"trial-{int(now.timestamp()) // 3600}",
+        moment=routine.moments[int(now.timestamp() // 3600) % len(routine.moments)],
+        first_minute=0, end_minute=60,
+    )
+
+
+async def write_as(uid, parent, task, *, now, pass_result=None, boosted=False, **context):
     routine = routines.load_routines().get(parent["slug"])
-    scene = routines.current_scene(parent, routine, now) if routine else None
+    scene = activity_scene(parent, routine, now, boosted=boosted)
     if scene is None:
         return None
     local_moment = {
@@ -87,18 +112,21 @@ async def write_as(uid, parent, task, *, now, pass_result=None, **context):
     return result
 
 
-async def publish_question(eligible, personas, now):
+async def publish_question(eligible, personas, now, *, boosted=False):
     if not eligible:
         return None
+    limit = DAILY_QUESTION_LIMIT
     recent_questions = await community._select(
         "community_questions", lambda q: q.in_("author_id", list(personas))
         .gt("created_at", (now - timedelta(days=1)).isoformat())
-        .limit(DAILY_QUESTION_LIMIT), fields="author_id",
+        .limit(limit), fields="author_id",
     )
-    if len(recent_questions) >= DAILY_QUESTION_LIMIT:
+    if len(recent_questions) >= limit:
         return None
-    recent_authors = {row["author_id"] for row in recent_questions}
-    uid = next((candidate for candidate in eligible if candidate not in recent_authors), None)
+    recent_authors = Counter(row["author_id"] for row in recent_questions)
+    cap = BOOST_PERSONAL_LIMIT if boosted else 1
+    uid = min((candidate for candidate in eligible if recent_authors[candidate] < cap),
+              key=lambda candidate: recent_authors[candidate], default=None)
     if uid is None:
         return None
     parent = personas[uid]
@@ -106,16 +134,18 @@ async def publish_question(eligible, personas, now):
         "author_id", uid).order("created_at", desc=True))
     body = await write_as(
         uid, parent, "Ask other parents one specific question you would really want to ask today.",
-        now=now,
+        now=now, boosted=boosted,
         previous_question=(recent or {}).get("body"),
     )
     if body is None:
         return None
     local_day = now.astimezone(ZoneInfo(parent["timeZone"])).date().isoformat()
+    if boosted:
+        local_day += f"-trial-{int(now.timestamp()) // 1800}"
     result = await community.create_question(uid, community.QuestionIn(
         body=body, original_language=parent["language"], show_child_age=True,
         client_request_id=request_key("question", uid, local_day),
-    ), verified_bot_ids=personas.keys())
+    ), verified_bot_ids=personas.keys(), **({"boosted": True} if boosted else {}))
     return uid if result["created"] else None
 
 
@@ -172,14 +202,14 @@ async def _recent_human_questions(bot_ids, recent, after):
     )
 
 
-async def _respond_on_delivery(uid, qid, personas, now, *, fresh_fallback=None):
+async def _respond_on_delivery(uid, qid, personas, now, *, fresh_fallback=None, boosted=False):
     visible, delivery = await community._visible_question(uid, qid)
     if visible["status"] != "open" or not delivery or not _waiting_delivery(delivery, now):
         return False
     parent = personas[uid]
     body = await write_as(
         uid, parent, "Share a relevant personal experience in response to this bottle.",
-        now=now, question=visible["body"], pass_result=_MODEL_PASS,
+        now=now, boosted=boosted, question=visible["body"], pass_result=_MODEL_PASS,
     )
     if body is _MODEL_PASS:
         # Only this lease's unannounced reservation can be rolled back.
@@ -204,7 +234,7 @@ async def _respond_on_delivery(uid, qid, personas, now, *, fresh_fallback=None):
     return result["created"]
 
 
-async def _reply_to_human_bottle(eligible, personas, now, recent, visible_bots):
+async def _reply_to_human_bottle(eligible, personas, now, recent, visible_bots, *, boosted=False):
     bot_ids = list(personas)
     after = None
     attempts = 0
@@ -288,7 +318,7 @@ async def _reply_to_human_bottle(eligible, personas, now, recent, visible_bots):
                             "expires_at": expires_at.isoformat(),
                         })
                     attempts += 1
-                    if await _respond_on_delivery(uid, qid, personas, now, fresh_fallback=fresh_fallback):
+                    if await _respond_on_delivery(uid, qid, personas, now, fresh_fallback=fresh_fallback, boosted=boosted):
                         return uid
                 except community._UniqueViolation:
                     # Another writer claimed this same delivery. Recheck next
@@ -305,7 +335,7 @@ async def _reply_to_human_bottle(eligible, personas, now, recent, visible_bots):
     return None
 
 
-async def _reply_to_bot_matches(eligible, personas, now, recent, visible_bots):
+async def _reply_to_bot_matches(eligible, personas, now, recent, visible_bots, *, boosted=False):
     after = None
     attempts = 0
     for _ in range(_REPLY_SCAN_PAGES):
@@ -351,7 +381,7 @@ async def _reply_to_bot_matches(eligible, personas, now, recent, visible_bots):
                 continue
             attempts += 1
             try:
-                if await _respond_on_delivery(uid, row["question_id"], personas, now):
+                if await _respond_on_delivery(uid, row["question_id"], personas, now, boosted=boosted):
                     return uid
             except community.CommunityError as exc:
                 if exc.error_code not in _ROW_GONE:
@@ -363,7 +393,44 @@ async def _reply_to_bot_matches(eligible, personas, now, recent, visible_bots):
     return None
 
 
-async def reply_to_delivery(eligible, personas, now, *, human_first=True):
+async def _another_parent(eligible, personas, now, recent, visible_bots, *, boosted=False):
+    """At most two more perspectives, on existing deliveries only. Never rematch."""
+    rows = await _reply_rows(
+        "community_question_deliveries",
+        "id,question_id,recipient_id,seq,bottle:community_questions!inner(author_id)",
+        lambda q: q.in_("recipient_id", sorted(visible_bots)).eq("state", "waiting")
+        .gt("expires_at", now.isoformat()).eq("bottle.status", "open")
+        .gt("bottle.created_at", recent).not_.in_("bottle.author_id", list(personas))
+        .order("seq", desc=True).limit(60),
+    )
+    if not rows:
+        return None
+    replies = await _reply_rows(
+        "community_replies", "author_id,created_at,question_id",
+        lambda q: q.in_("question_id", sorted({row["question_id"] for row in rows}))
+        .in_("author_id", list(personas)),
+    )
+    visible = await _reply_account_visibility(sorted({r["bottle"]["author_id"] for r in rows}))
+    for row in rows:
+        uid, qid, author = row["recipient_id"], row["question_id"], row["bottle"]["author_id"]
+        prior = [r for r in replies if r["question_id"] == qid]
+        if (not visible.get(author) or not 1 <= len(prior) < 3
+                or any(r["author_id"] == uid or (community._parse_ts(r["created_at"]) or now)
+                       > now - timedelta(minutes=10) for r in prior)):
+            continue
+        if any(await community._blocked_between(uid, author)):
+            continue
+        try:
+            if await _respond_on_delivery(uid, qid, personas, now, boosted=boosted):
+                return uid
+        except community.CommunityError as exc:
+            if exc.error_code not in _ROW_GONE:
+                raise
+        break
+    return None
+
+
+async def reply_to_delivery(eligible, personas, now, *, human_first=True, boosted=False, human_only=False):
     """Answer one open bottle, reserving separate queue scans for each class."""
     eligible = [uid for uid in eligible if uid in personas]
     if not eligible:
@@ -373,15 +440,19 @@ async def reply_to_delivery(eligible, personas, now, *, human_first=True):
     if not visible_bots:
         return None
     recent = (now - timedelta(days=min(_REPLY_LOOKBACK_DAYS, community.DELIVERY_TTL_DAYS))).isoformat()
-    actions = ((_reply_to_human_bottle, True), (_reply_to_bot_matches, False))
+    actions = [(_reply_to_human_bottle, True)]
+    if boosted:
+        actions.append((_another_parent, True))
+    if not human_only:
+        actions.append((_reply_to_bot_matches, False))
     for action, human in actions if human_first else reversed(actions):
-        uid = await action(eligible, personas, now, recent, visible_bots)
+        uid = await action(eligible, personas, now, recent, visible_bots, boosted=boosted)
         if uid is not None:
             return uid, human
     return None
 
 
-async def continue_thread(eligible, personas, now):
+async def continue_thread(eligible, personas, now, *, boosted=False):
     if not eligible:
         return None
     recent = (now - timedelta(days=6)).isoformat()
@@ -397,7 +468,30 @@ async def continue_thread(eligible, personas, now):
         "community_replies", lambda q: q.in_("question_id", [item["id"] for item in own_questions])
         .gt("created_at", recent).order("seq", desc=True).limit(20),
     ) if own_questions else []
-    threads = {row["id"]: row for row in incoming_replies + own_replies}
+    # In a busy pool the newest synthetic replies can bury a tester turn.
+    # Select only routing metadata until the thread belongs to an available bot.
+    priority = []
+    if boosted:
+        touched = await _reply_rows(
+            "community_comments", "reply_id",
+            lambda q: q.not_.in_("author_id", list(personas)).gt("created_at", recent)
+            .order("seq", desc=True).limit(30))
+        on_bot = await _reply_rows(
+            "community_replies", "id,bottle:community_questions!inner(author_id)",
+            lambda q: q.in_("bottle.author_id", eligible).not_.in_("author_id", list(personas))
+            .gt("created_at", recent).order("seq", desc=True).limit(20))
+        ids = {r["id"] for r in on_bot}
+        reply_ids = {r["reply_id"] for r in touched if r.get("reply_id")}  # skip all-parent announcements
+        if reply_ids:
+            turns = await _reply_rows(
+                "community_replies", "id,author_id,bottle:community_questions!inner(author_id)",
+                lambda q: q.in_("id", sorted(reply_ids)))
+            ids.update(r["id"] for r in turns
+                       if r["author_id"] in eligible or r["bottle"]["author_id"] in eligible)
+        if ids:
+            priority = await community._select("community_replies", lambda q: q.in_("id", sorted(ids))
+                                               .order("seq", desc=True).limit(20))
+    threads = {row["id"]: row for row in priority + incoming_replies + own_replies}
     if not threads:
         return None
     questions = {q["id"]: q for q in await community._select(
@@ -405,12 +499,17 @@ async def continue_thread(eligible, personas, now):
         .eq("status", "open"),
     )}
     comments = await community._select(
-        "community_comments", lambda q: q.in_("reply_id", list(threads)).order("seq", desc=True).limit(160),
+        "community_comments", lambda q: q.in_("reply_id", list(threads)).order("seq", desc=True).limit(320),
     )
     by_thread = {reply_id: [] for reply_id in threads}
     for comment in comments:
         by_thread[comment["reply_id"]].append(comment)
-    for reply in threads.values():
+
+    def latest_is_bot(reply):
+        thread = by_thread[reply["id"]]
+        return (thread[0] if thread else reply)["author_id"] in personas
+
+    for reply in sorted(threads.values(), key=latest_is_bot):
         question = questions.get(reply["question_id"])
         if not question:
             continue
@@ -427,7 +526,7 @@ async def continue_thread(eligible, personas, now):
         parent = personas[uid]
         body = await write_as(
             uid, parent, "Continue this bottle thread. Respond to the latest message with something specific.",
-            now=now, question=question["body"], response=reply["body"],
+            now=now, boosted=boosted, question=question["body"], response=reply["body"],
             follow_ups=[{"mine": c["author_id"] == uid, "text": c["body"]} for c in reversed(thread)],
         )
         if body is None:
@@ -475,8 +574,15 @@ async def tick(authorization: str | None):
         return {"ok": True, "skipped": "paused"}
 
     now = datetime.now(timezone.utc)
+    until = community._parse_ts(state.get("boost_until"))
+    boosted = bool(until and until > now)
     prior = state.get("last_started_at")
-    if prior and community._parse_ts(prior) > now - timedelta(minutes=5):
+    started = community._parse_ts(prior)
+    finished = community._parse_ts(state.get("last_finished_at"))
+    busy = started and (not finished or finished < started)
+    # A slow prior tick gets longer than its entire bounded call budget.
+    spacing = 90 if boosted and not busy else 300
+    if started and started > now - timedelta(seconds=spacing):
         return {"ok": True, "skipped": "recent_tick"}
 
     def claim(query):
@@ -488,31 +594,51 @@ async def tick(authorization: str | None):
     activity = state["last_activity"]
     counts = {"questions": 0, "replies": 0, "human_replies": 0, "bot_replies": 0,
               "follow_ups": 0, "errors": 0, "routine_profiles": 0, "available_scenes": 0}
+    counts.update(chats=0, boosted=boosted)
+    trial = {"boosted": True} if boosted else {}
+    next_due = {}
+    if boosted:
+        last = state.get("last_result") or {}
+        if last.get("boost_until") == state["boost_until"]:
+            next_due.update(last.get("next_due") or {})
+        counts.update(boost_until=state["boost_until"], next_due=next_due)
     try:
         personas = await verified_personas()
         routine_map = routines.load_routines()
-        scenes = {uid: routines.current_scene(parent, routine_map[parent["slug"]], now)
+        scenes = {uid: activity_scene(parent, routine_map[parent["slug"]], now, boosted=boosted)
                   for uid, parent in personas.items() if parent["slug"] in routine_map}
         counts["routine_profiles"] = len(scenes)
         counts["available_scenes"] = sum(scene is not None for scene in scenes.values())
-        actions = [("replies", reply_to_delivery), ("follow_ups", continue_thread),
-                   ("questions", publish_question)]
-        for label, action in actions:
+        from backend.alpha_community_chat_activity import chat_once
+
+        for label in ("chats", "replies", "follow_ups", "questions"):
+            due = not boosted or next_due.get(label, 0) <= now.timestamp()
+            if not due and label != "replies":
+                continue
             try:
-                with anyio.fail_after(43):
-                    eligible = eligible_parents(personas, activity, scenes, now, action=label)
-                    if label == "replies":
-                        # Keep one in three slots available to bot-to-bot matches.
-                        human_first = int(now.timestamp()) // (TICK_MINUTES * 60) % 3 != 2
-                        reply = await action(eligible, personas, now, human_first=human_first)
-                        uid = reply[0] if reply else None
-                        if reply:
-                            counts["human_replies" if reply[1] else "bot_replies"] += 1
+                with anyio.fail_after(34):
+                    if label == "chats":
+                        uid = await chat_once(personas, now, boosted=boosted)
                     else:
-                        uid = await action(eligible, personas, now)
+                        eligible = eligible_parents(personas, activity, scenes, now, action=label, **trial)
+                        if label == "replies":
+                            human_first = boosted or int(now.timestamp()) // (TICK_MINUTES * 60) % 3 != 2
+                            options = {"boosted": True, "human_only": not due} if boosted else {}
+                            reply = await reply_to_delivery(eligible, personas, now,
+                                                            human_first=human_first, **options)
+                            uid = reply[0] if reply else None
+                            if reply:
+                                counts["human_replies" if reply[1] else "bot_replies"] += 1
+                        elif label == "follow_ups":
+                            uid = await continue_thread(eligible, personas, now, **trial)
+                        else:
+                            uid = await publish_question(eligible, personas, now, **trial)
                 if uid:
                     activity[uid] = int(now.timestamp())
                     counts[label] += 1
+                    if boosted and label in BOOST_INTERVALS and not (label == "replies" and counts["human_replies"]):
+                        # Allow for normal scheduler jitter without accumulating drift.
+                        next_due[label] = int(now.timestamp()) + BOOST_INTERVALS[label] * 60 - 30
             except Exception as exc:
                 counts["errors"] += 1
                 LOG.warning("Alpha community simulation %s failed: %s", label, type(exc).__name__)

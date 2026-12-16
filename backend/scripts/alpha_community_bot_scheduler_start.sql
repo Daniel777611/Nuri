@@ -1,5 +1,7 @@
 -- Run only on Nuri-Testing (kyxnnrmyzmdutqylsxpw) as postgres.
 -- Apply setup and deploy/verify the gated Alpha backend endpoint first.
+-- Run the HTTP tick every ten minutes normally. The database checks the
+-- trial deadline every two minutes and skips intermediate requests after expiry.
 
 begin;
 
@@ -25,7 +27,7 @@ create extension if not exists pg_net;
 
 select cron.schedule(
     'nuri-alpha-community-bot-tick',
-    '*/10 * * * *',
+    '*/2 * * * *',
     $tick$
     select net.http_post(
         url := 'https://nuri-git-testing-backend-alpha-ordashtech.vercel.app/api/internal/alpha-community-bots/tick',
@@ -38,7 +40,11 @@ select cron.schedule(
     )
     from vault.decrypted_secrets as credential
     where credential.name = 'nuri_alpha_community_bot_scheduler_token'
-      and exists (select 1 from public.alpha_community_bot_scheduler where id = 1 and enabled);
+      and exists (
+          select 1 from public.alpha_community_bot_scheduler
+          where id = 1 and enabled
+            and (boost_until > now() or extract(minute from now())::integer % 10 = 0)
+      );
     $tick$
 );
 

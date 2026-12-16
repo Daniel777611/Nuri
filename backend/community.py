@@ -86,6 +86,9 @@ MEDIA_BUCKET = os.getenv("COMMUNITY_MEDIA_BUCKET", "community-media")
 MEDIA_MAX_BYTES = 2_500_000  # the existing NURI single-image ceiling
 MEDIA_MIMES = {"image/jpeg": "jpeg", "image/png": "png", "image/webp": "webp"}
 AI_MODEL = os.getenv("COMMUNITY_AI_MODEL", "gpt-5-mini")
+# Alpha virtual parents and matchmaking share the working Alpha chat family.
+# Preserve the independent translation override and all non-Alpha routes.
+ALPHA_PARENT_MODEL = os.getenv("ALPHA_COMMUNITY_PARENT_MODEL", "").strip() or "gpt-5.4-mini"
 # Translation has a separate model so that changes to matching/polishing
 # cannot break both message and bottle translation at the same time.
 TRANSLATION_MODEL = os.getenv("COMMUNITY_TRANSLATION_MODEL", "").strip() or "gpt-5.4-mini"
@@ -1092,7 +1095,10 @@ async def _complete(call_site: str, uid: str, system: str, text: str, **completi
     if not client:
         raise CommunityError("STORAGE_OR_SERVICE_UNAVAILABLE", "AI is unavailable")
     model = AI_MODEL
-    if call_site in ("community.translate", "community.translate_bottle_replies") and runtime.alpha_features_available():
+    if call_site in ("community.alpha_parent", "community.match") and runtime.alpha_features_available():
+        model = ALPHA_PARENT_MODEL
+        completion_options["store"] = False
+    elif call_site in ("community.translate", "community.translate_bottle_replies") and runtime.alpha_features_available():
         model = TRANSLATION_MODEL
         completion_options["store"] = False
         if model.startswith("gpt-5-mini"):
@@ -1413,12 +1419,12 @@ async def _timed_complete(uid: str, system: str, text: str) -> str:
 
 
 async def _recent_synthetic_bottle_recipients(
-    recipients: list[str], verified_bot_ids: AbstractSet[str],
+    recipients: list[str], verified_bot_ids: AbstractSet[str], *, boosted: bool = False,
 ) -> set[str]:
     """Check delivery time and synthetic authorship without reading any bodies."""
     if not recipients:
         return set()
-    cutoff = _iso(_now() - _SYNTHETIC_BOTTLE_COOLDOWN)
+    cutoff = _iso(_now() - (timedelta(minutes=75) if boosted else _SYNTHETIC_BOTTLE_COOLDOWN))
     sb = _sb()
     result = await _db(lambda: sb.table("community_question_deliveries")
                        .select("recipient_id,community_questions!inner(author_id)")
@@ -1430,7 +1436,7 @@ async def _recent_synthetic_bottle_recipients(
 
 async def _synthetic_bottle_targets(
     question: dict, ranked: list[str], features: dict[str, dict], asker: dict,
-    profiles: dict[str, dict], verified_bot_ids: AbstractSet[str],
+    profiles: dict[str, dict], verified_bot_ids: AbstractSet[str], *, boosted: bool = False,
 ) -> list[str]:
     from backend.alpha_community_seed import ABOUT_PREFIX
 
@@ -1444,10 +1450,12 @@ async def _synthetic_bottle_targets(
             uid for uid in ranked
             if uid not in verified_bot_ids
             and not str(profiles[uid].get("about") or "").startswith(ABOUT_PREFIX)
-            and _fit(asker, features[uid]) >= _SYNTHETIC_BOTTLE_MIN_REAL_FIT
+            # The test pool can have zero city matches. Preserve rank, visibility,
+            # blocks, and at most one tester per synthetic bottle.
+            and (boosted or _fit(asker, features[uid]) >= _SYNTHETIC_BOTTLE_MIN_REAL_FIT)
         ]
         try:
-            recent = await _recent_synthetic_bottle_recipients(real_ranked, verified_bot_ids)
+            recent = await _recent_synthetic_bottle_recipients(real_ranked, verified_bot_ids, boosted=boosted)
         except CommunityError:
             # Failure to establish a recipient's cooldown never opens a slot.
             recent = set(real_ranked)
@@ -1457,7 +1465,7 @@ async def _synthetic_bottle_targets(
     return bot_ranked[:fanout]
 
 
-async def _deliver(question: dict, *, verified_bot_ids: AbstractSet[str] | None = None) -> int:
+async def _deliver(question: dict, *, verified_bot_ids: AbstractSet[str] | None = None, boosted: bool = False) -> int:
     """Hand a new question to up to DELIVERY_FANOUT parents (meeting D04).
 
     Eligible: other parents with a visible community profile and no block in
@@ -1496,7 +1504,7 @@ async def _deliver(question: dict, *, verified_bot_ids: AbstractSet[str] | None 
     # Ties are broken at random so the same parents are not always first.
     ranked = sorted(eligible, key=lambda uid: (_fit(asker, features[uid]), random.random()), reverse=True)
     if synthetic_author:
-        chosen = await _synthetic_bottle_targets(question, ranked, features, asker, profiles, bot_ids)
+        chosen = await _synthetic_bottle_targets(question, ranked, features, asker, profiles, bot_ids, boosted=boosted)
     else:
         shortlist = await _ai_rank(question, ranked[:MATCH_SHORTLIST], features, asker)
         chosen = (shortlist + ranked[MATCH_SHORTLIST:])[:DELIVERY_FANOUT]
@@ -1517,7 +1525,7 @@ async def _deliver(question: dict, *, verified_bot_ids: AbstractSet[str] | None 
 
 
 async def create_question(
-    uid: str, body: QuestionIn, *, verified_bot_ids: AbstractSet[str] | None = None,
+    uid: str, body: QuestionIn, *, verified_bot_ids: AbstractSet[str] | None = None, boosted: bool = False,
 ) -> dict:
     await _require_profile(uid)
     text = _clean_text(body.body, field="body", max_len=QUESTION_MAX)
@@ -1549,7 +1557,7 @@ async def create_question(
         if verified_bot_ids is None:
             await _deliver(row)
         else:
-            await _deliver(row, verified_bot_ids=verified_bot_ids)
+            await _deliver(row, verified_bot_ids=verified_bot_ids, boosted=boosted)
     deliveries = await _select("community_question_deliveries", lambda q: q.eq("question_id", row["id"]))
     return {
         "question": await _question_dto(uid, row),
@@ -2350,7 +2358,8 @@ async def list_messages(uid: str, conversation_id: str, cursor: Optional[str] = 
             "next_cursor": next_cursor, "has_more": has_more}
 
 
-async def send_message(uid: str, conversation_id: str, body: MessageIn) -> dict:
+async def send_message(uid: str, conversation_id: str, body: MessageIn, *,
+                       expected_last_seq: int | None = None) -> dict:
     conv, other = await _member_conversation(uid, conversation_id)
     text = _clean_text(body.text, field="text", max_len=MESSAGE_MAX, required=not body.media_ids)
     if len(set(body.media_ids)) != len(body.media_ids):
@@ -2370,6 +2379,11 @@ async def send_message(uid: str, conversation_id: str, body: MessageIn) -> dict:
             raise CommunityError("MEDIA_NOT_READY_OR_NOT_OWNED", "An attachment is not ready",
                                  extra={"media_id": media_id})
         media_rows.append(row)
+    if expected_last_seq is not None:
+        latest = await _select("community_messages", lambda q: q.eq("conversation_id", conversation_id)
+                               .order("seq", desc=True).limit(1), fields="seq")
+        if conv.get("last_message_seq") != expected_last_seq or not latest or latest[0]["seq"] != expected_last_seq:
+            raise CommunityError("VERSION_CONFLICT", "A newer message is available")
     message, created = await _create_once(
         "community_messages", match={"sender_id": uid}, key_col="client_message_id",
         key=body.client_message_id, fingerprint=fp,

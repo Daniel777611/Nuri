@@ -139,3 +139,106 @@ async def test_writer_gets_an_individual_local_scene_and_can_pass(monkeypatch):
     monkeypatch.setattr(bots.routines, "current_scene", lambda *_args: None)
     assert await bots.write_as("active", PERSONAS["active"], "Reply", now=NOW) is None
     assert len(calls) == 1
+
+
+@pytest.mark.anyio
+async def test_trial_leases_cadence_human_queue_and_expiry(monkeypatch):
+    from backend import alpha_community_chat_activity as chats
+    db = FakeDB()
+    db.rows(bots.TABLE).append({
+        "id": 1, "enabled": True, "last_started_at": None, "last_activity": {},
+        "boost_until": (NOW + timedelta(hours=1)).isoformat(),
+    })
+    state = db.rows(bots.TABLE)[0]
+    monkeypatch.setattr(runtime, "get_supabase", lambda: db)
+
+    class Clock(datetime):
+        instant = NOW
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.instant.astimezone(tz)
+
+    async def authorize(_authorization):
+        return dict(state)
+
+    async def personas():
+        return PERSONAS
+
+    slots = []
+
+    async def reply(eligible, personas, now, **kwargs):
+        slots.append((now, kwargs.get("human_only")))
+        if now == NOW + timedelta(minutes=2):
+            return "active", True
+        if not kwargs.get("human_only"):
+            return "quiet", False
+
+    async def post(*args, **kwargs):
+        return "active"
+
+    async def chat(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(bots, "datetime", Clock)
+    monkeypatch.setattr(bots, "authorize_scheduler", authorize)
+    monkeypatch.setattr(bots, "verified_personas", personas)
+    monkeypatch.setattr(bots.routines, "load_routines", lambda: dict(PERSONAS))
+    monkeypatch.setattr(bots.routines, "current_scene", lambda *args: object())
+    monkeypatch.setattr(bots, "reply_to_delivery", reply)
+    monkeypatch.setattr(bots, "publish_question", post)
+    monkeypatch.setattr(bots, "continue_thread", post)
+    monkeypatch.setattr(chats, "chat_once", chat)
+    first = await bots.tick(None)
+    assert first["boosted"] and first["questions"] == first["bot_replies"] == first["follow_ups"] == 1
+    assert (await bots.tick(None))["skipped"] == "recent_tick"
+    Clock.instant += timedelta(minutes=2)
+    second = await bots.tick(None)
+    assert second["human_replies"] == 1 and not second["questions"] and not second["follow_ups"]
+    assert second["next_due"]["replies"] == first["next_due"]["replies"]
+    Clock.instant = NOW + timedelta(minutes=bots.BOOST_INTERVALS["replies"])
+    assert (await bots.tick(None))["bot_replies"] == 1
+    assert [slot[1] for slot in slots] == [False, True, False]
+    state["last_finished_at"] = None
+    Clock.instant += timedelta(minutes=2)
+    assert (await bots.tick(None))["skipped"] == "recent_tick"
+    Clock.instant = NOW + timedelta(hours=1)
+    normal = await bots.tick(None)
+    assert normal["boosted"] is False and "next_due" not in normal
+    Clock.instant += timedelta(minutes=2)
+    assert (await bots.tick(None))["skipped"] == "recent_tick"
+
+
+def test_trial_keeps_round_the_clock_coverage_and_normal_hours_intact():
+    routines = bots.routines.load_routines()
+    parents = bots.registered_personas()
+    for hour in range(24):
+        now = NOW + timedelta(hours=hour)
+        scenes = {uid: bots.activity_scene(p, routines[p["slug"]], now, boosted=True)
+                  for uid, p in parents.items()}
+        assert len(bots.eligible_parents(parents, {}, scenes, now, action="questions", boosted=True)) == len(parents)
+        for uid, p in parents.items():
+            routine = routines[p["slug"]]
+            assert scenes[uid].story == routine.story
+            assert bots.activity_scene(p, routine, now, boosted=False) == bots.routines.current_scene(p, routine, now)
+
+
+@pytest.mark.anyio
+async def test_alpha_parent_model_only_in_alpha(monkeypatch):
+    calls = []
+
+    async def create(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="sample"))])
+
+    monkeypatch.setattr(runtime, "aoai", SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+    monkeypatch.setattr(community.llm_usage, "record", lambda *args, **kwargs: None)
+    monkeypatch.setattr(community, "AI_MODEL", "base")
+    monkeypatch.setattr(community, "ALPHA_PARENT_MODEL", "trial")
+    monkeypatch.setattr(community, "TRANSLATION_MODEL", "translation")
+    for alpha in (False, True):
+        monkeypatch.setattr(runtime, "alpha_features_available", lambda: alpha)
+        for site in ("community.alpha_parent", "community.match", "community.translate"):
+            assert await community._complete(site, "virtual", "system", "sample") == "sample"
+    assert [c["model"] for c in calls] == ["base"] * 3 + ["trial", "trial", "translation"]
+    assert all(c["store"] is False for c in calls[3:])

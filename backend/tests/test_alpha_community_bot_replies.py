@@ -332,3 +332,42 @@ def test_row_conflict_can_continue_but_storage_failure_is_reported(world, monkey
         world.tick()
     assert out.value.error_code == "STORAGE_OR_SERVICE_UNAVAILABLE"
     assert len(world.db.rows("community_question_deliveries")) == 2
+
+
+def test_boost_waits_between_distinct_parents_and_caps_at_three(world, monkeypatch):
+    personas = dict(PERSONAS, **{"third": {"language": "en"}, "fourth": {"language": "en"}})
+    for uid in ("third", "fourth"):
+        world.db.table("community_profiles").insert({"user_id": uid, "display_name": uid}).execute()
+    question = world.ask("one test question")
+    for uid in personas:
+        world.deliver(question, uid)
+
+    def trial(offset):
+        now = NOW + timedelta(minutes=offset)
+        world.db.real_time = False
+        world.db._clock = now
+        monkeypatch.setattr(community, "_now", lambda: now)
+        return asyncio.run(bots.reply_to_delivery(list(personas), personas, now, boosted=True, human_only=True))
+
+    assert trial(0) == ("bot-zh", True)
+    assert trial(2) is None
+    assert trial(10) is None  # the row committed a millisecond after the initial tick
+    assert trial(12)[1] and trial(24)[1]
+    assert trial(36) is None
+    replies = world.db.rows("community_replies")
+    assert len({r["author_id"] for r in replies}) == len(replies) == 3
+    assert len(world.db.rows("community_question_deliveries")) == 4
+
+
+def test_broadcast_without_reply_id_is_not_a_private_thread(world, monkeypatch):
+    world.db.table("community_comments").insert({
+        "author_id": "asker", "reply_id": None, "body": "hi everyone", "created_at": NOW.isoformat(),
+    }).execute()
+    original = bots._reply_rows
+
+    async def checked(table, fields, build):
+        assert fields != "id,author_id,bottle:community_questions!inner(author_id)"
+        return await original(table, fields, build)
+
+    monkeypatch.setattr(bots, "_reply_rows", checked)
+    assert asyncio.run(bots.continue_thread(ELIGIBLE, PERSONAS, NOW, boosted=True)) is None

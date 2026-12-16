@@ -16,6 +16,7 @@ create table if not exists public.alpha_community_bot_scheduler (
     last_result jsonb not null default '{}'::jsonb
 );
 
+alter table public.alpha_community_bot_scheduler add column if not exists boost_until timestamptz;
 alter table public.alpha_community_bot_scheduler enable row level security;
 revoke all on table public.alpha_community_bot_scheduler
     from public, anon, authenticated, service_role;
