@@ -101,7 +101,7 @@ async def test_check_in_only_once_after_read_two_way_exchange_and_only_boosted(d
 
 @pytest.mark.parametrize("barrier", [
     "disabled", "silent", "unread", "recent", "other_chat", "unread_elsewhere", "muted",
-    "declined", "revoked", "disconnected", "blocked", "other_block", "hidden", "unverified", "opt_out",
+    "declined", "revoked", "disconnected", "blocked", "other_block", "unverified", "opt_out",
 ])
 async def test_check_in_suppression(db, monkeypatch, barrier):
     if barrier == "silent":
@@ -118,9 +118,8 @@ async def test_check_in_suppression(db, monkeypatch, barrier):
         if barrier == "unread_elsewhere":
             for bot in BOTS[1:3]:
                 message(db, connect(db, bot), bot, timedelta(days=1))
-        if barrier in {"muted", "hidden"}:
-            db.rows("community_preferences").append({"user_id": TESTER, "profile_hidden": barrier == "hidden",
-                                                      "parent_message_notifications_enabled": barrier != "muted"})
+        if barrier == "muted":
+            db.rows("community_preferences").append({"user_id": TESTER, "parent_message_notifications_enabled": False})
         if barrier in {"declined", "revoked"}:
             db.rows("community_ai_consent_requests").append({"conversation_id": conv["id"], "state": barrier})
         if barrier == "disconnected":
@@ -139,7 +138,7 @@ async def test_check_in_suppression(db, monkeypatch, barrier):
 async def test_only_connected_verified_bot_and_real_parent_in_window(db):
     message(db, connect(db, BOTS[0], BOTS[1]), BOTS[1], timedelta(days=2))
     message(db, connect(db, "other"), TESTER, timedelta(days=1))
-    message(db, connect(db, BOTS[2]), TESTER, timedelta(days=14, seconds=1))
+    message(db, connect(db, BOTS[2]), TESTER, timedelta(days=30, seconds=1))
     message(db, connect(db, BOTS[3]), TESTER, timedelta(minutes=10), "Stop please")
     message(db, connect(db, BOTS[4]), TESTER, timedelta(minutes=10))
     db.rows("community_relationships")[-1]["state"] = "disconnected"
@@ -240,3 +239,22 @@ async def test_one_boosted_check_in_after_a_read_invitation_greeting(db, read, d
         db.rows("community_read_cursors")[0]["last_read_seq"] = conv["last_message_seq"]
         assert await chat.chat_once(PERSONAS, NOW + timedelta(hours=7), boosted=True) is None
         assert len(db.rows("community_messages")) == 2
+
+
+async def test_trial_replies_to_pending_messages_for_existing_contact_only(db):
+    conv = connect(db)
+    message(db, conv, TESTER, timedelta(days=23))
+    db.rows("community_preferences").append({"user_id": TESTER, "profile_hidden": True})
+    assert await chat.chat_once(PERSONAS, NOW, boosted=False) is None
+    assert await chat.chat_once(PERSONAS, NOW, boosted=True) == BOTS[0]
+    assert await chat.chat_once(PERSONAS, NOW + timedelta(minutes=2), boosted=True) is None
+
+
+@pytest.mark.parametrize("state,eligible", [("active", True), ("disconnected", False)])
+async def test_hiding_from_discovery_keeps_existing_friendships_only(db, state, eligible):
+    conv = connect(db)
+    message(db, conv, BOTS[0], timedelta(days=20), read=True)
+    db.rows("community_messages")[-1]["client_message_id"] = bots.request_key("tester-greeting", "welcome")
+    db.rows("community_preferences").append({"user_id": TESTER, "profile_hidden": True})
+    db.rows("community_relationships")[0]["state"] = state
+    assert await chat.chat_once(PERSONAS, NOW, boosted=True) == (BOTS[0] if eligible else None)

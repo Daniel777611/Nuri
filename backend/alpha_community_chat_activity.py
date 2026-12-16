@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from backend import alpha_community_bots as bots, community, runtime
 
 _LOOKBACK = timedelta(days=14)
-_GREETING_LOOKBACK = timedelta(days=30)
+_TRIAL_LOOKBACK = timedelta(days=30)
 _THREAD_GAP = timedelta(hours=6)
 _PERSON_GAP = timedelta(hours=1)
 _GONE = {"VERSION_CONFLICT", "NOT_FOUND_OR_NOT_ACCESSIBLE", "BLOCKED_OR_DISCONNECTED", "RELATIONSHIP_NOT_ALLOWED"}
@@ -112,7 +112,7 @@ class Turn:
 
 async def _queue(bot_ids, now, boosted):
     cutoff = now - _LOOKBACK
-    scan_from = now - _GREETING_LOOKBACK if boosted else cutoff
+    scan_from = now - _TRIAL_LOOKBACK if boosted else cutoff
     registered = bots.registered_personas()
     turns, last_sent = [], {}
     for side, peer in (("user_low", "user_high"), ("user_high", "user_low")):
@@ -139,7 +139,7 @@ async def _queue(bot_ids, now, boosted):
             # A tester-initiated friendship may have only a read welcome.
             # Verify its origin separately before sending one follow-up.
             greeting = proactive and len(history) == 1 and boosted
-            if not when or not (scan_from if greeting else cutoff) <= when <= now:
+            if not when or not scan_from <= when <= now:
                 continue
             if proactive:
                 if not greeting and (len(history) < 2 or history[1]["sender_id"] != human
@@ -161,7 +161,9 @@ async def _queue(bot_ids, now, boosted):
 
 async def _can_check_in(turn, now):
     prefs = await community._preferences(turn.human)
-    if not prefs["parent_message_notifications_enabled"] or prefs["profile_hidden"]:
+    # _may_message requires an active contact. As with _visible_target,
+    # hiding a profile only prevents discovery by new contacts.
+    if not prefs["parent_message_notifications_enabled"]:
         return False
     denied = await community._select("community_ai_consent_requests", lambda q: q.eq("conversation_id", turn.chat)
                                      .in_("state", ["declined", "revoked"]).limit(1), fields="id")
@@ -214,9 +216,11 @@ async def _send(turn, now):
         if not welcome or not str(welcome[0].get("client_message_id")).startswith("alpha-parent-tester-greeting-"):
             return False
     else:
+        # Only the pending turn itself may be older than the normal window.
+        since = min(now - _LOOKBACK, turn.when)
         history = await community._select(
             "community_messages", lambda q: q.eq("conversation_id", turn.chat)
-            .gte("created_at", (now - _LOOKBACK).isoformat()).order("seq", desc=True).limit(2),
+            .gte("created_at", since.isoformat()).order("seq", desc=True).limit(2),
             fields="seq,sender_id,body",
         )
         if not history or history[0]["seq"] != turn.seq:
