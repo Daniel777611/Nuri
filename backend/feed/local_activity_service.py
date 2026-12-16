@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
@@ -205,8 +206,6 @@ def _eligible_items(items: list, day: date, now: datetime) -> list[dict]:
 
 
 def _for_family(item: dict, children: list[dict], locale: str) -> dict | None:
-    from backend.feed.local_activities import _copy
-
     event_day = _date_value(item.get("start_date"))
     if not event_day:
         return None
@@ -224,8 +223,27 @@ def _for_family(item: dict, children: list[dict], locale: str) -> dict | None:
     ]
     if not any(start <= age <= end for age in ages if age is not None for start, end in applicable):
         return None
-    target = item["age_label"]
-    return {**item, "match_reason": _copy(
+    return localized_labels(item, locale)
+
+
+def localized_labels(item: dict, locale: str) -> dict:
+    """Re-render Nuri's labels when a verified snapshot outlives a language switch."""
+    from backend.feed.local_activities import _AGE_NAMES, _copy
+
+    def age_label(part: str) -> str:
+        for labels in (*_AGE_NAMES.values(), ("全年龄", "All ages", "全年齡")):
+            if part in labels:
+                return _copy(locale, *labels)
+        match = re.fullmatch(r"(\d+[–-]\d+)\s*(years|months|个月|個月|岁|歲)", part)
+        if not match:
+            return part
+        months = match[2] in {"months", "个月", "個月"}
+        return match[1] + (_copy(locale, "个月", " months", "個月") if months else _copy(locale, "岁", " years", "歲"))
+
+    target = ", ".join(age_label(label.strip()) for label in item["age_label"].split(","))
+    if item.get("cost") in ("免费", "Free", "免費"):
+        item = {**item, "cost": _copy(locale, "免费", "Free", "免費")}
+    return {**item, "age_label": target, "match_reason": _copy(
         locale, f"主办方标注的适龄范围是{target}，与您家孩子在活动当天的年龄相符。",
         f"The organizer’s age guidance ({target}) matches your child’s age on the event date.",
         f"主辦方標註的適齡範圍是{target}，與您家孩子在活動當天的年齡相符。",
@@ -294,7 +312,10 @@ async def recommendations(sb: Any, uid: str, *, locale: str, now: datetime,
     selected = (bands[start:] + bands[:start])[:_MAX_AGE_BANDS]
     scope = {"bands": selected, "locale": locale}
     snapshot = area.get("snapshot") or {}
-    age = _snapshot_age(area, now) if snapshot.get("scope") == scope else None
+    # Locale changes presentation only. A fresh snapshot is still usable while
+    # next_search_at prevents another discovery. Keep the family-band boundary.
+    saved_scope = snapshot.get("scope") or {}
+    age = _snapshot_age(area, now) if saved_scope.get("bands") == selected else None
     previous = [scoped for item in _eligible_items(snapshot.get("items") or [], day, now)
                 if (scoped := _for_family(item, children, locale))] if age is not None else []
     if age is not None and age < _REFRESH_AFTER:
@@ -367,31 +388,44 @@ async def find_activity(sb: Any, uid: str, item_id: str, *,
                         now: datetime, day: date, revision: str | None = None,
                         allow_ended: bool = False) -> dict | None:
     """Only an explicit read of an existing detail link may include a past event."""
+    rows = await find_activities(sb, uid, [item_id], now=now, day=day, revision=revision, allow_ended=allow_ended)
+    return rows.get(item_id)
+
+
+async def find_activities(sb: Any, uid: str, item_ids: list[str], *,
+                          now: datetime, day: date, revision: str | None = None,
+                          allow_ended: bool = False) -> dict[str, dict]:
+    """Resolve a batch with the same account, freshness and age checks as a single read."""
     if not enabled():
-        return None
+        return {}
     area = await load_area(sb, uid)
     if not area.get("enabled") or _snapshot_age(area, now) is None:
-        return None
+        return {}
     if revision is not None and revision != str(area.get("revision")):
-        return None
+        return {}
     snapshot = area.get("snapshot") or {}
+    wanted = set(item_ids)
+    result = {}
+    children = None
     for item in [*(snapshot.get("items") or []), *(snapshot.get("recent") or [])]:
-        if not isinstance(item, dict) or item.get("id") != item_id:
+        if not isinstance(item, dict) or item.get("id") not in wanted:
             continue
+        wanted.remove(item["id"])
         through = _date_value(item.get("_valid_through"))
         ends = _verified_end(item)
         if through is None or day > through or ends is None or (now >= ends and not allow_ended):
             continue
-        _, children = await family_store.load_profile(uid)
+        if children is None:
+            _, children = await family_store.load_profile(uid)
         locale = (snapshot.get("scope") or {}).get("locale", "zh-CN")
         scoped = _for_family(item, children, locale)
         if not scoped:
-            return None
+            continue
         public = {k: v for k, v in scoped.items() if not k.startswith("_")}
         if now >= ends:
             public["event_ended"] = True
             # Older clients display a booking button whenever a URL is present.
             for key in ("registration_url", "registration_required", "registration_closes_at", "registration_notes"):
                 public.pop(key, None)
-        return public
-    return None
+        result[item["id"]] = public
+    return result

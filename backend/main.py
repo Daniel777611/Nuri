@@ -69,7 +69,7 @@ from backend import (
 from backend.feed import checkin as feed_checkin
 from backend.feed import daily_post as feed_daily_post
 from backend.feed import daily_video as feed_daily_video
-from backend.feed import push_content, push_feedback
+from backend.feed import activity_translation, push_content, push_feedback
 from backend.feed import delivery as feed_delivery
 from backend.feed import local_activity_service as local_activities
 from backend.feed import signals as feed_signals
@@ -419,7 +419,9 @@ async def _protect_personalized_feed_cache(request: Request, call_next):
                 )
     response = await call_next(request)
     path = request.url.path
-    is_private_feed = path.endswith(("/feed/personalized", "/feed/daily-post", "/feed/daily-video")) or bool(
+    is_private_feed = path.startswith("/api/feed/local-activities") or path.endswith(
+        ("/feed/personalized", "/feed/daily-post", "/feed/daily-video")
+    ) or bool(
         re.search(r"/feed/daily-(?:post|video)/", path)
     ) or bool(
         re.search(r"/feed/[^/]+/(?:detail|research)$", path)
@@ -7286,10 +7288,46 @@ async def _read_local_activity(item_id: str, uid: str, *, allow_ended: bool = Fa
 
 
 @api.get("/feed/local-activities/{item_id}")
-async def read_local_activity(item_id: str, uid: str = Depends(_req_uid)):
+async def read_local_activity(
+    item_id: str, uid: str = Depends(_req_uid), locale: Literal["en", "zh-CN", "zh-TW"] | None = None,
+):
     item = await _read_local_activity(item_id, uid, allow_ended=True)
+    if locale is not None:
+        item = local_activities.localized_labels(item, locale)
     await alpha_usage.record(uid, "alpha_local_recommendations", "open", target_id=item_id)
     return push_content.enrich("local_activity", item) if runtime.alpha_features_available() else item
+
+
+@api.post("/feed/local-activities/translations")
+async def translate_local_activities(
+    body: activity_translation.TranslationRequest, uid: str = Depends(_req_uid),
+):
+    if not runtime.alpha_features_available() or not local_activities.enabled():
+        raise HTTPException(404, "Local activities unavailable")
+    if body.ai_consent_version != community.NURI_AI_CONSENT_VERSION:
+        raise HTTPException(403, "Current AI consent is required")
+    sb = _require_push_storage()
+
+    async def resolve():
+        now, day = await _local_activity_clock(sb, uid)
+        return await local_activities.find_activities(
+            sb, uid, body.item_ids, now=now, day=day, allow_ended=True,
+        )
+
+    try:
+        rows = await resolve()
+        translated = await activity_translation.translate(rows, body.locale)
+        if translated:
+            # A location change, expired recommendation or newly ended event
+            # must also take effect while the model is working.
+            current = await resolve()
+            translated = [
+                row for row in translated if row["id"] in current and
+                activity_translation.source(current[row["id"]]) == activity_translation.source(rows[row["id"]])
+            ]
+        return {"locale": body.locale, "items": translated}
+    except Exception as exc:
+        raise HTTPException(503, "Activity translation unavailable") from exc
 
 
 class LocalActivityEventIn(BaseModel):
