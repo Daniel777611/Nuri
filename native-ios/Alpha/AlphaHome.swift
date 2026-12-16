@@ -839,7 +839,8 @@ private struct AlphaWorkspace: View {
                 }
 #if !NURI_PUBLIC
                 NavigationLink {
-                    AlphaPushNearbyActivities(activityID: nil, token: token, chinese: chinese, onUnauthorized: expireSession)
+                    AlphaPushNearbyActivities(activityID: nil, token: token, languageCode: languageCode,
+                                              aiAllowed: aiAllowed, onUnauthorized: expireSession)
                         .navigationBarHidden(false)
                 } label: {
                     VStack(alignment: .leading) {

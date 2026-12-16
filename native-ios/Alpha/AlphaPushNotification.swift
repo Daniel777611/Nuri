@@ -116,7 +116,8 @@ private struct AlphaPushDestination: View {
 #endif
 #if !NURI_PUBLIC
             case .nearby(let activityID):
-                AlphaPushNearbyActivities(activityID: activityID, token: token, chinese: chinese, onUnauthorized: onUnauthorized)
+                AlphaPushNearbyActivities(activityID: activityID, token: token, languageCode: locale.identifier,
+                                          aiAllowed: aiAllowed, onUnauthorized: onUnauthorized)
 #endif
             case .error(let message, let retry):
                 VStack(spacing: 16) {
@@ -404,9 +405,15 @@ private struct AlphaPushDestination: View {
 struct AlphaPushNearbyActivities: View {
     let activityID: String?
     let token: String
-    let chinese: Bool
+    let languageCode: String
+    let aiAllowed: Bool
     let onUnauthorized: () -> Void
-
+    private var chinese: Bool { languageCode.hasPrefix("zh") }
+    private var language: String { ForYouLanguage(languageCode).code }
+    @State private var eventText = AlphaEventTranslations()
+    private var eventRequest: AlphaEventTranslations.Request? {
+        .init(token: token, language: language, allowed: aiAllowed, sources: items.compactMap(\.source))
+    }
     @State private var items: [Activity] = []
     @State private var error: String?
     @State private var isLoading = true
@@ -430,7 +437,9 @@ struct AlphaPushNearbyActivities: View {
                         }
                         if let date = item.startDate { Text(date).font(.subheadline) }
                         if let location = item.locationLabel { Text(location).font(.subheadline) }
-                        if let description = item.description ?? item.summary { Text(description).textSelection(.enabled) }
+                        if let description = eventText.text(item.source, for: eventRequest)?.description ?? item.description ?? item.summary {
+                            Text(description).textSelection(.enabled)
+                        }
                         if item.verified, let url = item.officialURL {
                             Link(chinese ? "查看活动详情" : "View event details", destination: url)
                         }
@@ -447,7 +456,10 @@ struct AlphaPushNearbyActivities: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .navigationTitle(chinese ? "附近亲子活动" : "Nearby family activities")
-        .task(id: activityID) { await load() }
+        .task(id: [activityID ?? "", language, token]) { await load() }
+        .task(id: eventRequest) { [request = eventRequest] in
+            await eventText.load(request) { eventText = $0 }
+        }
         .refreshable { await load() }
     }
 
@@ -459,7 +471,7 @@ struct AlphaPushNearbyActivities: View {
         do {
             if let activityID {
                 do {
-                    let item: Activity = try await api.get("/feed/local-activities/\(activityID)", token: token)
+                    let item: Activity = try await api.get("/feed/local-activities/\(activityID)?locale=\(language)", token: token)
                     guard item.id == activityID else { throw AlphaAPIError.invalidResponse }
                     items = [item]
                     return
@@ -467,7 +479,7 @@ struct AlphaPushNearbyActivities: View {
                     // The invitation may outlive the individual event.
                 }
             }
-            let result: Results = try await api.get("/feed/local-activities", token: token)
+            let result: Results = try await api.get("/feed/local-activities?locale=\(language)", token: token)
             if result.state == "unavailable" { throw AlphaAPIError.connection }
             items = result.items
         } catch AlphaAPIError.unauthorized {
@@ -501,6 +513,10 @@ struct AlphaPushNearbyActivities: View {
             case eventEnded = "event_ended"
         }
 
+        var source: AlphaEventTranslations.Source? {
+            guard verified, let text = description ?? summary, !text.isEmpty else { return nil }
+            return .init(id: id, description: text, notes: nil)
+        }
         var officialURL: URL? { validEventURL(sourceURL) }
         var registrationURL: URL? {
             eventEnded != true && registrationRequired == true ? validEventURL(registrationURLString) : nil

@@ -1,5 +1,8 @@
 import AVFoundation
 import CoreText
+#if !NURI_PUBLIC
+import CryptoKit
+#endif
 import MediaPlayer
 import SwiftUI
 import UIKit
@@ -72,6 +75,102 @@ struct PushOriginArticle: View {
     }
 }
 
+#if !NURI_PUBLIC
+// Only IDs and the reader's selected language cross the wire. Source revisions
+// prevent an edited event from inheriting an earlier translation in this view.
+struct AlphaEventTranslations {
+    struct Source: Hashable, Codable, Sendable {
+        let id: String
+        private let revision: Data
+
+        init(id: String, description: String, notes: String?) {
+            self.id = id
+            revision = Data(SHA256.hash(data: Data((description + "\0" + (notes ?? "")).utf8)))
+        }
+    }
+
+    struct Request: Equatable, Sendable {
+        let token: String
+        let locale: String
+        let sources: [Source]
+
+        init?(token: String, language: String, allowed: Bool, sources: [Source]) {
+            guard allowed, !token.isEmpty else { return nil }
+            var seen = Set<String>()
+            let unique = sources.filter {
+                $0.id.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil && seen.insert($0.id).inserted
+            }
+            guard !unique.isEmpty else { return nil }
+            self.token = token
+            self.locale = ForYouLanguage(language).code
+            self.sources = Array(unique.prefix(8))
+        }
+    }
+
+    // No title, venue, price, date, URL or location field can be replaced.
+    struct Copy: Decodable {
+        let id: String
+        let description: String
+        let summary: String
+        let registration_notes: String?
+    }
+    private struct Response: Decodable {
+        let locale: String
+        let items: [Copy]
+    }
+    private struct Body: Encodable {
+        let item_ids: [String]
+        let locale: String
+        let ai_consent_version = AlphaAPI.aiConsentVersion
+    }
+
+    private var owner: String?
+    private var language: String?
+    private var values: [Source: Copy] = [:]
+
+    func text(_ source: Source?, for request: Request?) -> Copy? {
+        guard let source, let request, request.token == owner, request.locale == language,
+              request.sources.contains(source) else { return nil }
+        return values[source]
+    }
+
+    // Render originals immediately. Keep successes from a partial batch while
+    // retrying just the missing IDs once. Never mutate the stored event/history.
+    @MainActor func load(_ request: Request?, update: (Self) -> Void) async {
+        guard !Task.isCancelled else { return }
+        guard let request else { update(Self()); return }
+        var result = Self()
+        result.owner = request.token
+        result.language = request.locale
+        for source in request.sources { result.values[source] = text(source, for: request) }
+        update(result)
+        for attempt in 0...1 {
+            let pending = request.sources.filter { result.values[$0] == nil }
+            guard !pending.isEmpty, !Task.isCancelled else { return }
+            do {
+                if attempt > 0 { try await Task.sleep(nanoseconds: 800_000_000) }
+                try Task.checkCancellation()
+                let reply: Response = try await AlphaAPI().send(
+                    "/feed/local-activities/translations", token: request.token, timeout: 22,
+                    body: Body(item_ids: pending.map(\.id), locale: request.locale)
+                )
+                guard !Task.isCancelled, reply.locale == request.locale else { return }
+                let grouped = Dictionary(grouping: reply.items, by: \.id)
+                for source in pending {
+                    guard let matches = grouped[source.id], matches.count == 1, let copy = matches.first,
+                          !copy.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          !copy.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                    result.values[source] = copy
+                }
+                update(result)
+            } catch let error as AlphaAPIError where error.isTransient {
+                continue
+            } catch { return }
+        }
+    }
+}
+#endif
+
 private struct ForYouPage: View {
     let userID: String
     let service: ForYouService
@@ -91,6 +190,13 @@ private struct ForYouPage: View {
     @State private var selected: ReaderRoute?
     @State private var loadID: UUID?
     @State private var activityClock = Date.now
+#if !NURI_PUBLIC
+    @State private var eventText = AlphaEventTranslations()
+    private var eventRequest: AlphaEventTranslations.Request? {
+        .init(token: service.token, language: language.code, allowed: service.aiAllowed,
+              sources: visibleToday.compactMap(\.eventSource))
+    }
+#endif
 
     private var language: ForYouLanguage { service.language }
     private var dateLabel: String {
@@ -128,6 +234,11 @@ private struct ForYouPage: View {
             detail(route.item, listen: route.listen)
         }
         .task(id: service.token) { await refresh() }
+#if !NURI_PUBLIC
+        .task(id: eventRequest) { [request = eventRequest] in
+            await eventText.load(request) { eventText = $0 }
+        }
+#endif
         .onAppear { history = ForYouHistory.read(userID: userID); activityClock = .now }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             activityClock = .now
@@ -242,6 +353,11 @@ private struct ForYouPage: View {
 
     private func todayCard(_ item: ForYouItem, index: Int) -> some View {
         let isFirst = index == 0
+#if NURI_PUBLIC
+        let summary = item.summary
+#else
+        let summary = eventText.text(item.eventSource, for: eventRequest)?.summary ?? item.summary
+#endif
         return VStack(alignment: .leading, spacing: 0) {
             Button { selected = ReaderRoute(item: item, listen: false) } label: {
                 VStack(alignment: .leading, spacing: 0) {
@@ -255,7 +371,7 @@ private struct ForYouPage: View {
                         .foregroundStyle(ForYouColor.quiet)
                     ForYouFont.text(item.title, size: 24, lineHeight: 32, weight: .bold, serif: isFirst)
                         .padding(.bottom, 3)
-                    if let summary = item.summary {
+                    if let summary {
                         ForYouFont.text(summary, size: 14, lineHeight: 22, limit: 2)
                             .foregroundStyle(ForYouColor.quiet)
                     }
@@ -265,6 +381,9 @@ private struct ForYouPage: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(item.title)
+#if !NURI_PUBLIC
+            .accessibilityValue(item.eventSource != nil ? (summary ?? "") : "")
+#endif
             .accessibilityIdentifier("push-today-item-\(index)")
             if item.canListen {
                 Button { selected = ReaderRoute(item: item, listen: true) } label: {
@@ -301,7 +420,7 @@ private struct ForYouPage: View {
     }
 
     private func detail(_ item: ForYouItem, listen: Bool = false) -> some View {
-        ForYouDetail(
+        var page = ForYouDetail(
             userID: userID,
             item: item,
             service: service,
@@ -311,6 +430,10 @@ private struct ForYouPage: View {
             onExit: { selected = nil },
             onUnauthorized: onUnauthorized
         )
+#if !NURI_PUBLIC
+        page.listTranslations = eventText
+#endif
+        return page
     }
 
     @MainActor private func refresh() async {
@@ -428,13 +551,37 @@ private struct ForYouDetail: View {
     @State private var recordedOpen = false
     @State private var attempt = 0
     @State private var activityUnavailable = false
+#if !NURI_PUBLIC
+    var listTranslations = AlphaEventTranslations()
+    @State private var detailTranslations = AlphaEventTranslations()
+    private var eventRequest: AlphaEventTranslations.Request? {
+        guard let source = article?.item.eventSource else { return nil }
+        return .init(token: service.token, language: language.code, allowed: service.aiAllowed, sources: [source])
+    }
+#endif
+
+    private var displayedArticle: ForYouArticle? {
+#if !NURI_PUBLIC
+        guard var value = article, var event = value.eventInfo, let source = value.item.eventSource,
+              let text = detailTranslations.text(source, for: eventRequest) ?? listTranslations.text(source, for: eventRequest)
+        else { return article }
+        event.details = text.description
+        if event.attendance != nil, let notes = text.registration_notes, !notes.isEmpty { event.attendance = notes }
+        value.eventInfo = event
+        value.item.summary = text.summary
+        value.sections = Array(value.sections.prefix(1)) + [.init(title: nil, body: text.description)]
+        return value
+#else
+        return article
+#endif
+    }
 
     private var language: ForYouLanguage { service.language }
 
 
     var body: some View {
         VStack(spacing: 0) {
-            if let article {
+            if let article = displayedArticle {
                 if canDiscuss {
                     AlphaChat(userID: userID, token: service.token,
                               push: PushChatEntry(id: item.id, content: article.item.reference.link(language.code),
@@ -497,6 +644,13 @@ private struct ForYouDetail: View {
             guard article == nil else { return }
             await load()
         }
+#if !NURI_PUBLIC
+        .task(id: eventRequest) { [request = eventRequest] in
+            guard let request else { return }
+            let cached = detailTranslations.text(request.sources.first, for: request) == nil ? listTranslations : detailTranslations
+            await cached.load(request) { detailTranslations = $0 }
+        }
+#endif
         .task(id: article?.item.activityEnd) {
             guard let end = article?.item.activityEnd, article?.item.endedByServer != true else { return }
             await waitForActivityEnd(end)
@@ -1544,7 +1698,7 @@ private enum ForYouColor {
     static let playlistSelection = Color(red: 104 / 255, green: 68 / 255, blue: 84 / 255).opacity(33 / 255)
 }
 
-private struct ForYouLanguage: Sendable {
+struct ForYouLanguage: Sendable {
     let code: String
 
     init(_ value: String) {
@@ -1670,6 +1824,9 @@ private struct ForYouItem: Identifiable, Codable, Sendable {
     var previewPage: URL?
     var activityEnd: Date?
     var endedByServer: Bool?
+#if !NURI_PUBLIC
+    var eventSource: AlphaEventTranslations.Source?
+#endif
     func hasEnded(at date: Date = .now) -> Bool {
         reference.kind == .localActivity && (endedByServer == true || (activityEnd.map { date >= $0 } ?? false))
     }
@@ -2006,7 +2163,8 @@ private struct ForYouService: Sendable {
 #if NURI_PUBLIC
             return nil
 #else
-            card = try await AlphaAPI().get(reference.kind.endpoint + "/" + itemID, token: token)
+            let path = query(reference.kind.endpoint + "/" + itemID, [("locale", language.code)])
+            card = try await AlphaAPI().get(path, token: token)
 #endif
         case .personalized:
             let path = query("/feed/\(itemID)/detail", [
@@ -2186,7 +2344,7 @@ private struct ForYouService: Sendable {
         guard let title = clean(card.title, limit: 360), card.kind == "dated_event", card.event_source_verified == true,
               let event = officialEventURL(card.source_url), let start = Self.stamp(card.starts_at), let end = Self.stamp(card.ends_at),
               start < end, let venue = clean(card.venue_name), let address = clean(card.address),
-              clean(card.age_label) != nil, clean(card.match_reason) != nil, let description = clean(card.description),
+              clean(card.age_label) != nil, clean(card.match_reason) != nil, let description = clean(card.description, limit: 8_000),
               let startDay = card.start_date, Self.dateOnly(startDay),
               card.end_date.map({ Self.dateOnly($0) && $0 >= startDay }) ?? true,
               clean(card.time_zone) != nil else { return nil }
@@ -2209,8 +2367,12 @@ private struct ForYouService: Sendable {
                                      cutoff: Self.stamp(card.registration_closes_at), schedule: schedule)
         let links: [ForYouArticle.Source] = [.init(title: source, url: event)] +
             (officialEventURL(card.registration_url).map { [.init(title: language.copy("Registration", "报名", "報名"), url: $0)] } ?? [])
-        return ForYouArticle(item: ForYouItem(reference: reference, title: title, summary: clean(card.summary), image: image, source: source,
-                                              activityEnd: end, endedByServer: card.event_ended),
+        var item = ForYouItem(reference: reference, title: title, summary: clean(card.summary) ?? String(description.prefix(220)),
+                              image: image, source: source, activityEnd: end, endedByServer: card.event_ended)
+#if !NURI_PUBLIC
+        item.eventSource = .init(id: reference.itemID, description: description, notes: eventInfo.attendance)
+#endif
+        return ForYouArticle(item: item,
                              sections: [.init(title: nil, body: details), .init(title: nil, body: description)], venue: place, eventInfo: eventInfo, links: links)
     }
 
@@ -2570,8 +2732,8 @@ private struct LabEventInfo: Sendable {
     let start, end: Date
     let zone: TimeZone
     let cost, age: String?
-    let details: String
-    let attendance: String?
+    var details: String
+    var attendance: String?
     let needsRegistration: Bool?
     let cutoff: Date?
     let schedule: [Step]
