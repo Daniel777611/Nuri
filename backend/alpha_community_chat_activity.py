@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from backend import alpha_community_bots as bots, community, runtime
 
 _LOOKBACK = timedelta(days=14)
+_GREETING_LOOKBACK = timedelta(days=30)
 _THREAD_GAP = timedelta(hours=6)
 _PERSON_GAP = timedelta(hours=1)
 _GONE = {"VERSION_CONFLICT", "NOT_FOUND_OR_NOT_ACCESSIBLE", "BLOCKED_OR_DISCONNECTED", "RELATIONSHIP_NOT_ALLOWED"}
@@ -106,16 +107,18 @@ class Turn:
     seq: int
     when: datetime
     proactive: bool
+    first_greeting: bool
 
 
 async def _queue(bot_ids, now, boosted):
     cutoff = now - _LOOKBACK
+    scan_from = now - _GREETING_LOOKBACK if boosted else cutoff
     registered = bots.registered_personas()
     turns, last_sent = [], {}
     for side, peer in (("user_low", "user_high"), ("user_high", "user_low")):
         rows = await community._select(
             "community_conversations",
-            lambda q: q.in_(side, bot_ids).gte("last_message_at", cutoff.isoformat())
+            lambda q: q.in_(side, bot_ids).gte("last_message_at", scan_from.isoformat())
             .order("last_message_seq", desc=True).limit(300)
             .order("seq", desc=True, foreign_table="community_messages").limit(2, foreign_table="community_messages"),
             fields="id,user_low,user_high,last_message_seq,community_messages(seq,sender_id,created_at),"
@@ -132,21 +135,24 @@ async def _queue(bot_ids, now, boosted):
                     last_sent[human] = max(last_sent.get(human, cutoff), stamp)
             latest = history[0]
             when = community._parse_ts(latest["created_at"])
-            if not when or not cutoff <= when <= now:
-                continue
             proactive = latest["sender_id"] == bot
+            # A tester-initiated friendship may have only a read welcome.
+            # Verify its origin separately before sending one follow-up.
+            greeting = proactive and len(history) == 1 and boosted
+            if not when or not (scan_from if greeting else cutoff) <= when <= now:
+                continue
             if proactive:
-                # Exactly one check-in after a two-way exchange. No chasing
-                # silent invitees or following a previous unanswered check-in.
-                if (not boosted or when > now - _THREAD_GAP or len(history) < 2
-                        or history[1]["sender_id"] != human
-                        or not (previous := community._parse_ts(history[1]["created_at"])) or previous < cutoff
+                if not greeting and (len(history) < 2 or history[1]["sender_id"] != human
+                                     or not (previous := community._parse_ts(history[1]["created_at"]))
+                                     or previous < cutoff):
+                    continue
+                if (not boosted or when > now - _THREAD_GAP
                         or not any(c["user_id"] == human and c["last_read_seq"] >= latest["seq"]
                                    for c in row["community_read_cursors"])):
                     continue
             elif latest["sender_id"] != human:
                 continue
-            turns.append(Turn(row["id"], bot, human, latest["seq"], when, proactive))
+            turns.append(Turn(row["id"], bot, human, latest["seq"], when, proactive, greeting))
     # Replies always precede check-ins. Rotate between people before draining
     # additional waiting exchanges for the same person.
     due = [t for t in turns if not t.proactive or last_sent[t.human] <= now - _PERSON_GAP]
@@ -179,7 +185,7 @@ async def _can_check_in(turn, now):
                 sent = community._parse_ts(last["created_at"])
                 if not sent or sent > now - _PERSON_GAP:
                     return False
-                if sent >= now - _LOOKBACK:
+                if sent >= now - _LOOKBACK or row["id"] == turn.chat:
                     latest[row["id"]] = last["seq"]
     if latest.get(turn.chat) != turn.seq:
         return False
@@ -200,21 +206,30 @@ async def _send(turn, now):
     conv, other = await community._member_conversation(turn.bot, turn.chat)
     if other != turn.human or conv["last_message_seq"] != turn.seq:
         return False
-    history = await community._select(
-        "community_messages", lambda q: q.eq("conversation_id", turn.chat)
-        .gte("created_at", (now - _LOOKBACK).isoformat()).order("seq", desc=True).limit(2),
-        fields="seq,sender_id,body",
-    )
-    if not history or history[0]["seq"] != turn.seq:
-        return False
-    source = history[-1] if turn.proactive else history[0]
-    if source["sender_id"] != turn.human or _STOP.search(source.get("body") or ""):
-        return False
+    if turn.first_greeting:
+        welcome = await community._select(
+            "community_messages", lambda q: q.eq("conversation_id", turn.chat).eq("sender_id", turn.bot)
+            .eq("seq", turn.seq).limit(1), fields="client_message_id",
+        )
+        if not welcome or not str(welcome[0].get("client_message_id")).startswith("alpha-parent-tester-greeting-"):
+            return False
+    else:
+        history = await community._select(
+            "community_messages", lambda q: q.eq("conversation_id", turn.chat)
+            .gte("created_at", (now - _LOOKBACK).isoformat()).order("seq", desc=True).limit(2),
+            fields="seq,sender_id,body",
+        )
+        if not history or history[0]["seq"] != turn.seq:
+            return False
+        source = history[-1] if turn.proactive else history[0]
+        if source["sender_id"] != turn.human or _STOP.search(source.get("body") or ""):
+            return False
     key = bots.request_key("chat-checkin" if turn.proactive else "chat-reply", turn.chat, str(turn.seq))
     lines = _LINES[parent["language"]]
     alternate = int(key[-1], 16) % 2
     if turn.proactive:
-        text = lines.unwind if alternate else lines.check_in
+        topics = (lines.unwind, lines.check_in, lines.food, lines.play, lines.sleep)
+        text = topics[int(key[-2:], 16) % len(topics)]
     else:
         text = next((getattr(lines, topic) for topic, pattern in _TOPICS if pattern.search(source.get("body") or "")),
                     lines.more if alternate else lines.listen)

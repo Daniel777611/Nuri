@@ -227,3 +227,16 @@ async def test_stop_during_check_in_preparation_prevents_stale_send(db, monkeypa
     assert await chat.chat_once(PERSONAS, NOW, boosted=True) is None
     assert not db.rows("notification_events")
     assert db.rows("community_messages")[-1]["sender_id"] == TESTER
+
+
+@pytest.mark.parametrize("read,days,expected", [(True, 21, True), (False, 21, False), (True, 31, False)])
+async def test_one_boosted_check_in_after_a_read_invitation_greeting(db, read, days, expected):
+    conv = connect(db)
+    message(db, conv, BOTS[0], timedelta(days=days), read=read)
+    db.rows("community_messages")[-1]["client_message_id"] = bots.request_key("tester-greeting", "invitation")
+    assert await chat.chat_once(PERSONAS, NOW, boosted=False) is None
+    assert await chat.chat_once(PERSONAS, NOW, boosted=True) == (BOTS[0] if expected else None)
+    if expected:
+        db.rows("community_read_cursors")[0]["last_read_seq"] = conv["last_message_seq"]
+        assert await chat.chat_once(PERSONAS, NOW + timedelta(hours=7), boosted=True) is None
+        assert len(db.rows("community_messages")) == 2
