@@ -1,0 +1,481 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		090BA6616580AE53DC88A54A /* AlphaPushStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 202C5ABDE96605E3A000A3CD /* AlphaPushStyle.swift */; };
+		6EFCAAF42E7F1C6286CE2C94 /* u6-address-copy@3x.png in Resources */ = {isa = PBXBuildFile; fileRef = 07DEBC78D1013D011CC70BC6 /* u6-address-copy@3x.png */; };
+		826A5081E61E1F1F6AAF4827 /* u6-timeline-rail@3x.png in Resources */ = {isa = PBXBuildFile; fileRef = F2E05CBEC4FD074D04D04D52 /* u6-timeline-rail@3x.png */; };
+		BB31A2DC377EE503E73CFCFE /* u6-timeline-dot@3x.png in Resources */ = {isa = PBXBuildFile; fileRef = FE78C3D7891350A2585EA42D /* u6-timeline-dot@3x.png */; };
+		FCBF7287613A1BD6D7B5FB68 /* NotoSerifSC-OFL.txt in Resources */ = {isa = PBXBuildFile; fileRef = 1A8AC8B02562F9AB9C8D07F4 /* NotoSerifSC-OFL.txt */; };
+		108F06106FAD7BAC0D26BF27 /* NotoSansSC-OFL.txt in Resources */ = {isa = PBXBuildFile; fileRef = 61DED60747847A4FFDE3D54E /* NotoSansSC-OFL.txt */; };
+		8D6C889EA05267CBE4C24DC1 /* NotoSerifSC.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 450E2AB940BD0FDB4AF8A9D1 /* NotoSerifSC.ttf */; };
+		6DFCE2A6FE1EB6A59745F3B7 /* NotoSansSC.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 90DAE74068FF5A340C2AA944 /* NotoSansSC.ttf */; };
+		1454166D20583C7A5B9E1672 /* AlphaHome.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82B90B8E0018E0EF9D1BDF76 /* AlphaHome.swift */; };
+		4E025E8AD37C8648186CEA79 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 9BF17E8A492E8CE41583F35A /* Assets.xcassets */; };
+		764CE6B0B73B67E501C4B51F /* AlphaApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A7AC4F2F9EAFCB042EDD281 /* AlphaApp.swift */; };
+		B2FED87525D9FDD09FF44CA4 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E1AEE755EBF8BC336D4C0C80 /* Foundation.framework */; };
+		53B41FE2295E484998323986 /* AlphaAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = A39834E81FF142BBAAD85FAF /* AlphaAPI.swift */; };
+		430985E53BD442AB89866A09 /* AlphaSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52D2DE9FF77C4BA79457D144 /* AlphaSession.swift */; };
+		CA8ADADD137043F6A1D3DBEF /* AlphaChat.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D7E1E9F5B4048D099B2B298 /* AlphaChat.swift */; };
+		518F75B3A6F2473D8F3428C1 /* AlphaWelcome.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C27569CE575436B8EB95C75 /* AlphaWelcome.swift */; };
+		D1A8AB5FEF40496085BB7814 /* AlphaOnboarding.swift in Sources */ = {isa = PBXBuildFile; fileRef = B442B3B731EC4E5B9C9490F3 /* AlphaOnboarding.swift */; };
+		4B5C5E15BEDB4297A8371E8C /* AlphaCommunity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0DDFBEE1167640D1B694F1E4 /* AlphaCommunity.swift */; };
+		5A276C063F3D4861B6349BD4 /* SplashScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = F36FAB90CF9842ECBECA2917 /* SplashScreen.storyboard */; };
+		FA83B123AD3E4D88B848B605 /* AlphaGoogleSignIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7112B69359E8401C8CCE3EEF /* AlphaGoogleSignIn.swift */; };
+		FDD07ED00FD94B1BB401AAA6 /* AlphaPush.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B5F469073874010B98965B2 /* AlphaPush.swift */; };
+		814347F5A34D45CEB47260EE /* AlphaPushNotification.swift in Sources */ = {isa = PBXBuildFile; fileRef = A26DE339A8F64FDE9B5B842D /* AlphaPushNotification.swift */; };
+		86C9A48A236B491B84829BA7 /* GoogleSignIn in Frameworks */ = {isa = PBXBuildFile; productRef = 25595B57428247DE80C949C7 /* GoogleSignIn */; };
+		EEA5192989E84DF7863FC72B /* AlphaCommunityCompose.swift in Sources */ = {isa = PBXBuildFile; fileRef = 679C05C8F75447E39BD95113 /* AlphaCommunityCompose.swift */; };
+		76D45979FC52465C8E33CC13 /* AlphaForYou.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54428DDC12C94691BD145B65 /* AlphaForYou.swift */; };
+		E25C1174400B417F809100AC /* AlphaPushIntegration.swift in Sources */ = {isa = PBXBuildFile; fileRef = E25C1174400B417F809100AD /* AlphaPushIntegration.swift */; };
+		4AAC10F716344FB4BAE9C391 /* AlphaSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35F281D9A72044CB88F6AFE7 /* AlphaSettings.swift */; };
+		36E65BA594A24E53A160F856 /* AlphaUpdate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 049B95FDDEEB4DAFBC7E5038 /* AlphaUpdate.swift */; };
+		ED9F137A7EC1479FBBC61399 /* AlphaRealtimeVoice.swift in Sources */ = {isa = PBXBuildFile; fileRef = BEF2E8AC2E9545CF9A6FF213 /* AlphaRealtimeVoice.swift */; };
+		4CB240BD502041A6BFFCC4F3 /* AlphaCommunityFriends.swift in Sources */ = {isa = PBXBuildFile; fileRef = 064217930293448CB6919781 /* AlphaCommunityFriends.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		202C5ABDE96605E3A000A3CD /* AlphaPushStyle.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "AlphaPushStyle.swift"; sourceTree = "<group>"; };
+		07DEBC78D1013D011CC70BC6 /* u6-address-copy@3x.png */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = image.png; path = "u6-address-copy@3x.png"; sourceTree = "<group>"; };
+		F2E05CBEC4FD074D04D04D52 /* u6-timeline-rail@3x.png */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = image.png; path = "u6-timeline-rail@3x.png"; sourceTree = "<group>"; };
+		FE78C3D7891350A2585EA42D /* u6-timeline-dot@3x.png */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = image.png; path = "u6-timeline-dot@3x.png"; sourceTree = "<group>"; };
+		1A8AC8B02562F9AB9C8D07F4 /* NotoSerifSC-OFL.txt */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text; path = "NotoSerifSC-OFL.txt"; sourceTree = "<group>"; };
+		61DED60747847A4FFDE3D54E /* NotoSansSC-OFL.txt */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text; path = "NotoSansSC-OFL.txt"; sourceTree = "<group>"; };
+		450E2AB940BD0FDB4AF8A9D1 /* NotoSerifSC.ttf */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = file; path = "NotoSerifSC.ttf"; sourceTree = "<group>"; };
+		90DAE74068FF5A340C2AA944 /* NotoSansSC.ttf */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = file; path = "NotoSansSC.ttf"; sourceTree = "<group>"; };
+		1A7AC4F2F9EAFCB042EDD281 /* AlphaApp.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaApp.swift; sourceTree = "<group>"; };
+		2188C327E94EF9C7A8546EA6 /* Alpha.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Alpha.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		82B90B8E0018E0EF9D1BDF76 /* AlphaHome.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaHome.swift; sourceTree = "<group>"; };
+		9BF17E8A492E8CE41583F35A /* Assets.xcassets */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		E1AEE755EBF8BC336D4C0C80 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
+		A39834E81FF142BBAAD85FAF /* AlphaAPI.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaAPI.swift; sourceTree = "<group>"; };
+		52D2DE9FF77C4BA79457D144 /* AlphaSession.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaSession.swift; sourceTree = "<group>"; };
+		2D7E1E9F5B4048D099B2B298 /* AlphaChat.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaChat.swift; sourceTree = "<group>"; };
+		2C27569CE575436B8EB95C75 /* AlphaWelcome.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaWelcome.swift; sourceTree = "<group>"; };
+		B442B3B731EC4E5B9C9490F3 /* AlphaOnboarding.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaOnboarding.swift; sourceTree = "<group>"; };
+		0DDFBEE1167640D1B694F1E4 /* AlphaCommunity.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaCommunity.swift; sourceTree = "<group>"; };
+		F36FAB90CF9842ECBECA2917 /* SplashScreen.storyboard */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = file.storyboard; path = SplashScreen.storyboard; sourceTree = "<group>"; };
+		7112B69359E8401C8CCE3EEF /* AlphaGoogleSignIn.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaGoogleSignIn.swift; sourceTree = "<group>"; };
+		4B5F469073874010B98965B2 /* AlphaPush.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaPush.swift; sourceTree = "<group>"; };
+		A26DE339A8F64FDE9B5B842D /* AlphaPushNotification.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaPushNotification.swift; sourceTree = "<group>"; };
+		679C05C8F75447E39BD95113 /* AlphaCommunityCompose.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaCommunityCompose.swift; sourceTree = "<group>"; };
+		54428DDC12C94691BD145B65 /* AlphaForYou.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaForYou.swift; sourceTree = "<group>"; };
+		E25C1174400B417F809100AD /* AlphaPushIntegration.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaPushIntegration.swift; sourceTree = "<group>"; };
+		35F281D9A72044CB88F6AFE7 /* AlphaSettings.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaSettings.swift; sourceTree = "<group>"; };
+		049B95FDDEEB4DAFBC7E5038 /* AlphaUpdate.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaUpdate.swift; sourceTree = "<group>"; };
+		BEF2E8AC2E9545CF9A6FF213 /* AlphaRealtimeVoice.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaRealtimeVoice.swift; sourceTree = "<group>"; };
+		064217930293448CB6919781 /* AlphaCommunityFriends.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaCommunityFriends.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		3AFB747FB36B6657B9481625 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B2FED87525D9FDD09FF44CA4 /* Foundation.framework in Frameworks */,
+				86C9A48A236B491B84829BA7 /* GoogleSignIn in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		1205294A2CF49FC0EF095E9F /* iOS */ = {
+			isa = PBXGroup;
+			children = (
+				E1AEE755EBF8BC336D4C0C80 /* Foundation.framework */,
+			);
+			name = iOS;
+			sourceTree = "<group>";
+		};
+		5329D6F298A80089F8061729 /* Alpha */ = {
+			isa = PBXGroup;
+			children = (
+				1A7AC4F2F9EAFCB042EDD281 /* AlphaApp.swift */,
+				049B95FDDEEB4DAFBC7E5038 /* AlphaUpdate.swift */,
+				BEF2E8AC2E9545CF9A6FF213 /* AlphaRealtimeVoice.swift */,
+				064217930293448CB6919781 /* AlphaCommunityFriends.swift */,
+				82B90B8E0018E0EF9D1BDF76 /* AlphaHome.swift */,
+				A39834E81FF142BBAAD85FAF /* AlphaAPI.swift */,
+				52D2DE9FF77C4BA79457D144 /* AlphaSession.swift */,
+				2D7E1E9F5B4048D099B2B298 /* AlphaChat.swift */,
+				2C27569CE575436B8EB95C75 /* AlphaWelcome.swift */,
+				B442B3B731EC4E5B9C9490F3 /* AlphaOnboarding.swift */,
+				0DDFBEE1167640D1B694F1E4 /* AlphaCommunity.swift */,
+				679C05C8F75447E39BD95113 /* AlphaCommunityCompose.swift */,
+				54428DDC12C94691BD145B65 /* AlphaForYou.swift */,
+				202C5ABDE96605E3A000A3CD /* AlphaPushStyle.swift */,
+				07DEBC78D1013D011CC70BC6 /* u6-address-copy@3x.png */,
+				F2E05CBEC4FD074D04D04D52 /* u6-timeline-rail@3x.png */,
+				FE78C3D7891350A2585EA42D /* u6-timeline-dot@3x.png */,
+				1A8AC8B02562F9AB9C8D07F4 /* NotoSerifSC-OFL.txt */,
+				61DED60747847A4FFDE3D54E /* NotoSansSC-OFL.txt */,
+				450E2AB940BD0FDB4AF8A9D1 /* NotoSerifSC.ttf */,
+				90DAE74068FF5A340C2AA944 /* NotoSansSC.ttf */,
+				E25C1174400B417F809100AD /* AlphaPushIntegration.swift */,
+				35F281D9A72044CB88F6AFE7 /* AlphaSettings.swift */,
+				F36FAB90CF9842ECBECA2917 /* SplashScreen.storyboard */,
+				7112B69359E8401C8CCE3EEF /* AlphaGoogleSignIn.swift */,
+				4B5F469073874010B98965B2 /* AlphaPush.swift */,
+				A26DE339A8F64FDE9B5B842D /* AlphaPushNotification.swift */,
+				9BF17E8A492E8CE41583F35A /* Assets.xcassets */,
+			);
+			name = Alpha;
+			path = Alpha;
+			sourceTree = "<group>";
+		};
+		56E11F5344A55B67658DBBA3 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				2188C327E94EF9C7A8546EA6 /* Alpha.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		CA567615C9DA8D88600E00E6 = {
+			isa = PBXGroup;
+			children = (
+				56E11F5344A55B67658DBBA3 /* Products */,
+				CC580A16ADD351C38AD2CD4D /* Frameworks */,
+				5329D6F298A80089F8061729 /* Alpha */,
+			);
+			sourceTree = "<group>";
+		};
+		CC580A16ADD351C38AD2CD4D /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				1205294A2CF49FC0EF095E9F /* iOS */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		945B035FBA5A6262D99765B6 /* Alpha */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BEF464C261BA80D86BC22CEC /* Build configuration list for PBXNativeTarget "Alpha" */;
+			buildPhases = (
+				CF7D0D37FFEBC8227DC545CC /* Sources */,
+				3AFB747FB36B6657B9481625 /* Frameworks */,
+				9D86AB49F03BA1DE37FF20A6 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Alpha;
+			packageProductDependencies = (
+				25595B57428247DE80C949C7 /* GoogleSignIn */,
+			);
+			productName = Alpha;
+			productReference = 2188C327E94EF9C7A8546EA6 /* Alpha.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		D9099A76F2457CFBA17566CA /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = DE022D783F8E529ED9080D42 /* Build configuration list for PBXProject "Alpha" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = CA567615C9DA8D88600E00E6;
+			minimizedProjectReferenceProxies = 0;
+			packageReferences = (
+				2D21D4558D5043CAAA92198B /* XCRemoteSwiftPackageReference "GoogleSignIn-iOS" */,
+			);
+			productRefGroup = 56E11F5344A55B67658DBBA3 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				945B035FBA5A6262D99765B6 /* Alpha */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		9D86AB49F03BA1DE37FF20A6 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4E025E8AD37C8648186CEA79 /* Assets.xcassets in Resources */,
+				5A276C063F3D4861B6349BD4 /* SplashScreen.storyboard in Resources */,
+				6EFCAAF42E7F1C6286CE2C94 /* u6-address-copy@3x.png in Resources */,
+				826A5081E61E1F1F6AAF4827 /* u6-timeline-rail@3x.png in Resources */,
+				BB31A2DC377EE503E73CFCFE /* u6-timeline-dot@3x.png in Resources */,
+				FCBF7287613A1BD6D7B5FB68 /* NotoSerifSC-OFL.txt in Resources */,
+				108F06106FAD7BAC0D26BF27 /* NotoSansSC-OFL.txt in Resources */,
+				8D6C889EA05267CBE4C24DC1 /* NotoSerifSC.ttf in Resources */,
+				6DFCE2A6FE1EB6A59745F3B7 /* NotoSansSC.ttf in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		CF7D0D37FFEBC8227DC545CC /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				764CE6B0B73B67E501C4B51F /* AlphaApp.swift in Sources */,
+				36E65BA594A24E53A160F856 /* AlphaUpdate.swift in Sources */,
+				ED9F137A7EC1479FBBC61399 /* AlphaRealtimeVoice.swift in Sources */,
+				4CB240BD502041A6BFFCC4F3 /* AlphaCommunityFriends.swift in Sources */,
+				1454166D20583C7A5B9E1672 /* AlphaHome.swift in Sources */,
+				814347F5A34D45CEB47260EE /* AlphaPushNotification.swift in Sources */,
+				FDD07ED00FD94B1BB401AAA6 /* AlphaPush.swift in Sources */,
+				FA83B123AD3E4D88B848B605 /* AlphaGoogleSignIn.swift in Sources */,
+				4B5C5E15BEDB4297A8371E8C /* AlphaCommunity.swift in Sources */,
+				EEA5192989E84DF7863FC72B /* AlphaCommunityCompose.swift in Sources */,
+				76D45979FC52465C8E33CC13 /* AlphaForYou.swift in Sources */,
+				090BA6616580AE53DC88A54A /* AlphaPushStyle.swift in Sources */,
+				E25C1174400B417F809100AC /* AlphaPushIntegration.swift in Sources */,
+				4AAC10F716344FB4BAE9C391 /* AlphaSettings.swift in Sources */,
+				D1A8AB5FEF40496085BB7814 /* AlphaOnboarding.swift in Sources */,
+				518F75B3A6F2473D8F3428C1 /* AlphaWelcome.swift in Sources */,
+				CA8ADADD137043F6A1D3DBEF /* AlphaChat.swift in Sources */,
+				430985E53BD442AB89866A09 /* AlphaSession.swift in Sources */,
+				53B41FE2295E484998323986 /* AlphaAPI.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		15E97899EE8155E29F20E6CF /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		5481DAD7A22BC1F8C4B8034F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		B00569647188CA1BA121D2E7 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = Alpha/Alpha.entitlements;
+				"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "Apple Distribution";
+				"CODE_SIGN_STYLE[sdk=iphoneos*]" = Manual;
+				"PROVISIONING_PROFILE_SPECIFIER[sdk=iphoneos*]" = "Nuri Parenting Pro International App Store Protected";
+				CURRENT_PROJECT_VERSION = 1156;
+				DEVELOPMENT_TEAM = 6PL6HQYU7P;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Alpha/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "Nuri";
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchStoryboardName = SplashScreen;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.1;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.3.16;
+				NURI_APS_ENTITLEMENT = production;
+				NURI_APNS_ENVIRONMENT = production;
+				PRODUCT_BUNDLE_IDENTIFIER = com.ordashtech.nuri.nativelab;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) NURI_PUBLIC NURI_PRO";
+				EXCLUDED_SOURCE_FILE_NAMES = "AlphaCommunity*.swift";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		DBD3BE37DEF8BEB3C3835339 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = Alpha/Alpha.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1156;
+				DEVELOPMENT_TEAM = 6PL6HQYU7P;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Alpha/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "Nuri";
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchStoryboardName = SplashScreen;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.1;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.3.16;
+				NURI_APS_ENTITLEMENT = development;
+				NURI_APNS_ENVIRONMENT = sandbox;
+				PRODUCT_BUNDLE_IDENTIFIER = com.ordashtech.nuri.nativelab;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) NURI_PUBLIC NURI_PRO";
+				EXCLUDED_SOURCE_FILE_NAMES = "AlphaCommunity*.swift";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		BEF464C261BA80D86BC22CEC /* Build configuration list for PBXNativeTarget "Alpha" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B00569647188CA1BA121D2E7 /* Release */,
+				DBD3BE37DEF8BEB3C3835339 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		DE022D783F8E529ED9080D42 /* Build configuration list for PBXProject "Alpha" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				15E97899EE8155E29F20E6CF /* Debug */,
+				5481DAD7A22BC1F8C4B8034F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		2D21D4558D5043CAAA92198B /* XCRemoteSwiftPackageReference "GoogleSignIn-iOS" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/google/GoogleSignIn-iOS";
+			requirement = {
+				kind = exactVersion;
+				version = 10.1.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		25595B57428247DE80C949C7 /* GoogleSignIn */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2D21D4558D5043CAAA92198B /* XCRemoteSwiftPackageReference "GoogleSignIn-iOS" */;
+			productName = GoogleSignIn;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = D9099A76F2457CFBA17566CA /* Project object */;
+}
