@@ -3262,7 +3262,6 @@ private struct ForYouNarrationPlayer: View {
     @StateObject private var playback = ForYouNarrationPlayback()
     @State private var discovered: [ForYouItem] = []
     @State private var selectionID: String?
-    @State private var repeatOne = false
     @State private var advanced = false
     @State private var retry = 0
 
@@ -3278,6 +3277,7 @@ private struct ForYouNarrationPlayer: View {
     private var item: ForYouItem { entries.first { $0.id == selectionID } ?? initial.item }
     private var playLabel: String {
         if playback.failed { return language.copy("Try again", "重试", "重試") }
+        if playback.finished { return language.copy("Replay", "重新播放", "重新播放") }
         return playback.playing ? language.copy("Pause", "暂停", "暫停") : language.copy("Play", "播放", "播放")
     }
 
@@ -3346,8 +3346,6 @@ private struct ForYouNarrationPlayer: View {
         .task {
             if today.isEmpty { discovered = await service.availableNarrationItems(userID) }
         }
-        .onChange(of: repeatOne) { _ in applyRepeatMode() }
-        .onChange(of: entries.count) { _ in applyRepeatMode() }
         .onChange(of: playback.failed) { failed in showFailure = failed }
         .onChange(of: playback.duration) { duration in
             if duration > 0 { durations[item.id] = duration }
@@ -3386,7 +3384,7 @@ private struct ForYouNarrationPlayer: View {
         VStack(spacing: 0) {
             GeometryReader { box in
                 let width = max(1, box.size.width - 12)
-                let fraction = min(1, max(0, elapsed / max(playback.duration, 1)))
+                let fraction = playback.duration > 0 ? min(1, max(0, elapsed / playback.duration)) : 0
                 ZStack(alignment: .leading) {
                     Capsule().fill(NuriTheme.ink.opacity(0.16)).frame(height: 3)
                     Capsule().fill(NuriTheme.title).frame(width: 6 + width * fraction, height: 3)
@@ -3449,10 +3447,14 @@ private struct ForYouNarrationPlayer: View {
                 NuriIcon(name: "goforward.15", size: 24).frame(width: NuriMetrics.hitSize, height: NuriMetrics.hitSize)
             }.disabled(playback.duration == 0).accessibilityLabel(language.copy("Forward 15 seconds", "前进 15 秒", "前進 15 秒"))
             Spacer(minLength: 0)
-            Button { repeatOne.toggle() } label: {
-                NuriIcon(name: repeatOne ? "repeat.1" : "repeat", size: 24).frame(width: NuriMetrics.hitSize, height: NuriMetrics.hitSize)
-            }.accessibilityLabel(repeatOne ? language.copy("Repeat one", "单集循环", "單集循環")
-                                          : language.copy("Repeat playlist", "列表循环", "清單循環"))
+            Button {
+                guard let first = entries.first else { return }
+                if first.id == item.id { playback.restart() }
+                else { changeTrack(first.id, automatic: false) }
+            } label: {
+                NuriIcon(name: "repeat", size: 24).frame(width: NuriMetrics.hitSize, height: NuriMetrics.hitSize)
+            }.disabled(playback.duration == 0 || entries.isEmpty)
+                .accessibilityLabel(language.copy("Restart playlist", "从头播放列表", "從頭播放清單"))
                 .accessibilityIdentifier("push-player-repeat")
         }.buttonStyle(StableButtonStyle())
     }
@@ -3481,6 +3483,7 @@ private struct ForYouNarrationPlayer: View {
         let selected = item.id == entry.id
         let playing = language.copy("Playing", "正在播放", "正在播放")
         let status = playback.loading ? language.copy("Preparing", "准备中", "準備中") :
+            playback.finished ? language.copy("Finished", "已播完", "已播完") :
             (playback.playing ? playing : language.copy("Paused", "已暂停", "已暫停"))
         return HStack(spacing: 10) {
             artwork(entry, radius: 10).frame(width: NuriMetrics.hitSize, height: NuriMetrics.hitSize)
@@ -3490,7 +3493,7 @@ private struct ForYouNarrationPlayer: View {
                 HStack(spacing: 6) {
                     Text(entry.reference.label(language))
                     HStack(spacing: 6) {
-                        Image(systemName: playback.playing ? "waveform" : "pause.fill").font(.system(size: 10))
+                        Image(systemName: playback.finished ? "checkmark" : (playback.playing ? "waveform" : "pause.fill")).font(.system(size: 10))
                             .frame(width: 12, height: 12)
                         ZStack(alignment: .leading) {
                             Text(playing).hidden().accessibilityHidden(true)
@@ -3520,10 +3523,6 @@ private struct ForYouNarrationPlayer: View {
 
     private func togglePlayback() {
         if playback.failed { retry += 1 } else { playback.toggle() }
-    }
-
-    private func applyRepeatMode() {
-        playback.setRepeating(repeatOne || entries.count <= 1)
     }
 
     @MainActor private func loadSelected() async {
@@ -3558,10 +3557,11 @@ private struct ForYouNarrationPlayer: View {
                              title: target.title.replacingOccurrences(of: "\n", with: ""),
                              allowBackground: allowBackground, onEnd: {
                 let list = entries
-                guard !repeatOne, list.count > 1, let index = list.firstIndex(where: { $0.id == target.id }) else { return }
-                changeTrack(list[(index + 1) % list.count].id, automatic: true)
+                // Never wrap. Finishing the last (or only) track leaves it selected at the end.
+                guard let index = list.firstIndex(where: { $0.id == target.id }),
+                      index + 1 < list.count else { return }
+                changeTrack(list[index + 1].id, automatic: true)
             })
-            applyRepeatMode()
         } catch {
             guard !Task.isCancelled, target.id == item.id, playback.isPreparing(preparation) else { return }
             playback.fail()
@@ -3595,7 +3595,7 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
     private var previousSkipIntervals: (forward: [NSNumber], backward: [NSNumber])?
     private var didFinish: (() -> Void)?
     private var preparationID: UUID?
-    private var repeats = false
+    var finished: Bool { duration > 0 && position >= duration && !playing }
     private let speeds: [Float] = [1, 1.25, 1.5, 2, 0.75]
 
     func beginPreparing() -> UUID {
@@ -3686,7 +3686,7 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
             audioPlayer.delegate = self
             audioPlayer.enableRate = true
             audioPlayer.rate = rate
-            audioPlayer.numberOfLoops = repeats ? -1 : 0
+            audioPlayer.numberOfLoops = 0
             player = audioPlayer
             duration = audioPlayer.duration
             installRemoteCommands(title)
@@ -3694,17 +3694,27 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
                 if !audioPlayer.play() { fail(); return }
             }
             tick()
-            timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.tick() }
-            }
+            if playing { startTimer() }
         } catch {
             fail()
         }
     }
 
-    func setRepeating(_ value: Bool) {
-        repeats = value
-        player?.numberOfLoops = value ? -1 : 0
+    private func startTimer() {
+        guard timer == nil else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func restart() {
+        seek(0)
+        setPlaying(true)
     }
 
     func toggle() {
@@ -3716,15 +3726,19 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
         if value, !player.isPlaying {
             if position >= duration { player.currentTime = 0 }
             if !player.play() { fail(); return }
+            startTimer()
         } else if !value {
             player.pause()
+            stopTimer()
         }
         tick()
     }
 
     func seek(_ seconds: TimeInterval) {
         guard let player else { return }
-        player.currentTime = min(duration, max(0, seconds))
+        let target = min(duration, max(0, seconds))
+        player.currentTime = target
+        position = target
         tick()
         updateNowPlaying()
     }
@@ -3741,8 +3755,7 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
         let old = job
         job = nil
         old?.cancel()
-        timer?.invalidate()
-        timer = nil
+        stopTimer()
         player?.stop()
         player = nil
         didFinish = nil
@@ -3781,6 +3794,8 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
         Task { @MainActor [weak self] in
             guard let self, self.player.map(ObjectIdentifier.init) == playerID else { return }
             if flag {
+                guard self.player?.isPlaying == false else { return }
+                self.stopTimer()
                 self.position = self.duration
                 self.playing = false
                 self.updateNowPlaying()
