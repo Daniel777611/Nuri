@@ -41,7 +41,6 @@ struct AlphaChat: View {
     @State private var sendTask: Task<Void, Never>?
     @State private var selectedPhotoMessage: AlphaChatMessage?
     @State private var historyScroll: String?
-    @State private var showLoadingIndicator = false
     @State private var actionMessageID: String?
     @State private var reportMessage: AlphaChatMessage?
     @State private var copiedReply = false
@@ -68,13 +67,12 @@ struct AlphaChat: View {
     @ScaledMetric(relativeTo: .body) private var composerFontSize: CGFloat = 16
     @ScaledMetric(relativeTo: .body) private var composerLineHeight: CGFloat = 24
 
-    init(userID: String, token: String, push: PushChatEntry? = nil, notificationSessionID: String? = nil,
-         checkinID: String? = nil, cache: AlphaMainChatCache? = nil, onUnauthorized: @escaping () -> Void,
+    init(userID: String, token: String, push: PushChatEntry? = nil, notificationSessionID: String? = nil, onUnauthorized: @escaping () -> Void,
          aiAllowed: Bool = true, onBack: (() -> Void)? = nil, onRequestAI: (() -> Void)? = nil) {
         self.userID = userID
         self.push = push
         _model = StateObject(wrappedValue: AlphaChatModel(token: token, pushID: push?.id, pushContent: push?.content, notificationSessionID: notificationSessionID,
-                                                         checkinID: checkinID, cache: cache, onUnauthorized: onUnauthorized))
+                                                         onUnauthorized: onUnauthorized))
         self.token = token
         self.onUnauthorized = onUnauthorized
         self.aiAllowed = aiAllowed
@@ -99,9 +97,7 @@ struct AlphaChat: View {
                     if let onBack { header(onBack) }
                     if !aiAllowed { consentNotice }
                     transcript
-                    // Start opening before the first TextEditor/font layout. Local typing
-                    // can overlap the request, but sending still needs a verified session.
-                    if model.sessionID != nil || (push == nil && aiAllowed && (model.loading || model.error != nil)) {
+                    if model.sessionID != nil {
                         composer(width: chat.size.width, height: chat.size.height, safeBottom: chat.safeAreaInsets.bottom)
                     }
                 }
@@ -401,7 +397,7 @@ struct AlphaChat: View {
         ScrollViewReader { scroll in
             ScrollView {
                 LazyVStack(spacing: 16) {
-                    if model.loading && model.messages.isEmpty && (push != nil || showLoadingIndicator) {
+                    if model.loading && model.messages.isEmpty {
                         ProgressView().padding(.vertical, 24)
                             .accessibilityLabel(t("Loading conversation", "正在加载对话…"))
                     }
@@ -428,7 +424,6 @@ struct AlphaChat: View {
                     }
                     ForEach(model.messages) { message in
                         chatMessage(message).id(message.id)
-                            .disabled(model.sessionID == nil)
                     }
                     if let pending = model.pending, aiAllowed {
                         bubble(user: true) {
@@ -458,19 +453,9 @@ struct AlphaChat: View {
                 .padding(.top, 8)
                 .padding(.bottom, 16)
             }
-            .task(id: model.loading && model.messages.isEmpty) {
-                showLoadingIndicator = false
-                guard push == nil, model.loading, model.messages.isEmpty else { return }
-                do { try await Task.sleep(nanoseconds: 200_000_000) } catch { return }
-                if !Task.isCancelled { showLoadingIndicator = true }
-            }
             .refreshable { await model.refresh() }
-            .onChange(of: [model.sessionID, model.latestID]) { _ in
-                scroll.scrollTo("chat-bottom", anchor: .bottom)
-            }
-            .onChange(of: model.partial) { value in
-                if !value.isEmpty { scroll.scrollTo("chat-bottom", anchor: .bottom) }
-            }
+            .onChange(of: model.latestID) { _ in scroll.scrollTo("chat-bottom", anchor: .bottom) }
+            .onChange(of: model.partial) { _ in scroll.scrollTo("chat-bottom", anchor: .bottom) }
             .onChange(of: model.isSending) { sending in
                 if sending { scroll.scrollTo("chat-bottom", anchor: .bottom) }
             }
@@ -538,7 +523,7 @@ struct AlphaChat: View {
                     }
                 }
                 if let text = message.text, !text.isEmpty, !(message.hasPhotos && text == "[图片]") {
-                    messageText(text, rich: !user, settled: push == nil && !user)
+                    messageText(text, rich: !user)
                 }
                 if user, push != nil, message.id == model.latestID, message.state == "failed" || message.state == "stopped" {
                     Button(t("Retry answer", "重新回答", "重新回答")) {
@@ -587,40 +572,22 @@ struct AlphaChat: View {
         actionMessageID = actionMessageID == id ? nil : id
     }
 
-    @ViewBuilder
-    private func messageText(_ text: String, rich: Bool, settled: Bool = false) -> some View {
-        let label = ChatMessageText(text: text, rich: rich)
-        if settled { label.equatable() } else { label }
-    }
-
-    // Defer Markdown work until SwiftUI actually needs a new body. Compare the
-    // full text, not the message ID, because restored messages can change.
-    private struct ChatMessageText: View, Equatable {
-        let text: String
-        let rich: Bool
-
-        var body: some View {
-            let attributed = Self.render(text, rich: rich)
-            return Text(attributed)
-                .font(.system(size: 16))
-                .lineSpacing(3)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+    private func messageText(_ text: String, rich: Bool) -> some View {
+        var attributed = rich
+            ? (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+            : AttributedString(text)
+        let unsupported = attributed.runs.compactMap { run -> Range<AttributedString.Index>? in
+            guard let link = run.link else { return nil }
+            guard link.scheme?.lowercased() == "https", link.host != nil,
+                  link.user == nil, link.password == nil else { return run.range }
+            return nil
         }
-
-        static func render(_ text: String, rich: Bool) -> AttributedString {
-            var attributed = rich
-                ? (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
-                : AttributedString(text)
-            let unsupported = attributed.runs.compactMap { run -> Range<AttributedString.Index>? in
-                guard let link = run.link else { return nil }
-                guard link.scheme?.lowercased() == "https", link.host != nil,
-                      link.user == nil, link.password == nil else { return run.range }
-                return nil
-            }
-            for range in unsupported { attributed[range].link = nil }
-            return attributed
-        }
+        for range in unsupported { attributed[range].link = nil }
+        return Text(attributed)
+            .font(.system(size: 16))
+            .lineSpacing(3)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func bubble<Content: View>(user: Bool, fill: Bool = true, onAvatar: (() -> Void)? = nil,
@@ -722,7 +689,7 @@ struct AlphaChat: View {
                         .opacity(composerBlocked ? 0.4 : 1)
                 }
             }
-            if let error = mediaError ?? (model.sessionID == nil ? nil : model.error) {
+            if let error = mediaError ?? model.error {
                 HStack {
                     Text(error).font(.footnote)
                     Spacer(minLength: 0)
@@ -829,7 +796,7 @@ struct AlphaChat: View {
             .foregroundStyle(ChatStyle.ink)
             .modifier(AlphaChatEditorBackground())
             .focused(expanded ? $expandedEditorFocused : $editorFocused)
-            .disabled(editorBlocked)
+            .disabled(composerBlocked)
             .padding(.horizontal, -5)
             .overlay(alignment: .topLeading) {
                 if draft.isEmpty {
@@ -1170,13 +1137,8 @@ struct AlphaChat: View {
         .background { material(Capsule()) }
     }
 
-    private var editorBlocked: Bool {
-        !aiAllowed || connecting || model.pending != nil || attachmentWork != nil || presentingLiveVoice
-            || (push != nil && push?.reader == nil && model.sessionID == nil)
-    }
-
     private var composerBlocked: Bool {
-        editorBlocked || (push == nil && model.sessionID == nil)
+        !aiAllowed || connecting || model.pending != nil || (model.sessionID == nil && push?.reader == nil) || attachmentWork != nil || presentingLiveVoice
     }
 
     private var canSend: Bool {
@@ -1471,8 +1433,8 @@ private struct ChatPhotoThumbnails: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(AlphaLanguage.text("查看照片", "View photos"))
-        .task(id: model.sessionID == nil ? nil : message.id) {
-            guard model.sessionID != nil, !requested else { return }
+        .task(id: message.id) {
+            guard !requested else { return }
             do {
                 thumbnails = try await model.photoThumbnails(message)
                 requested = !Task.isCancelled
@@ -1971,124 +1933,10 @@ private struct AlphaChatDraftVideoPlayer: UIViewControllerRepresentable {
     }
 }
 
-// One signed-in workspace owns one recent page. No transcript is written to disk.
-// Only the server's existing, unambiguous main conversation can be prefetched.
-@MainActor
-final class AlphaMainChatCache: ObservableObject {
-    fileprivate struct Ticket {
-        let sessionID: String
-        let page: AlphaChatPage?
-        let preview: AlphaChatPage?
-        let request: Task<AlphaChatPage, Error>?
-    }
-
-    private var owner: String?
-    private var sessionID: String?
-    private var page: AlphaChatPage?
-    private var request: Task<AlphaChatPage, Error>?
-    private var loadedAt: TimeInterval = 0
-    private var resolvedAt: TimeInterval = 0
-    private var requestedTail: String?
-    private var ambiguousSession = false
-    fileprivate private(set) var revision = 0
-    private var now: TimeInterval { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
-    private var fresh: Bool { page != nil && now - loadedAt < 15 }
-
-    deinit { request?.cancel() }
-
-    func reset() {
-        revision += 1
-        request?.cancel()
-        request = nil
-        requestedTail = nil
-        page = nil
-        sessionID = nil
-        owner = nil
-    }
-
-    func prime(sessionID id: String?, lastMessageID: String?, unique: Bool, token: String,
-               onUnauthorized: @escaping () -> Void) {
-        // The session POST chooses a canonical row even for legacy accounts
-        // with duplicates. Never cache that choice after an ambiguous preview.
-        ambiguousSession = id != nil && !unique
-        guard unique, let id, UUID(uuidString: id) != nil, let lastMessageID, !lastMessageID.isEmpty else {
-            reset()
-            return
-        }
-        if owner == token && sessionID == id {
-            if request != nil && requestedTail == lastMessageID { return }
-            if fresh && page?.messages.last?.id == lastMessageID {
-                resolvedAt = now
-                return
-            }
-        }
-        reset()
-        owner = token
-        sessionID = id
-        resolvedAt = now
-        requestedTail = lastMessageID
-        let expected = revision
-        request = Task { [weak self] in
-            defer { if self?.revision == expected { self?.request = nil } }
-            do {
-                let result = try await AlphaChatPage.recent(sessionID: id, token: token)
-                try Task.checkCancellation()
-                if self?.revision == expected { self?.remember(result, sessionID: id, token: token) }
-                return result
-            } catch {
-                if self?.revision == expected {
-                    switch error {
-                    case AlphaAPIError.unauthorized:
-                        self?.reset()
-                        onUnauthorized()
-                        throw CancellationError() // The owner already handled this 401.
-                    case AlphaAPIError.http(404, _), AlphaAPIError.http(403, _):
-                        self?.reset()
-                    default: break // A failed speculative GET must not disable a normal open.
-                    }
-                }
-                // A memory warning or background transition can cancel a shared
-                // prefetch while the conversation itself is still on screen.
-                if error is CancellationError { throw AlphaAPIError.connection }
-                throw error
-            }
-        }
-    }
-
-    fileprivate func ticket(token: String) -> Ticket? {
-        guard owner == token, let sessionID, now - resolvedAt < 120 else { return nil }
-        let current = fresh
-        return Ticket(sessionID: sessionID, page: current ? page : nil, preview: current ? nil : page, request: request)
-    }
-
-    fileprivate func changed(sessionID: String, token: String) {
-        guard owner == token, self.sessionID == sessionID else { return }
-        page = nil
-    }
-
-    fileprivate func remember(_ result: AlphaChatPage, sessionID id: String, token: String) {
-        // A legacy server can fall back to embedding photos. Never retain that payload.
-        guard !ambiguousSession, result.messages.count <= 32, !result.needsGreeting,
-              !result.messages.contains(where: { $0.imageBase64 != nil || $0.imagesBase64 != nil })
-        else { page = nil; return }
-        owner = token
-        sessionID = id
-        page = result
-        resolvedAt = now
-        loadedAt = resolvedAt
-    }
-}
-
 @MainActor
 private final class AlphaChatModel: ObservableObject {
     @Published private(set) var sessionID: String?
-    private var messageRevision = 0
-    @Published private(set) var messages: [AlphaChatMessage] = [] {
-        didSet {
-            messageRevision += 1
-            if let sessionID { cache?.changed(sessionID: sessionID, token: token) }
-        }
-    }
+    @Published private(set) var messages: [AlphaChatMessage] = []
     @Published private(set) var olderCursor: String?
     @Published private(set) var loading = false
     @Published private(set) var loadingOlder = false
@@ -2105,22 +1953,15 @@ private final class AlphaChatModel: ObservableObject {
     @Published private(set) var origin: PushContentLink?
     @Published private(set) var branchTitle: String?
     private var generation: String?
-    private var bufferedText = ""
-    private var flushTask: Task<Void, Never>?
     @Published private(set) var stopping = false
     private let notificationSessionID: String?
-    private let checkinID: String?
-    private let cache: AlphaMainChatCache?
     private let onUnauthorized: () -> Void
 
-    init(token: String, pushID: String?, pushContent: PushContentLink?, notificationSessionID: String?,
-         checkinID: String? = nil, cache: AlphaMainChatCache? = nil, onUnauthorized: @escaping () -> Void) {
-        self.cache = pushID == nil && notificationSessionID == nil ? cache : nil
+    init(token: String, pushID: String?, pushContent: PushContentLink?, notificationSessionID: String?, onUnauthorized: @escaping () -> Void) {
         self.pushID = pushID
         self.pushContent = pushContent
         self.token = token
         self.notificationSessionID = notificationSessionID
-        self.checkinID = checkinID
         self.onUnauthorized = onUnauthorized
     }
 
@@ -2158,32 +1999,6 @@ private final class AlphaChatModel: ObservableObject {
                 olderCursor = info.next_cursor
                 return
             }
-            if aiAllowed, notificationSessionID == nil, let checkinID,
-               checkinID.range(of: #"^[A-Za-z0-9_-]{1,128}$"#, options: .regularExpression) != nil {
-                // Show the editor on the tap, but wait for the server to insert this
-                // check-in before reading its history. It must never be prefetched.
-                cache?.reset()
-                let revision = cache?.revision
-                if let id = try await openCheckin(checkinID) {
-                    try Task.checkCancellation()
-                    _ = try await openMain(sessionID: id, warm: nil, revision: revision)
-                    return
-                }
-            }
-            if aiAllowed, let ticket = cache?.ticket(token: token) {
-                // A slightly older page is read-only until revalidated. Never expose
-                // the send path against a stale ID or change a draft the user started.
-                if let preview = ticket.preview { messages = preview.messages }
-                do {
-                    if try await openMain(sessionID: ticket.sessionID, warm: ticket, revision: cache?.revision) { return }
-                } catch AlphaAPIError.http(404, _) {
-                    // Only the optional home hint may be resolved again. Never redirect a notification.
-                }
-                try Task.checkCancellation()
-                messages = []
-                cache?.reset()
-            }
-            let revision = aiAllowed ? cache?.revision : nil
             let selectedID: String
             if let notificationSessionID {
                 selectedID = notificationSessionID
@@ -2195,71 +2010,27 @@ private final class AlphaChatModel: ObservableObject {
                 guard let sessionID = preview.sessionID else { return }
                 selectedID = sessionID
             }
+            let page = try await history(sessionID: selectedID, cursor: nil)
             try Task.checkCancellation()
-            _ = try await openMain(sessionID: selectedID, warm: nil, revision: revision)
+            pending = try AlphaChatOutbox.read(sessionID: selectedID)
+            sessionID = selectedID
+            messages = page.messages
+            olderCursor = page.nextCursor
         } catch {
-            if sessionID == nil, !messages.isEmpty { messages = [] }
             handle(error, fallback: "Could not open this conversation. Please retry.")
         }
-    }
-
-    private func openCheckin(_ id: String) async throws -> String? {
-        do {
-            let result: AlphaChatMainPreview = try await api.send("/chat/main/checkin/\(id)/open", token: token, body: EmptyChatBody())
-            return result.sessionID.flatMap { UUID(uuidString: $0)?.uuidString.lowercased() }
-        } catch AlphaAPIError.unauthorized {
-            throw AlphaAPIError.unauthorized
-        } catch {
-            try Task.checkCancellation()
-            if error is CancellationError { throw error }
-            return nil // Expired check-ins still open the normal conversation.
-        }
-    }
-
-    private func openMain(sessionID id: String, warm: AlphaMainChatCache.Ticket?, revision: Int?) async throws -> Bool {
-        guard UUID(uuidString: id) != nil else { throw AlphaAPIError.invalidRequest }
-        async let draft = AlphaChatOutbox.restore(sessionID: id)
-        let page: AlphaChatPage
-        if let cached = warm?.page {
-            page = cached
-        } else if let request = warm?.request {
-            do {
-                page = try await request.value
-            } catch AlphaAPIError.connection where request.isCancelled {
-                try Task.checkCancellation()
-                // The view still needs the page, but the reset cache must stay empty.
-                page = try await AlphaChatPage.recent(sessionID: id, token: token)
-            }
-        } else {
-            page = try await AlphaChatPage.recent(sessionID: id, token: token)
-        }
-        try Task.checkCancellation()
-        // Preserve the server's repair path for an interrupted first greeting.
-        if warm != nil && page.needsGreeting { return false }
-        let restored = try await draft
-        try Task.checkCancellation()
-        pending = restored
-        messages = page.messages
-        olderCursor = page.nextCursor
-        sessionID = id
-        if let revision, cache?.revision == revision, warm?.page == nil, warm?.request == nil {
-            cache?.remember(page, sessionID: id, token: token)
-        }
-        return true
     }
 
     func refresh() async {
         guard let sessionID, !isSending, !stopping, !loading, !loadingOlder else { return }
         let previousDraft = pending?.clientMessageID
-        let previousMessages = messageRevision
         loading = true
         error = nil
         defer { loading = false }
         do {
             let page = try await history(sessionID: sessionID, cursor: nil)
             try Task.checkCancellation()
-            guard !isSending, !stopping, previousDraft == pending?.clientMessageID,
-                  previousMessages == messageRevision else { return }
+            if pushID != nil && (isSending || stopping || previousDraft != pending?.clientMessageID) { return }
             if pushID != nil, let draft = pending {
                 let completed = page.messages.contains { $0.client_message_id == draft.clientMessageID &&
                     ($0.state == "complete" || $0.state == "stopped") }
@@ -2271,7 +2042,6 @@ private final class AlphaChatModel: ObservableObject {
             if let existingMatch = messages.firstIndex(where: { refreshedIDs.contains($0.id) }) {
                 let older = messages.prefix(existingMatch).filter { $0.transition?.kind != "memory_context" }
                 messages = older + page.messages
-                if older.isEmpty { olderCursor = page.nextCursor }
             } else {
                 messages = page.messages
                 olderCursor = page.nextCursor
@@ -2363,25 +2133,6 @@ private final class AlphaChatModel: ObservableObject {
         }
     }
 
-    // Keep the first token immediate. Coalesce bursts of subsequent tokens so
-    // a Markdown parse and scroll are not performed once per network event.
-    private func receive(_ delta: String) {
-        guard !delta.isEmpty, !stopping else { return }
-        if pushID != nil || partial.isEmpty {
-            partial += delta
-            return
-        }
-        bufferedText += delta
-        guard flushTask == nil else { return }
-        flushTask = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: 33_000_000) } catch { return }
-            guard let self, !Task.isCancelled else { return }
-            self.flushTask = nil
-            self.partial += self.bufferedText
-            self.bufferedText.removeAll(keepingCapacity: true)
-        }
-    }
-
     func deliver() async {
         guard let sessionID, var pending, !isSending, !stopping else { return }
         if pushID != nil {
@@ -2392,9 +2143,6 @@ private final class AlphaChatModel: ObservableObject {
         partial = ""
         error = nil
         defer {
-            flushTask?.cancel()
-            flushTask = nil
-            bufferedText = ""
             isSending = false
             generation = nil
             partial = ""
@@ -2403,7 +2151,7 @@ private final class AlphaChatModel: ObservableObject {
             let route = try messagePath(sessionID: sessionID) + "/stream"
             let bytes = try await api.stream(route, token: token, body: pending, accepting: "text/event-stream")
             let result = try await AlphaChatSSE.read(bytes) { [weak self] delta in
-                if !Task.isCancelled { self?.receive(delta) }
+                if !Task.isCancelled && self?.stopping != true { self?.partial += delta }
             }
             try Task.checkCancellation()
             messages.removeAll { $0.transition?.kind == "memory_context" }
@@ -2491,9 +2239,6 @@ private final class AlphaChatModel: ObservableObject {
 
     private func history(sessionID: String, cursor: String?) async throws -> AlphaChatPage {
         guard UUID(uuidString: sessionID) != nil else { throw AlphaAPIError.invalidRequest }
-        if pushID == nil && cursor == nil {
-            return try await AlphaChatPage.recent(sessionID: sessionID, token: token)
-        }
         var path = pushID != nil ? "/chat/push-branches/\(sessionID)" : try messagePath(sessionID: sessionID) + "?page_size=50&defer_images=true"
         if let cursor {
             guard !cursor.isEmpty, cursor.utf8.allSatisfy({ byte in
@@ -2529,7 +2274,6 @@ private final class AlphaChatModel: ObservableObject {
         if Task.isCancelled || failure is CancellationError { return }
         if let apiError = failure as? AlphaAPIError {
             if case .unauthorized = apiError {
-                cache?.reset()
                 onUnauthorized()
                 return
             }
@@ -2568,15 +2312,6 @@ private struct AlphaChatMainPreview: Decodable {
 private struct AlphaChatPage: Decodable {
     let messages: [AlphaChatMessage]
     let nextCursor: String?
-
-    var needsGreeting: Bool {
-        nextCursor == nil && messages.allSatisfy { $0.transition?.kind == "memory_context" }
-    }
-
-    static func recent(sessionID: String, token: String) async throws -> AlphaChatPage {
-        guard UUID(uuidString: sessionID) != nil else { throw AlphaAPIError.invalidRequest }
-        return try await AlphaAPI().get("/chat/sessions/\(sessionID)/messages?page_size=16&defer_images=true", token: token)
-    }
 
     enum CodingKeys: String, CodingKey {
         case messages
@@ -2732,12 +2467,6 @@ private struct AlphaChatDraft: Codable {
 }
 
 private enum AlphaChatOutbox {
-    // Keychain and protected-file I/O must not block the main actor or a keyboard frame.
-    static func restore(sessionID: String) async throws -> AlphaChatDraft? {
-        try Task.checkCancellation()
-        return try read(sessionID: sessionID)
-    }
-
     static func read(sessionID: String) throws -> AlphaChatDraft? {
         var query = query(for: sessionID)
         query[kSecReturnData as String] = true

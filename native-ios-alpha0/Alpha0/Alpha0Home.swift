@@ -567,10 +567,8 @@ private struct AlphaWorkspace: View {
     @AppStorage(AlphaSettingsLanguage.revisionKey) private var languageRevision = 0
     @AppStorage(AlphaVoice.revisionKey) private var voiceRevision = 0
     @State private var tab: Tab = .home
-    @StateObject private var mainChat = AlphaMainChatCache()
-    @Environment(\.scenePhase) private var workspacePhase
     @State private var chatReturnTab: Tab = .home
-    @State private var selectedCheckinID: String?
+    @State private var selectedChatID: String?
     @State private var aiAllowed = false
     @State private var showSettings = false
     @State private var signOutError: String?
@@ -580,6 +578,7 @@ private struct AlphaWorkspace: View {
     @State private var preview: ConversationPreview?
     @State private var previewFailed = false
     @State private var checkin: MainCheckin?
+    @State private var openingCheckin = false
     @State private var refreshID = 0
 
     private enum Tab: CaseIterable {
@@ -642,13 +641,6 @@ private struct AlphaWorkspace: View {
             .navigationViewStyle(.stack)
         }
         .onAppear { aiAllowed = UserDefaults.standard.bool(forKey: consentKey) }
-        .onChange(of: workspacePhase) { phase in
-            if phase == .background { mainChat.reset() }
-        }
-        .onChange(of: token) { _ in mainChat.reset() }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-            mainChat.reset()
-        }
         .sheet(isPresented: $showSettings) {
             AlphaSettings(
                 user: user, token: token, aiAllowed: aiAllowed, onConsentChanged: setPermission,
@@ -671,7 +663,7 @@ private struct AlphaWorkspace: View {
         case .home:
             home.navigationBarHidden(true)
         case .chat:
-            AlphaChat(userID: user.id, token: token, checkinID: selectedCheckinID, cache: mainChat, onUnauthorized: expireSession,
+            AlphaChat(userID: user.id, token: token, notificationSessionID: selectedChatID, onUnauthorized: expireSession,
                       aiAllowed: aiAllowed, onBack: returnFromChat, onRequestAI: { showSettings = true })
                 .environment(\.locale, Locale(identifier: languageCode))
                 .navigationBarHidden(true)
@@ -908,6 +900,7 @@ private struct AlphaWorkspace: View {
             .background { cardBackground() }
         }
         .buttonStyle(.plain)
+        .disabled(openingCheckin)
         .accessibilityLabel(copy("展开完整对话", "展開完整對話", "Open full conversation"))
         .accessibilityIdentifier("home-nuri-action")
     }
@@ -1065,24 +1058,38 @@ private struct AlphaWorkspace: View {
     }
 
     private func openHomeChat() {
-        guard tab == .home else { return }
-        if let checkin, let id = checkin.id, checkinLine != nil, checkin.opened != true, aiAllowed {
-            openChat(checkinID: id)
-        } else {
+        guard tab == .home, !openingCheckin else { return }
+        guard let checkin, let id = checkin.id, checkinLine != nil, checkin.opened != true,
+              aiAllowed, id.range(of: #"^[A-Za-z0-9_-]{1,128}$"#, options: .regularExpression) != nil else {
             openChat()
+            return
+        }
+        openingCheckin = true
+        Task {
+            defer { openingCheckin = false }
+            do {
+                let result: OpenedCheckin = try await AlphaAPI().send("/chat/main/checkin/\(id)/open", token: token, body: EmptyBody())
+                guard !Task.isCancelled, isCurrentHome, let id = UUID(uuidString: result.sessionID) else { return }
+                openChat(sessionID: id.uuidString.lowercased())
+            } catch AlphaAPIError.unauthorized {
+                expireSession()
+            } catch is CancellationError {
+            } catch {
+                if isCurrentHome { openChat() }
+            }
         }
     }
 
-    private func openChat(checkinID: String? = nil) {
+    private func openChat(sessionID: String? = nil) {
         guard tab != .chat else { return }
         chatReturnTab = tab
-        selectedCheckinID = checkinID
+        selectedChatID = sessionID
         tab = .chat
     }
 
     private func returnFromChat() {
         tab = chatReturnTab
-        selectedCheckinID = nil
+        selectedChatID = nil
     }
 
     private func loadDaily(isVideo: Bool) async {
@@ -1122,12 +1129,7 @@ private struct AlphaWorkspace: View {
         previewFailed = false
         do {
             let value: ConversationPreview = try await AlphaAPI().get("/chat/main/preview", token: token)
-            guard !Task.isCancelled, isCurrentHome else { return }
-            preview = value
-            if aiAllowed && workspacePhase != .background {
-                mainChat.prime(sessionID: value.sessionID, lastMessageID: value.lastMessage?.id,
-                               unique: value.sessionIsUnique == true, token: token, onUnauthorized: expireSession)
-            }
+            if !Task.isCancelled, isCurrentHome { preview = value }
         } catch AlphaAPIError.unauthorized {
             if !Task.isCancelled { expireSession() }
         } catch is CancellationError {
@@ -1152,13 +1154,11 @@ private struct AlphaWorkspace: View {
     private var isCurrentHome: Bool { tab == .home && session.user?.id == user.id && session.token == token }
 
     private func setPermission(_ allowed: Bool) {
-        mainChat.reset()
         UserDefaults.standard.set(allowed, forKey: consentKey)
         aiAllowed = allowed
     }
 
     private func expireSession() {
-        mainChat.reset()
         do { try session.expireIfCurrent(token) } catch { signOutError = error.localizedDescription }
     }
 
@@ -1199,17 +1199,10 @@ private struct AlphaWorkspace: View {
 
     private struct ConversationPreview: Decodable {
         struct Message: Decodable { let text: String }
-        struct Latest: Decodable { let id: String? }
-        let sessionID: String?
-        let sessionIsUnique: Bool?
-        let lastMessage: Latest?
         let lastUserMessage: Message?
         let memoryPreview: Message?
 
         enum CodingKeys: String, CodingKey {
-            case sessionID = "session_id"
-            case sessionIsUnique = "session_is_unique"
-            case lastMessage = "last_message"
             case lastUserMessage = "last_user_message"
             case memoryPreview = "memory_preview"
         }
@@ -1222,6 +1215,12 @@ private struct AlphaWorkspace: View {
         let opened: Bool?
     }
 
+    private struct OpenedCheckin: Decodable {
+        let sessionID: String
+        enum CodingKeys: String, CodingKey { case sessionID = "session_id" }
+    }
+
+    private struct EmptyBody: Encodable {}
 }
 
 private struct AlphaAIPermission: View {
