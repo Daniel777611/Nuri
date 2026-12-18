@@ -1,33 +1,22 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { ActivityIndicator, FlatList, Image, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, FlatList, Image, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { colors, radius, spacing } from "@/src/theme";
 import ConversationPhotoViewer from "./ConversationPhotoViewer";
+import {
+  ConversationExportError, conversationParams, createConversationExport,
+  type ConversationMessage as Message, type ConversationPage as Page,
+  type ConversationScope, type ExportFormat, type NumberedPage,
+} from "./ConversationExport";
 
-type Message = {
-  id: string;
-  session_id: string;
-  created_at: string;
-  role: "user" | "ai";
-  text: string;
-  rating: "like" | "dislike" | null;
-  image_available: boolean;
-};
-type Page = { items: Message[]; total: number; page: number };
-type NumberedPage = Page & { snapshot: string };
 type CursorPage = { items: Message[]; next_cursor: string | null };
 type PageSize = number | "all";
 const PAGE_SIZES: PageSize[] = [30, 50, 100, 200, "all"];
 const ALL_BATCH_SIZE = 100;
-type ReviewProps = {
-  headers: Record<string, string>;
-  backend: string;
-  userId: string;
+type ReviewProps = ConversationScope & {
   userName: string;
   userEmail?: string | null;
-  day?: string;
-  tz: string;
   startOnUsage: boolean;
   usage: ReactNode;
   formatTime: (timestamp: string) => string;
@@ -156,6 +145,77 @@ function ConversationPhotos({ onOpen, ...access }: PhotoAccess & { onOpen: (inde
   );
 }
 
+function downloadFile(blob: Blob, filename: string) {
+  const link = document.createElement("a");
+  const url = URL.createObjectURL(blob);
+  try {
+    link.href = url;
+    link.download = filename;
+    link.hidden = true;
+    document.body.appendChild(link);
+    link.click();
+  } finally {
+    link.remove();
+    // Leave time for the browser to consume the download before releasing it.
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  }
+}
+
+function ExportActions({ headers, backend, userId, day, tz, total, snapshot, disabled }: ConversationScope & {
+  total: number; snapshot?: string; disabled: boolean;
+}) {
+  const active = useRef<AbortController | null>(null);
+  const [progress, setProgress] = useState("");
+  const [error, setError] = useState("");
+
+  // Cancel synchronously on scope change, tab switch or modal close. Even a
+  // response already queued for delivery must not trigger a stale download.
+  useLayoutEffect(() => {
+    setProgress("");
+    setError("");
+    return () => {
+      active.current?.abort();
+      active.current = null;
+    };
+  }, [backend, headers, userId, day, tz]);
+
+  async function start(format: ExportFormat) {
+    if (disabled || active.current) return;
+    const controller = new AbortController();
+    active.current = controller;
+    setError("");
+    const update = (count: number) => setProgress("正在导出 " + count + " / " + total + " 条…");
+    update(0);
+    try {
+      const file = await createConversationExport({ headers, backend, userId, day, tz }, format,
+        { total, snapshot }, controller.signal, update);
+      if (active.current === controller) downloadFile(file.blob, file.filename);
+    } catch (cause) {
+      if (active.current === controller) {
+        setError(cause instanceof ConversationExportError ? cause.message : "导出失败，请重试。");
+      }
+    } finally {
+      if (active.current === controller) {
+        active.current = null;
+        setProgress("");
+      }
+    }
+  }
+
+  return (
+    <View style={styles.timelineHeader} testID="conversation-export">
+      <View style={styles.tabs}>
+        <Action compact label="导出 Word" disabled={disabled || !!progress} onPress={() => void start("docx")} />
+        <Action compact label="导出 TXT" disabled={disabled || !!progress} onPress={() => void start("txt")} />
+      </View>
+      {error ? <Text style={styles.exportError} accessibilityRole="alert">{error}</Text>
+        : <Text style={styles.hint} accessibilityLiveRegion="polite">
+          {progress || (day ? "导出当天对话" : "导出全部对话")}
+        </Text>}
+    </View>
+  );
+}
+
 function ReviewPage({ headers, backend, userId, day, tz, formatTime, onOpenPhoto }:
   Pick<ReviewProps, "headers" | "backend" | "userId" | "day" | "tz" | "formatTime"> & {
     onOpenPhoto: (photo: PhotoSelection) => void;
@@ -169,11 +229,7 @@ function ReviewPage({ headers, backend, userId, day, tz, formatTime, onOpenPhoto
 
   useEffect(() => {
     const controller = new AbortController();
-    const params = new URLSearchParams({ user_id: userId, timeline: "true" });
-    if (day) {
-      params.set("day", day);
-      params.set("tz", tz);
-    }
+    const params = conversationParams({ userId, day, tz });
     async function read<T>(): Promise<T | null> {
       const response = await fetch(backend + "/admin/usage/conversations?" + params, {
         headers,
@@ -240,6 +296,11 @@ function ReviewPage({ headers, backend, userId, day, tz, formatTime, onOpenPhoto
 
   return (
     <>
+      {Platform.OS === "web" ? (
+        <ExportActions headers={headers} backend={backend} userId={userId} day={day} tz={tz}
+          total={page?.total ?? 0} snapshot={showAll ? undefined : snapshot.current ?? undefined}
+          disabled={loading || !!error || !page?.total || (!showAll && !snapshot.current)} />
+      ) : null}
       <FlatList
         key={request.page + ":" + request.size}
         style={styles.scroll}
@@ -370,6 +431,7 @@ const styles = StyleSheet.create({
   title: { fontSize: 21, fontWeight: "700", color: colors.onSurface },
   label: { color: colors.onSurface, fontSize: 13, fontWeight: "600" },
   hint: { color: colors.muted, fontSize: 12, lineHeight: 18 },
+  exportError: { color: "#A33340", fontSize: 12, lineHeight: 18, flexShrink: 1 },
   action: { borderWidth: 1, borderColor: colors.border, borderRadius: radius.sm, minHeight: 38, paddingHorizontal: 12, justifyContent: "center" },
   compactAction: { minWidth: 32, minHeight: 34, paddingHorizontal: 8, alignItems: "center" },
   selectedAction: { backgroundColor: colors.brandTertiary, borderColor: colors.brand },

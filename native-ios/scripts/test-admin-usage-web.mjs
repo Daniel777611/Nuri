@@ -22,28 +22,28 @@ function conversationFixture(params) {
     { id: 'reply', session_id: 'review-session', role: 'ai', text: 'Fixture reply', created_at: day + 'T16:01:00Z', rating: 'like', image_available: false },
     { id: 'parent-photo', session_id: 'review-session', role: 'user', text: 'Fixture question', created_at: timestamp(day), rating: null, image_available: true },
   ];
-  const earliest = { id: 'earliest', session_id: 'legacy-session', role: 'user', text: 'Fixture earlier question', created_at: timestamp(previousDay), rating: null, image_available: false };
+  const earliest = { id: 'earliest', session_id: 'legacy-session', role: 'user', text: 'Fixture earlier question\n中文 & <测试> 🌱', created_at: timestamp(previousDay), rating: null, image_available: false };
   if (params.has('day')) {
     if (params.get('day') !== previousDay || params.get('tz') !== 'America/Los_Angeles'
-      || params.get('page') !== '1' || pageSize !== 30) return null;
+      || params.get('page') !== '1' || ![30, 200].includes(pageSize)) return null;
     return { items: [earliest], total: 1, page: 1, page_size: pageSize, snapshot: timestamp(day) };
   }
+  const items = [...current, ...Array.from({ length: 268 }, (_, index) => ({
+    ...earliest,
+    id: 'old-' + index,
+    text: 'Fixture old message ' + index,
+    created_at: new Date(Date.parse(timestamp(day)) - (index + 1) * 60_000).toISOString(),
+  })), earliest];
   if (!params.has('page')) {
     const start = Number(params.get('cursor') || 0);
     if (pageSize !== 100 || ![0, 100, 200].includes(start)) return null;
-    const items = [...current, ...Array.from({ length: 268 }, (_, index) => ({
-      ...earliest,
-      id: 'old-' + index,
-      text: 'Fixture old message ' + index,
-      created_at: new Date(Date.parse(timestamp(day)) - (index + 1) * 60_000).toISOString(),
-    })), earliest];
     const next = start + pageSize;
     return { items: items.slice(start, next), next_cursor: next < items.length ? String(next) : null };
   }
   const page = Number(params.get('page'));
   if (!Number.isInteger(page) || page < 1 || ![30, 200].includes(pageSize)) return null;
-  const items = page > 1 ? [earliest] : current;
-  return { items, total: 271, page, page_size: pageSize, snapshot: timestamp(day) };
+  const start = (page - 1) * pageSize;
+  return { items: items.slice(start, start + pageSize), total: items.length, page, page_size: pageSize, snapshot: timestamp(day) };
 }
 const person = (n, date = day) => ({
   id: `fixture-${n}`, email: `fixture-${n}@example.invalid`, nickname: `Fixture ${n}`,
@@ -278,14 +278,63 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await expect(dashboard.getByTestId('usage-review-user')).toHaveCount(1);
     assert.ok(!fixture.calls.some(({ pathname }) => pathname.startsWith('/admin/usage/conversations')));
     const review = page.getByTestId('conversation-review');
+    const exports = review.getByTestId('conversation-export');
+    const word = exports.getByRole('button', { name: '导出 Word', exact: true });
+    const txt = exports.getByRole('button', { name: '导出 TXT', exact: true });
+    const downloads = [];
+    page.on('download', (file) => downloads.push(file.suggestedFilename()));
+    const download = async (button, extension, scope) => {
+      const [file] = await Promise.all([page.waitForEvent('download', { timeout: 6000 }), button.click()]);
+      assert.equal(file.suggestedFilename(), 'Nuri-对话记录-' + scope + '.' + extension);
+      const bytes = await readFile(await file.path());
+      if (process.env.NURI_ADMIN_TEST_EXPORTS) {
+        await file.saveAs(resolve(process.env.NURI_ADMIN_TEST_EXPORTS, name + '-' + scope + '.' + extension));
+      }
+      if (extension === 'docx') {
+        assert.equal(bytes.readUInt32LE(), 0x04034b50, 'Word download must be an OOXML archive');
+      } else {
+        assert.equal(bytes.subarray(0, 3).toString('hex'), 'efbbbf');
+        const text = bytes.toString('utf8');
+        assert.doesNotMatch(text, /@example\.invalid|synthetic-admin-key|legacy-session|data:image|review-session/);
+        return text;
+      }
+    };
     await dashboard.getByRole('button', { name: 'Fixture 1 ' + previousDay + ' 2 轮', exact: true }).click();
     await expect(review.getByText('Fixture 1 · ' + previousDay, { exact: true })).toBeVisible();
     await expect(review.getByText('Fixture earlier question')).toBeVisible();
     await expect(review.getByText('Fixture reply')).toHaveCount(0);
     await expect.poll(() => fixture.calls.some(({ pathname, params }) => pathname === '/admin/usage/conversations'
       && params.day === previousDay && params.tz === 'America/Los_Angeles')).toBe(true);
+    await expect(exports).toContainText('导出当天对话');
+    await expect(word).toBeInViewport();
+    await expect(txt).toBeInViewport();
+    await shot(review, 'export');
+    const dailyText = await download(txt, 'txt', previousDay);
+    assert.match(dailyText, /2026-11-30.*America\/Los_Angeles.*共 1 条/);
+    assert.match(dailyText, /家长 · 2026-11-30 08:00:00\nFixture earlier question\n中文 & <测试> 🌱/);
+    assert.doesNotMatch(dailyText, /Fixture reply|Fixture old message|Fixture question/);
+    await download(word, 'docx', previousDay);
     await review.getByRole('button', { name: '查看全部对话' }).click();
     await expect(review.getByText('Fixture reply')).toBeVisible();
+    await expect(exports).toContainText('导出全部对话');
+    const start = fixture.calls.length;
+    const allText = await download(txt, 'txt', '全部');
+    assert.match(allText, /全部对话.*America\/Los_Angeles.*共 271 条/);
+    assert.match(allText, /Fixture earlier question[\s\S]*Fixture question\n\[图片\][\s\S]*Nuri · 2026-12-01 08:01:00\nFixture reply/);
+    assert.deepEqual([...allText.matchAll(/Fixture old message (\d+)/g)].map((m) => Number(m[1])),
+      Array.from({ length: 268 }, (_, i) => 267 - i));
+    assert.deepEqual(fixture.calls.slice(start).filter((c) => c.pathname === '/admin/usage/conversations')
+      .map(({ params }) => [params.page, params.page_size, params.snapshot, params.day]),
+      [['1', '200', timestamp(day), undefined], ['2', '200', timestamp(day), undefined]]);
+    await download(word, 'docx', '全部');
+    await page.route('**/admin/usage/conversations?*', (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      return params.get('page') === '2' ? route.fulfill({ status: 403 }) : route.fallback();
+    });
+    await word.click();
+    await expect(exports.getByRole('alert')).toContainText('无权');
+    await page.unroute('**/admin/usage/conversations?*');
+    assert.equal(downloads.length, 4, 'never save a partial archive if page 2 is denied');
     await review.getByRole('button', { name: '关闭' }).click();
 
     await dashboard.getByTestId('usage-review-user').click();
@@ -333,16 +382,21 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await expect(viewer).toHaveCount(0);
     await expect(review.getByRole('button', { name: '查看原图 1' })).toBeVisible();
     const reviewPager = review.getByTestId('conversation-review-pager');
+    const messages = review.getByTestId('conversation-review-messages');
+    const checkLastMessage = async () => {
+      await messages.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+      await expect(review.getByText('Fixture earlier question')).toBeInViewport({ timeout: 500 });
+    };
     await expect(reviewPager).toContainText('共 271 条');
     await reviewPager.getByRole('button', { name: '第 3 页' }).click();
-    await expect(review.getByText('Fixture earlier question')).toBeVisible();
+    await expect(review.getByText('Fixture old message 58', { exact: true })).toBeVisible();
     await reviewPager.getByRole('button', { name: '每页条数' }).click();
     await reviewPager.getByRole('button', { name: '200 条/页', exact: true }).click();
     await expect(review.getByText('Fixture question')).toBeVisible();
     await expect(reviewPager.getByRole('button', { name: '第 3 页' })).toHaveCount(0);
     await reviewPager.getByRole('textbox', { name: '跳转页码' }).fill('2');
     await reviewPager.getByRole('button', { name: '跳转', exact: true }).click();
-    await expect(review.getByText('Fixture earlier question')).toBeVisible();
+    await expect(checkLastMessage).toPass({ timeout: 10_000 });
     await expect(reviewPager.getByRole('button', { name: '下一页' })).toBeDisabled();
     await expect.poll(() => fixture.calls.some(({ params }) => params.timeline === 'true' &&
       params.page === '2' && params.page_size === '200' && params.snapshot === timestamp(day))).toBe(true);
@@ -356,11 +410,7 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await expect(review.getByText('Fixture reply')).toBeInViewport();
     await expect.poll(() => fixture.calls.filter(({ params }) => params.timeline === 'true' &&
       !params.page && params.page_size === '100').map(({ params }) => params.cursor ?? '')).toEqual(['', '100', '200']);
-    const messages = review.getByTestId('conversation-review-messages');
-    await expect(async () => {
-      await messages.evaluate((node) => { node.scrollTop = node.scrollHeight; });
-      await expect(review.getByText('Fixture earlier question')).toBeInViewport({ timeout: 500 });
-    }).toPass({ timeout: 10_000 });
+    await expect(checkLastMessage).toPass({ timeout: 10_000 });
     await reviewPager.getByRole('button', { name: '每页条数' }).click();
     await reviewPager.getByRole('button', { name: '200 条/页', exact: true }).click();
     await expect(review.getByText('Fixture reply')).toBeInViewport();
@@ -430,7 +480,23 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await detail.getByRole('button', { name: '对话记录', exact: true }).click();
     await expect(review.getByText('Fixture question')).toBeVisible();
     await expect(usage.getByTestId('usage-feature-accounts')).toHaveCount(0);
+    // Hold the last batch while leaving the user. It must neither leak into
+    // another scope nor be offered as a file after the modal is gone.
+    const pending = Promise.withResolvers();
+    await page.route('**/admin/usage/conversations?*', (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      if (params.get('page') === '2') return pending.resolve(route);
+      return route.fallback();
+    });
+    await txt.click();
+    await expect(exports).toContainText('200 / 271');
+    const batch = await pending.promise;
+    assert.equal(batch.request().headers()['x-nuri-dashboard-source'], 'testing');
+    assert.equal(batch.request().headers()['x-admin-key'], key);
+    await expect(word).toBeDisabled();
     await detail.getByRole('button', { name: '关闭', exact: true }).click();
+    await batch.fulfill({ json: conversationFixture(new URL(batch.request().url()).searchParams) });
+    await page.unroute('**/admin/usage/conversations?*');
     const userSearch = dashboard.getByRole('textbox', { name: '搜索用户', exact: true });
     await userSearch.fill('fixture-2@');
     await expect(dashboard.getByRole('button', { name: '查看 Testing fixture 的用户详情' })).toHaveCount(0);
@@ -467,6 +533,7 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await expect(usage.getByRole('button', { name: 'Alpha 实验功能' })).toHaveCount(0);
     await expect(dashboard.getByRole('button', { name: '查看问答 Testing fixture' })).toHaveCount(0);
 
+    assert.equal(downloads.length, 4, 'closing a review must cancel its pending export');
     assert.deepEqual(runtimeErrors, [], 'Unexpected browser runtime errors');
     assert.deepEqual(fixture.failures, [], 'Unexpected localhost requests');
     assert.deepEqual(remote, [], 'The browser attempted a non-fixture request');
