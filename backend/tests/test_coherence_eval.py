@@ -25,12 +25,15 @@ def test_all_failure_modes_are_covered():
     assert coherence.drift([{"chars": 1, "list_items": 0, "bold": 0}] * 4)
 
 
-def test_both_the_guarded_and_unguarded_paths_are_covered():
+def test_both_the_guarded_and_unguarded_paths_are_covered(monkeypatch):
     """Exemplars cover six topics, not everything. A suite that only tested
     covered subjects would report a register that holds wherever it is being
     held up, and say nothing about the subjects running on the prose ceiling
     alone — which is where it is most likely to slip."""
     from backend.nuri_core import exemplars
+    # The suite has to cover both paths for when FEWSHOT_EXEMPLARS=1 again;
+    # the pairs are off by default since 2026-12-17.
+    monkeypatch.setattr(exemplars, "ENABLED", True)
     opens = {c["id"] for c in coherence.CONVERSATIONS
              if exemplars.select(c["turns"][0]["say"])}
     assert opens, "no conversation exercises the guarded path"
@@ -48,10 +51,11 @@ def test_script_detection_separates_the_two(text, zht, zhs):
     assert (s > t) is zhs
 
 
-def test_script_probe_targets_a_conversation_where_exemplars_fire():
+def test_script_probe_targets_a_conversation_where_exemplars_fire(monkeypatch):
     """The script risk exists only when a Traditional example is in the prompt.
     A Simplified probe on a turn with no exemplars would test nothing."""
     from backend.nuri_core import exemplars
+    monkeypatch.setattr(exemplars, "ENABLED", True)
     for c in coherence.CONVERSATIONS:
         if any(t.get("script") for t in c["turns"]):
             assert exemplars.select(c["turns"][0]["say"]), c["id"]

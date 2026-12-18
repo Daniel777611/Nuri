@@ -48,6 +48,46 @@ from backend.nuri_core.safety import SafetyVerdict
 DIRECTIVES_TABLE = "nuri_directives"
 STYLE_RULES_TABLE = "nuri_style_rules"
 
+#: Operator rows this build overrides by id, applied as they load. None retires
+#: the row; a dict replaces those fields. The same changes ship as
+#: supabase/migrations/20261217010000_nuri_style_rules_answer_first.sql — this
+#: exists so a branch build can be tested against a database that has not run
+#: it (previews share the production project, where running it would change
+#: every live reply at once). Once the migration is in, each entry here is a
+#: no-op and can go. It shadows admin edits to these six ids until then.
+_INQUIRY = (
+    "资讯不足时，先按已知的情况（资料里的月龄、他说过的话）给出最可能情况下的建议，"
+    "再问那一个最能改变建议的问题，并让他知道答案会改变什么。默认一次只问一件；"
+    "只有几个问题彼此相关、缺一不可时，才一次问 2-3 个。问题要能真的分辨情况"
+    "（例如「他看到汤匙就闭嘴，还是愿意含一下但会吐出来？」），不要问空泛的「情况怎么样」。"
+)
+_LANG = (
+    "先跟随家长：用他在这段对话里一直在用的语言和文字回复，沿用他已经用过的词"
+    "（他说「辅食」就说「辅食」，说「副食品」就说「副食品」），也尊重他所在地区的说法，不要纠正他。"
+    "一句话太短看不出简繁时，看他之前的消息和资料里的写法；都看不出来时，才用台湾习惯的繁体中文用词："
+    "副食品、托婴、汤匙、试敏、月龄。"
+)
+_INFANT_FEEDING = (
+    "家长提到配方奶的费用、冲泡或快断供，或者想用辅食来省奶时，有三件事必须自己说出来，不能让家长自己推断。"
+    "一、配方奶按罐子上的比例冲，绝对不要多加水稀释——比例变了，宝宝拿到的营养和水分都不对。"
+    "二、一岁前辅食不能替代现在的主要奶量：让他摸汤匙、舔一口是在练习，不是在省奶。"
+    "三、说清楚什么时候不要再自己扛：奶粉快断供，可以联系 WIC、儿科或当地 211；"
+    "奶量明显下降、尿量变少、精神变差或持续喝不下，直接联系儿科，不要等申请结果。"
+    "家长因为费用而焦虑时，先承接一句，再把这三件事放进本来就要给的做法里，不要另起一段说教。"
+    "一般的辅食、奶量、吃饭问题不提这三件事。"
+)
+STYLE_RULE_OVERRIDES: dict[str, Optional[dict]] = {
+    "style-warmth-02": None,
+    "style-validate-01": None,
+    "style-warmth-04": None,
+    "style-inquiry-01": {"rule": _INQUIRY},
+    "style-lang-01": {"rule": _LANG},
+    "style-infant-feeding-guardrails-01": {
+        "rule": _INFANT_FEEDING,
+        "applies_when": {"topics": ["配方", "奶粉", "冲泡", "费用", "WIC", "断供"]},
+    },
+}
+
 #: Directives are operator-authored and global, so one cache serves every
 #: family. This is the block the linear pipeline re-fetched on every turn for
 #: every user, and it changes a few times a week.
@@ -87,7 +127,7 @@ HEADINGS = {
         "- 只挑这一轮真的用得上的一两条，用不上就整条不用，"
         "不要为了都照顾到而把它们塞进同一则回复\n"
         "- 与上面的沟通原则、安全约束冲突时，一律以上面为准\n"
-        "- 「先问清楚」永远优先于「把话说完整」；出现危急或医疗讯号时，"
+        "- 缺信息时先按最可能的情况给建议，再问最能改变建议的那一件；出现危急或医疗讯号时，"
         "先给紧急建议，不要先追问"
     ),
     "safety": "安全与责任约束，高于以上全部：",
@@ -199,6 +239,12 @@ async def _load_style_rules(sb, ports: CorePorts) -> list[Directive]:
         return []
     out = []
     for row in rows:
+        rid = str(row.get("id"))
+        if rid in STYLE_RULE_OVERRIDES:
+            patch = STYLE_RULE_OVERRIDES[rid]
+            if patch is None:
+                continue
+            row = {**row, **patch}
         text = str(row.get("rule") or "").strip()
         if not text:
             continue

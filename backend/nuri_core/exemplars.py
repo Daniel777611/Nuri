@@ -50,8 +50,22 @@ from typing import Sequence
 
 from backend.nuri_core import register
 
-#: Turn the whole mechanism off without a deploy.
-ENABLED = os.getenv("FEWSHOT_EXEMPLARS", "1").lower() not in ("0", "false", "no")
+#: Off by default since 2026-12-17. The pairs go into the message list as
+#: real user/assistant turns in front of the parent's history, and the reply
+#: model reads them as that: replaying ordinary questions through the
+#: production prompt, 5 of the 12 replies where a leak could be detected
+#: carried a sample's facts into this family — a mother-in-law who says
+#: holding spoils the baby (PAR3) told to a parent who had typed 「最近好累」,
+#: "her" and "at 4 months" with 30-minute naps (EN-SLP) to the mother of a
+#: nine-month-old boy, 「2岁半」 to an eighteen-month-old, and Traditional
+#: script to a Simplified conversation. A reply about someone else's child is
+#: the most literal way to miss the point.
+#:
+#: The pairs also all open on praise (「你有在留意…這其實很不容易😊」), which
+#: was the register being retired the same day. The ceiling rule carries the
+#: length and format on its own — measured at 0/18 over the ceiling when it
+#: was introduced. Set FEWSHOT_EXEMPLARS=1 to bring the pairs back.
+ENABLED = os.getenv("FEWSHOT_EXEMPLARS", "0").lower() not in ("0", "false", "no")
 
 #: How many pairs to inject. Two is a deliberate ceiling: each pair costs ~250
 #: prompt tokens every turn, and beyond two the model starts treating them as
@@ -132,11 +146,13 @@ _SCRIPT_CLAUSE = {
     # missing entirely, and the reply arrives correct and cooler. Same voice,
     # different characters — not a more formal register that happens to be
     # written in Simplified.
+    # The second half used to quote the samples' comfort lines and ask for them
+    # to be kept — right for a reply converted from a Traditional sample, wrong
+    # once this clause also rides the no-sample path, where it would have been
+    # an instruction to open on 「真的很不容易」.
     "zhs": (
         "这位家长写的是简体中文，所以整段回复必须用简体中文，一个繁体字都不要出现。"
-        "换成简体只是换字，语气不能跟着变淡：范例里「真的很不容易」「辛苦了」"
-        "「你已经在照顾自己了」这类接住人的话要照样说出来，用简体家长自己会说的说法，"
-        "不要换成更客气、更书面、更像说明书的讲法。"
+        "换成简体只是换字，语气不能跟着变：不要变得更客气、更书面、更像说明书。"
     ),
     "zht": "這位家長寫的是繁體中文，所以整段回覆必須用繁體中文。",
     # Reached through `language_of`, not `script_of`: English has no script
@@ -180,8 +196,17 @@ def ceiling_rule_for(parent_texts: Sequence[str]) -> str:
     """
     if isinstance(parent_texts, str):
         parent_texts = [parent_texts]
-    latest = next((t for t in parent_texts if (t or "").strip()), "")
-    return CEILING_RULE_EN if language_of(latest) == "en" else CEILING_RULE
+    texts = list(parent_texts)
+    latest = next((t for t in texts if (t or "").strip()), "")
+    if language_of(latest) == "en":
+        return CEILING_RULE_EN
+    # Named outright here too, now that this is the path every turn takes.
+    # Without it the only script instruction left is an operator rule that
+    # defaults to Traditional whenever one message is too short to read — and
+    # 「最近好累」 is too short to read.
+    script = next((s for s in (script_of(t) for t in texts) if s), "")
+    clause = _SCRIPT_CLAUSE.get(script, "")
+    return f"{CEILING_RULE}\n{clause}" if clause else CEILING_RULE
 
 
 def guard_for(parent_texts: Sequence[str]) -> str:

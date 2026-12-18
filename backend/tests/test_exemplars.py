@@ -20,6 +20,14 @@ def _ids(chosen):
     return [e.id for e in chosen]
 
 
+@pytest.fixture(autouse=True)
+def _exemplars_on(monkeypatch, request):
+    """The corpus and its selection are kept for FEWSHOT_EXEMPLARS=1, so they
+    are tested switched on. The default (off) has its own tests below."""
+    if "default_off" not in request.node.name:
+        monkeypatch.setattr(exemplars, "ENABLED", True)
+
+
 # ── the domain gate ──────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("text", [
@@ -306,12 +314,35 @@ def test_the_ceiling_rule_follows_the_parent_too():
     assert exemplars.ceiling_rule_for(["She's been very clingy"]) == exemplars.CEILING_RULE_EN
 
 
-def test_the_simplified_clause_asks_for_the_warmth_not_only_the_script():
-    """The corpus is Traditional, so a Simplified reply is always a conversion,
-    and warmth is what a conversion drops first."""
+def test_the_ceiling_rule_names_the_script_now_that_every_turn_takes_it():
+    """With the pairs off, this is the only per-turn script instruction."""
+    rule = exemplars.ceiling_rule_for(["这个孩子还没开始说话，我们想问问"])
+    assert rule.startswith(exemplars.CEILING_RULE)
+    assert "简体" in rule
+
+
+def test_exemplars_are_default_off_and_never_enter_the_history(monkeypatch):
+    """Sample turns sat in the history as if the parent had said them, and the
+    reply model quoted them back as this family's facts."""
+    import importlib, os
+    monkeypatch.delenv("FEWSHOT_EXEMPLARS", raising=False)
+    fresh = importlib.reload(exemplars)
+    try:
+        assert fresh.ENABLED is False
+        msgs, fewshot = nuri_messages([{"role": "user", "text": "我真的好累，快撐不住了"}])
+        assert fewshot == 0
+        assert not any("婆婆" in str(m["content"]) for m in msgs)
+    finally:
+        importlib.reload(exemplars)
+
+
+def test_the_simplified_clause_keeps_the_voice_not_only_the_script():
+    """A conversion drops warmth first — but the clause must not tell the model
+    to open on comfort lines, since it now rides every turn."""
     guard = exemplars.guard_for(["这个孩子还没开始说话，我们想问问"])
     assert "简体" in guard
-    assert "语气不能跟着变淡" in guard
+    assert "语气不能跟着变" in guard
+    assert "真的很不容易" not in guard
 
 
 def test_every_topic_has_defaults_that_exist():

@@ -37,7 +37,8 @@ def test_history_is_built_oldest_first_and_ends_on_the_question():
     assert [m["role"] for m in history[:-1]] == ["user", "ai"] * (len(history) // 2)
 
 
-def test_there_is_a_noise_floor_question():
+def test_there_is_a_noise_floor_question(monkeypatch):
+    monkeypatch.setattr(exemplars, "ENABLED", True)  # pairs are off by default since 2026-12-17
     """One question must leave the gate shut. Its two arms then send an
     identical prompt, which is the only way to know how much of a before/after
     difference was ever the change."""
@@ -51,7 +52,8 @@ def test_there_is_a_noise_floor_question():
         [q["id"] for q in shut]
 
 
-def test_the_gate_opens_for_the_rest():
+def test_the_gate_opens_for_the_rest(monkeypatch):
+    monkeypatch.setattr(exemplars, "ENABLED", True)  # pairs are off by default since 2026-12-17
     """The mirror of the above: if nothing fired, the eval would report a clean
     pass for a feature that never ran."""
     fired = [q for q in variance.QUESTIONS if exemplars.select(q["text"])]

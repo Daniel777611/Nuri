@@ -382,7 +382,11 @@ def test_persona_licenses_withholding_advice():
     licence to stop.
     """
     assert "【不能顺从的请求】" in NURI_PERSONA, "the safety floor is not weighted"
-    licence = {"ask_before_advice", "say_unsure", "asking_is_complete"}
+    # Since 2026-12-17 the licence is scoped rather than general: answer for
+    # the likely case by default, ask first where the missing fact could make
+    # advice unsafe or irreversible (dont_withhold, hold_the_hedge), and say
+    # "I'm not sure" rather than fill a gap (source_honesty).
+    licence = {"dont_withhold", "hold_the_hedge", "source_honesty"}
     for rule in register.REGISTER_RULES:
         if rule.id in licence:
             licence.discard(rule.id)
