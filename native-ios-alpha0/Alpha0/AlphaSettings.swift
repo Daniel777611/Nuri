@@ -105,8 +105,7 @@ struct AlphaSettings: View {
     @State private var children: [SettingsChild]?
     @State private var history: [SettingsNotice]?
     @State private var detail: SettingsNotice?
-    @State private var favorites: [SettingsFavorite]?
-    @State private var favorite: SettingsFavorite?
+    @State private var showingPushShelf = false
     @State private var notificationStatus: UNAuthorizationStatus?
     @State private var loading = false
     @State private var saving = false
@@ -126,14 +125,13 @@ struct AlphaSettings: View {
     private let api = AlphaAPI()
 
     private enum Page: Equatable {
-        case main, personal, children, family, favorites, favorite, notifications, systemNotifications
+        case main, personal, children, family, notifications, systemNotifications
         case history, notification, language, voice, privacy, consent, account
 
         var previous: Self {
             switch self {
             case .systemNotifications, .history: return .notifications
             case .notification: return .history
-            case .favorite: return .favorites
             case .consent: return .privacy
             default: return .main
             }
@@ -147,8 +145,6 @@ struct AlphaSettings: View {
         case .personal: return text("个人信息", "個人資訊", "Personal information")
         case .children: return text("孩子信息", "孩子資訊", "Children")
         case .family: return text("家庭偏好", "家庭偏好", "Family preferences")
-        case .favorites: return text("我的收藏", "我的收藏", "Favorites")
-        case .favorite: return text("已保存的内容", "已儲存的內容", "Saved content")
         case .notifications: return text("通知设置", "通知設定", "Notification settings")
         case .systemNotifications: return text("设备通知权限", "裝置通知權限", "Device notification access")
         case .history: return text("通知记录", "通知紀錄", "Notification history")
@@ -241,6 +237,9 @@ struct AlphaSettings: View {
         .onChange(of: aiAllowed) { if !$0 { stopVoicePreview() } }
         .onChange(of: token) { _ in stopVoicePreview() }
         .onDisappear { stopVoicePreview() }
+        .fullScreenCover(isPresented: $showingPushShelf) {
+            AlphaPushShelf(userID: user.id, token: token, locale: locale, aiAllowed: aiAllowed, onUnauthorized: onUnauthorized)
+        }
         .alert(text("退出登录？", "登出？", "Sign out?"), isPresented: $showSignOut) {
             Button(text("取消", "取消", "Cancel"), role: .cancel) {}
             Button(text("退出登录", "登出", "Sign out"), role: .destructive) {
@@ -281,7 +280,7 @@ struct AlphaSettings: View {
             link(text("个人信息", "個人資訊", "Personal information"), .personal)
             link(text("孩子信息", "孩子資訊", "Children"), .children)
             link(text("家庭偏好", "家庭偏好", "Family preferences"), .family)
-            link(text("我的收藏", "我的收藏", "Favorites"), .favorites)
+            row(text("我的收藏", "我的收藏", "Favorites")) { showingPushShelf = true }
             Divider().padding(.vertical, 16)
             link(text("通知设置", "通知設定", "Notification settings"), .notifications)
             link(text("语言", "語言", "Language"), .language)
@@ -330,21 +329,6 @@ struct AlphaSettings: View {
                 choiceButton(text("先被理解", "先被理解", "Being understood"), setting: "empathy", binding: profileBinding(\.helpPreference, default: ""))
                 choiceButton(text("一起想办法", "一起想辦法", "Finding solutions"), setting: "solution", binding: profileBinding(\.helpPreference, default: ""))
                 choiceButton(text("两者都需要", "兩者都需要", "Both"), setting: "both", binding: profileBinding(\.helpPreference, default: ""))
-            }
-        case .favorites:
-            if let favorites {
-                if favorites.isEmpty { note(text("这里还没有收藏。", "這裡還沒有收藏。", "No saved content yet.")) }
-                ForEach(favorites) { item in
-                    row(item.title, detail: item.typeLabel) {
-                        favorite = item
-                        show(.favorite)
-                    }
-                }
-            }
-        case .favorite:
-            if let favorite {
-                Text(favorite.title).font(.title3)
-                Text(favorite.summary ?? favorite.body ?? "").textSelection(.enabled)
             }
         case .notifications:
             notificationRows
@@ -705,7 +689,7 @@ struct AlphaSettings: View {
     private func reload() async {
         guard !saving else { return }
         let requested = page
-        loading = ![.main, .consent, .account, .favorite, .voice].contains(page)
+        loading = ![.main, .consent, .account, .voice].contains(page)
         defer { if page == requested { loading = false } }
 
         do {
@@ -717,9 +701,6 @@ struct AlphaSettings: View {
             case .children:
                 let result: [SettingsChild] = try await api.get("/children", token: token)
                 if page == requested, !Task.isCancelled { children = result }
-            case .favorites:
-                let result: [SettingsFavorite] = try await api.get("/favorites", token: token)
-                if page == requested, !Task.isCancelled { favorites = result }
             case .notifications:
                 async let device: Void = refreshDeviceNotifications()
                 async let remote: SettingsNotifications = api.get("/notifications/preferences", token: token)
@@ -1022,19 +1003,6 @@ private struct SettingsNotice: Decodable, Identifiable {
 
 private struct SettingsNoticeList: Decodable {
     let items: [SettingsNotice]
-}
-
-private struct SettingsFavorite: Decodable, Identifiable {
-    let id: String
-    let title: String
-    let typeLabel: String?
-    let summary: String?
-    let body: String?
-
-    enum CodingKeys: String, CodingKey {
-        case id, title, summary, body
-        case typeLabel = "type_label"
-    }
 }
 
 private struct SettingsChild: Decodable, Identifiable {

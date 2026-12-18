@@ -14,6 +14,15 @@ struct PushChatEntry: Identifiable {
     let content: PushContentLink?
     var reader: AnyView?
     var onEditorFocus: ((Bool) -> Void)?
+    var controlsVisible = false
+    var onComposerHeight: ((CGFloat) -> Void)?
+    var onBranchChange: ((Bool) -> Void)?
+    var onContinueAvailable: ((Bool) -> Void)?
+    var resumeRequest = 0
+    var onShowSources: (() -> Void)?
+    var sourceCount = 0
+    var sourceURL: URL?
+    var sourceThumbnail: URL?
     var showReader: Bool { reader != nil }
 }
 
@@ -28,7 +37,16 @@ struct AlphaChat: View {
     private let push: PushChatEntry?
     @State private var openedBranch: PushChatEntry?
     @State private var showingOrigin = false
+    @State private var restoredSources: RestoredBranchSources?
+    @State private var visibleSources: RestoredBranchSources?
     @State private var chatting = false
+    @State private var pushComposerHeight: CGFloat = 64
+    @State private var pushFeedback: AlphaChatMessage?
+    @State private var replyReasons = [String: Set<Int>]()
+    @State private var pendingReplyDislikes = [String: Bool]()
+    @State private var followingBranchEnd = true
+    @State private var branchMemory = ScrollMemory()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var connecting = false
     @State private var openingTask: Task<Void, Never>?
     private let token: String
@@ -37,10 +55,15 @@ struct AlphaChat: View {
     private let onBack: (() -> Void)?
     private let onRequestAI: (() -> Void)?
 
-    @State private var draft = ""
+    @StateObject private var composerText: AlphaComposerText
+    private var draft: String {
+        get { composerText.text }
+        nonmutating set { composerText.text = newValue }
+    }
     @State private var sendTask: Task<Void, Never>?
     @State private var selectedPhotoMessage: AlphaChatMessage?
     @State private var historyScroll: String?
+    @State private var showLoadingIndicator = false
     @State private var actionMessageID: String?
     @State private var reportMessage: AlphaChatMessage?
     @State private var copiedReply = false
@@ -67,12 +90,17 @@ struct AlphaChat: View {
     @ScaledMetric(relativeTo: .body) private var composerFontSize: CGFloat = 16
     @ScaledMetric(relativeTo: .body) private var composerLineHeight: CGFloat = 24
 
-    init(userID: String, token: String, push: PushChatEntry? = nil, notificationSessionID: String? = nil, onUnauthorized: @escaping () -> Void,
+    init(userID: String, token: String, push: PushChatEntry? = nil, notificationSessionID: String? = nil,
+         checkinID: String? = nil, cache: AlphaMainChatCache? = nil, onUnauthorized: @escaping () -> Void,
          aiAllowed: Bool = true, onBack: (() -> Void)? = nil, onRequestAI: (() -> Void)? = nil) {
         self.userID = userID
         self.push = push
+        // Only the main tab receives the signed-in workspace's text. Article
+        // branches and notification sheets always get their own local editor.
+        _composerText = StateObject(wrappedValue:
+            (push == nil && notificationSessionID == nil ? cache?.unsentText : nil) ?? AlphaComposerText())
         _model = StateObject(wrappedValue: AlphaChatModel(token: token, pushID: push?.id, pushContent: push?.content, notificationSessionID: notificationSessionID,
-                                                         onUnauthorized: onUnauthorized))
+                                                         checkinID: checkinID, cache: cache, onUnauthorized: onUnauthorized))
         self.token = token
         self.onUnauthorized = onUnauthorized
         self.aiAllowed = aiAllowed
@@ -84,20 +112,14 @@ struct AlphaChat: View {
         GeometryReader { chat in
             VStack(spacing: 0) {
                 if let push {
-                    if push.reader == nil || chatting { branchHeader }
-                    ZStack {
-                        if let reader = push.reader {
-                            reader.opacity(chatting ? 0 : 1).allowsHitTesting(!chatting).accessibilityHidden(chatting)
-                        }
-                        if push.reader == nil || chatting { transcript }
-                    }
-                    if aiAllowed, push.showReader || model.sessionID != nil { pushComposer(width: chat.size.width) }
-                    if !aiAllowed { consentNotice }
+                    pushWorkspace(push, width: chat.size.width)
                 } else {
                     if let onBack { header(onBack) }
                     if !aiAllowed { consentNotice }
                     transcript
-                    if model.sessionID != nil {
+                    // Start opening before the first TextEditor/font layout. Local typing
+                    // can overlap the request, but sending still needs a verified session.
+                    if model.sessionID != nil || (push == nil && aiAllowed && (model.loading || model.error != nil)) {
                         composer(width: chat.size.width, height: chat.size.height, safeBottom: chat.safeAreaInsets.bottom)
                     }
                 }
@@ -115,6 +137,7 @@ struct AlphaChat: View {
                     AlphaChatAttachmentPreview(attachment: attachmentPreview, language: chatLanguage) { self.attachmentPreview = nil }
                 }
             }
+#if !NURI_PUBLIC
             .overlay {
                 if push == nil, let sessionID = model.sessionID {
                     AlphaRealtimeVoicePanel(token: token, sessionID: sessionID, presented: presentingLiveVoice,
@@ -123,11 +146,13 @@ struct AlphaChat: View {
                                             onTranscriptSaved: model.mergeSavedVoice,
                                             onUnauthorized: onUnauthorized)
                         .id(sessionID + ":" + preferredVoice.rawValue)
+                        .allowsHitTesting(presentingLiveVoice)
                 }
             }
+#endif
             .coordinateSpace(name: "alpha0-chat")
         }
-        .background { backdrop }
+        .background { if push != nil { NuriBackground() } else { backdrop } }
         .navigationBarHidden(onBack != nil || push != nil)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -141,6 +166,9 @@ struct AlphaChat: View {
             }
         }
         .task { if push?.reader == nil { await model.open(aiAllowed: aiAllowed) } }
+        .onChange(of: model.sessionID) { id in
+            if let id { composerText.bind(to: id) }
+        }
         .fullScreenCover(item: $openedBranch) { target in
             AlphaChat(userID: userID, token: token, push: target, onUnauthorized: onUnauthorized,
                       aiAllowed: aiAllowed, onBack: { openedBranch = nil })
@@ -149,7 +177,7 @@ struct AlphaChat: View {
         .fullScreenCover(isPresented: $showingOrigin) {
             if let origin = model.origin {
                 PushOriginArticle(link: origin, userID: userID, token: token, aiAllowed: aiAllowed,
-                                  locale: chatLanguage, onUnauthorized: onUnauthorized)
+                                  locale: chatLanguage, onExit: { showingOrigin = false }, onUnauthorized: onUnauthorized)
             }
         }
         .onChange(of: aiAllowed) { allowed in
@@ -211,126 +239,282 @@ struct AlphaChat: View {
         }
     }
 
-    private var branchHeader: some View {
-        HStack(spacing: 8) {
-            buttonIcon("chevron.left", label: t("Back", "返回")) {
-                editorFocused = false
-                if push?.reader != nil { chatting = false } else { onBack?() }
+    private var voiceBusy: Bool { recording != nil || recordingRequest != nil || transcribeID != nil }
+
+    private var branchPresented: Bool { push != nil && (push?.reader == nil || chatting) }
+
+    // The reader and its scroll view remain mounted below the branch. There is
+    // exactly one editor, including while picking a photo, dictating or sending.
+    private func pushWorkspace(_ entry: PushChatEntry, width: CGFloat) -> some View {
+        let visible = branchPresented || entry.controlsVisible || editorFocused || voiceBusy
+            || model.pending != nil || connecting || selectingAttachments || attachmentWork != nil
+            || !draft.isEmpty || !attachments.isEmpty || mediaError != nil || model.error != nil
+        return ZStack(alignment: .bottom) {
+            if let reader = entry.reader {
+                reader.opacity(chatting ? 0 : 1).allowsHitTesting(!chatting).accessibilityHidden(chatting)
             }
-            Text(model.branchTitle ?? "Nuri").font(.headline).lineLimit(2)
-            Spacer()
-            if model.origin != nil {
-                Button(t("Article", "原文")) {
-                    editorFocused = false
-                    if push?.reader != nil { chatting = false } else { showingOrigin = true }
-                }.frame(minWidth: 44, minHeight: 44)
+            if branchPresented || model.sessionID != nil {
+                VStack(spacing: 16) {
+                    branchHeader
+                    transcript
+                }
+                .padding(.bottom, aiAllowed && model.sessionID != nil ? pushComposerHeight : 0)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .background(NuriBackground())
+                .opacity(branchPresented ? 1 : 0)
+                .allowsHitTesting(branchPresented)
+                .accessibilityHidden(!branchPresented)
+            }
+            if aiAllowed && (entry.showReader || model.sessionID != nil) {
+                pushComposer(width: width)
+                    .background {
+                        GeometryReader { geometry in
+                            Color.clear.preference(key: PushDockHeight.self, value: geometry.size.height)
+                        }
+                    }
+                    .onPreferenceChange(PushDockHeight.self) { height in
+                        guard height > 0 else { return }
+                        pushComposerHeight = height
+                        entry.onComposerHeight?(height)
+                    }
+                    .opacity(visible ? 1 : 0)
+                    .offset(y: visible ? 0 : pushComposerHeight)
+                    .allowsHitTesting(visible).accessibilityHidden(!visible)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: visible)
+            }
+            if copiedReply {
+                CopyNotice(label: t("Copied", "已复制", "已複製")).padding(.bottom, max(100, pushComposerHeight + 12))
+                    .task {
+                        try? await Task.sleep(nanoseconds: 1_400_000_000)
+                        copiedReply = false
+                    }
             }
         }
-        .foregroundStyle(ChatStyle.ink)
-        .padding(.horizontal, 12)
+        .foregroundColor(NuriTheme.ink).tint(NuriTheme.accent)
+        .onChange(of: entry.resumeRequest) { _ in
+            guard model.sessionID != nil, entry.showReader else { return }
+            editorFocused = false
+            chatting = true
+        }
+        .onChange(of: chatting) { active in
+            entry.onBranchChange?(active)
+            if !active { stopReading() }
+        }
+        .onChange(of: !model.messages.isEmpty || model.pending != nil) { available in
+            entry.onContinueAvailable?(available)
+        }
+        .onChange(of: model.sessionID) { _ in
+            pushFeedback = nil
+            pendingReplyDislikes.removeAll()
+            replyReasons.removeAll()
+        }
+        .task(id: model.origin?.key) {
+            restoredSources = nil
+            visibleSources = nil
+            guard entry.reader == nil, let link = model.origin else { return }
+            do {
+                let result = try await RestoredBranchSources.load(link, token: token, locale: chatLanguage)
+                guard !Task.isCancelled, link.key == model.origin?.key else { return }
+                restoredSources = result
+            } catch AlphaAPIError.unauthorized {
+                if !Task.isCancelled { onUnauthorized() }
+            } catch { /* Reading the branch remains available if the original has expired. */ }
+        }
+        .sheet(item: $visibleSources) { selected in
+            selected.sheet { visibleSources = nil }
+        }
+        .sheet(item: $pushFeedback) { item in
+            pushFeedbackSheet(item)
+        }
+        .accessibilityAction(.escape) {
+            if branchPresented { leaveBranch() }
+        }
+    }
+
+    private func leaveBranch() {
+        editorFocused = false
+        stopReading()
+        cancelRecording()
+        if push?.reader != nil { chatting = false } else { onBack?() }
+    }
+
+    private var branchHeader: some View {
+        VStack(spacing: 16) {
+            PushNavigationRow(title: t("Push", "推送"), label: t("Back", "返回"),
+                              identifier: "push-branch-back", action: leaveBranch)
+            if model.origin != nil {
+                Button {
+                    if push?.reader != nil { leaveBranch() }
+                    else {
+                        stopReading()
+                        cancelRecording()
+                        editorFocused = false
+                        showingOrigin = true
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Text((model.branchTitle ?? "Nuri").replacingOccurrences(of: "\n", with: ""))
+                            .lineLimit(2).multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(t("Article", "原文")).foregroundColor(NuriTheme.accent).fixedSize()
+                    }
+                    .font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing)
+                    .padding(.horizontal, 16).frame(minHeight: 56)
+                    .background(ChatStyle.cream, in: RoundedRectangle(cornerRadius: 18))
+                    .shadow(color: NuriTheme.ink.opacity(0.06), radius: 8, y: 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(StableButtonStyle()).padding(.horizontal, 24).accessibilityIdentifier("returnArticle")
+            }
+            if !aiAllowed { consentNotice }
+        }
     }
 
     private func pushComposer(width: CGFloat) -> some View {
-        let expanded = !draft.isEmpty || !attachments.isEmpty || model.pending != nil || connecting
+        let pending = model.pending
+        let expanded = !draft.isEmpty || !attachments.isEmpty || pending != nil || connecting || voiceBusy
         let line = ceil(composerLineHeight)
-        // Match the actual text inset (24 + 16 on each side). No editor replacement
-        // as a Chinese composition starts or the text grows from one to five lines.
         let lines = measuredDraftLines(width: max(40, width - 80), lineLimit: 5)
-        return VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                if let error = mediaError ?? model.error {
-                    Text(error).font(.footnote).foregroundStyle(ChatStyle.secondary)
+        return VStack(alignment: .leading, spacing: 4) {
+            if let error = mediaError ?? model.error {
+                HStack {
+                    Text(error).font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary)
+                    if mediaError != nil {
+                        CompactAction(icon: "xmark", label: t("Dismiss", "关闭", "關閉")) { mediaError = nil }
+                    }
                 }
-                if !chatting && push?.reader != nil && model.sessionID != nil {
-                    Button(t("Original conversation", "原对话", "原對話")) { chatting = true }
-                        .frame(minHeight: 44)
+            }
+            if attachmentWork != nil, attachmentSource == nil { ProgressView() }
+            if !AlphaChatDraft.validQuestion(draft), pending == nil {
+                Text(t("Shorten your question to 6,000 characters.", "请将追问缩短至 6000 字以内。", "請將追問縮短至 6000 字以內。"))
+                    .font(.footnote).foregroundColor(NuriTheme.secondary)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                if pending?.imageBase64 != nil || (!attachments.isEmpty && pending == nil) {
+                    pushPhotoStrip(pending)
                 }
-                if attachmentWork != nil, attachmentSource == nil { ProgressView() }
-                if recording != nil || transcribeID != nil || recordingRequest != nil {
-                    voiceComposer
-                } else {
-                    VStack(alignment: .leading, spacing: 0) {
-                        if !attachments.isEmpty { attachmentTray.frame(height: 72).padding(.horizontal, 14).padding(.top, 8) }
-                        textInput(expanded: false)
-                            .frame(height: max(40, CGFloat(lines) * line + 16))
-                            .padding(.leading, expanded ? 16 : 48)
-                            .padding(.trailing, expanded ? 16 : (editorFocused ? 96 : 48))
-                            .padding(.vertical, 4)
-                            .opacity(model.pending == nil ? 1 : 0)
-                            .overlay(alignment: .leading) {
-                                if let pending = model.pending {
-                                    Text(pending.text.isEmpty ? t("Photo", "图片", "圖片") : pending.text)
-                                        .font(.system(size: 16)).lineLimit(2).padding(.horizontal, 16)
-                                }
-                            }
-                        if !AlphaChatDraft.validQuestion(draft), model.pending == nil {
-                            Text(t("Shorten your question to 6,000 characters.", "请将追问缩短至 6000 字以内。", "請將追問縮短至 6000 字以內。"))
-                                .font(.footnote).foregroundStyle(ChatStyle.secondary)
-                                .padding(.horizontal, 16)
+                textInput(expanded: false)
+                    .frame(height: max(40, CGFloat(lines) * line + 16))
+                    .padding(.horizontal, expanded ? 16 : 48)
+                    .padding(.top, expanded ? 4 : 2)
+                    .padding(.bottom, expanded ? 46 : 2)
+                    .opacity(pending == nil ? 1 : 0).accessibilityHidden(pending != nil)
+                    .overlay(alignment: .topLeading) {
+                        if let pending {
+                            Text(pending.text.isEmpty ? t("Photo", "图片", "圖片") : pending.text)
+                                .font(NuriTheme.font()).lineSpacing(NuriMetrics.bodyLineSpacing)
+                                .foregroundColor(NuriTheme.secondary).lineLimit(5)
+                                .padding(.horizontal, 16).padding(.top, 12)
+                                .accessibilityLabel(t("Submitted question", "正在回复的问题", "正在回覆的問題") + " " + pending.text)
                         }
                     }
-                    .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-                    .padding(.bottom, expanded ? 46 : 0)
-                    .overlay(alignment: .bottom) {
-                        pushComposerActions.padding(.horizontal, 4).padding(.bottom, 2)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .overlay(alignment: .bottom) { pushComposerActions.padding(.horizontal, 2) }
+            .buttonStyle(StableButtonStyle())
+            .background(.white, in: RoundedRectangle(cornerRadius: 24))
+            .shadow(color: .black.opacity(0.08), radius: 4)
+            // This composer can be presented outside a navigation toolbar.
+            // Keep Done in the focus-dependent footer, clear of the send button.
+            if editorFocused {
+                HStack {
+                    Spacer()
+                    Button(t("Done", "完成")) { editorFocused = false }
+                        .font(.body.weight(.medium))
+                        .foregroundColor(NuriTheme.ink)
+                        .padding(.horizontal, 16).frame(minHeight: NuriMetrics.hitSize)
+                        .background(.thinMaterial, in: Capsule())
+                        .buttonStyle(StableButtonStyle())
+                        .accessibilityIdentifier("push-composer-input-keyboard-done")
+                }.padding(.trailing, -8)
+            }
+        }
+        .padding(.horizontal, 24).padding(.top, branchPresented ? 8 : 0).padding(.bottom, editorFocused ? 0 : 8)
+        .background(BottomFade()).accessibilityIdentifier("push-branch-composer")
+    }
+
+    private func pushPhotoStrip(_ pending: AlphaChatDraft?) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 12) {
+                if let pending {
+                    ForEach(Array(pending.photos.enumerated()), id: \.offset) { _, data in
+                        if let attachment = AlphaChatAttachment(restoring: data) {
+                            pushThumb(attachment)
+                        }
                     }
-                    .background {
-                        RoundedRectangle(cornerRadius: 24).fill(.ultraThinMaterial)
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 24)
-                                    .fill(Color(red: 1, green: 249 / 255, blue: 246 / 255).opacity(0.78))
+                } else {
+                    ForEach(attachments) { attachment in
+                        HStack(spacing: 8) {
+                            Button {
+                                editorFocused = false
+                                stopReading()
+                                attachmentPreview = attachment
+                            } label: { pushThumb(attachment) }
+                            .accessibilityLabel(t("Preview attachment", "预览附件", "預覽附件"))
+                            CompactAction(icon: "xmark.circle.fill", label: t("Remove attachment", "移除附件")) {
+                                attachments.removeAll { $0.id == attachment.id }
+                                mediaError = nil
                             }
-                            .shadow(color: ChatStyle.ink.opacity(0.12), radius: 8, y: 1)
+                        }.disabled(composerBlocked)
                     }
                 }
             }
-            .padding(.horizontal, 24).padding(.top, 8).padding(.bottom, 10)
-            .background {
-                Rectangle().fill(.ultraThinMaterial)
-                    .mask(LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom))
-                    .padding(.top, -24).ignoresSafeArea(.container, edges: .bottom).allowsHitTesting(false)
-            }
         }
-        .tint(ChatStyle.accent)
-        .accessibilityIdentifier("push-branch-composer")
+        .frame(height: 56).padding(.horizontal, 16).padding(.top, 12)
+    }
+
+    private func pushThumb(_ attachment: AlphaChatAttachment) -> some View {
+        ZStack {
+            if let bytes = attachment.thumbnail, let image = UIImage(data: bytes) {
+                Image(uiImage: image).resizable().scaledToFill().frame(width: 56, height: 56)
+            }
+            if attachment.video != nil { NuriIcon(name: "play.circle.fill") }
+        }.frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
     private var pushComposerActions: some View {
         HStack(spacing: 0) {
             attachmentButton(iconSize: 20, enclosingCircle: false, measured: true)
-                .background(Circle().fill(ChatStyle.accent.opacity(0.075)).frame(width: 32, height: 32))
             Spacer(minLength: 0)
-            if connecting || model.stopping { ProgressView().frame(width: 44, height: 44) }
-            else if model.isSending {
-                Button(t("Stop", "停止")) { model.stop(); sendTask?.cancel() }
-                    .frame(minWidth: 52, minHeight: 44)
-            } else if let pending = model.pending {
+            if connecting || model.stopping || transcribeID != nil || recordingRequest != nil {
+                ProgressView().frame(width: 44, height: 44)
+            } else if let pending = model.pending, !model.isSending, sendTask == nil {
                 Button(pending.reuse_image == true ? t("Back to history", "返回记录", "返回紀錄") : t("Edit", "编辑", "編輯")) {
                     editFailedQuestion(pending)
                 }.frame(minWidth: 52, minHeight: 44)
                 Button(t("Retry", "重试", "重試")) { deliver() }.frame(minWidth: 52, minHeight: 44)
             } else {
-                microphoneButton(compact: false)
-                if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty {
+                Button {
+                    if recording != nil { endRecording(send: false) }
+                    else { editorFocused = false; startRecording() }
+                } label: {
+                    NuriIcon(name: recording == nil ? "mic" : "stop.circle", size: 20)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .disabled(model.pending != nil || attachmentWork != nil)
+                .opacity(model.pending != nil ? 0.45 : 1)
+                .accessibilityLabel(recording == nil ? t("Dictate", "语音输入", "語音輸入") : t("Stop dictation", "结束语音输入", "結束語音輸入"))
+                .accessibilityIdentifier("voice")
+                if model.isSending {
+#if NURI_PUBLIC
+                    ProgressView().frame(width: 44, height: 44)
+#else
+                    Button(t("Stop", "停止")) { model.stop(); sendTask?.cancel() }
+                        .font(NuriTheme.font(16, bold: true)).foregroundColor(NuriTheme.accent)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .accessibilityIdentifier("stop")
+#endif
+                } else if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty {
                     Button { startNewMessage(draft) } label: {
-                        Image(systemName: "arrow.up").font(.system(size: 18, weight: .regular))
-                            .foregroundStyle(.white).frame(width: 34, height: 34)
-                            .background(ChatStyle.accent, in: Circle())
+                        NuriIcon(name: "arrow.up", size: 20, tint: .white)
+                            .frame(width: 28, height: 28)
+                            .background(NuriTheme.accent, in: Circle())
                             .frame(width: 44, height: 44).contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
                     .accessibilityLabel(t("Send", "发送", "傳送"))
                     .accessibilityIdentifier("push-composer-send")
                     .disabled(!canSend || !AlphaChatDraft.validQuestion(draft))
-                }
-                // IME candidates belong to iOS. Keep Done inside the existing
-                // controls row, never insert a second keyboard toolbar.
-                if editorFocused {
-                    Button(t("Done", "完成")) { editorFocused = false }
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Color(red: 82 / 255, green: 55 / 255, blue: 99 / 255))
-                        .frame(width: 48, height: 44).contentShape(Rectangle())
-                        .accessibilityIdentifier("push-composer-input-keyboard-done")
+                    .opacity(voiceBusy ? 0.45 : 1)
                 }
             }
         }
@@ -352,12 +536,12 @@ struct AlphaChat: View {
 
     private func header(_ back: @escaping () -> Void) -> some View {
         HStack(spacing: 8) {
-            Button(action: back) {
+            Button(action: { editorFocused = false; back() }) {
                 Image(systemName: "chevron.left").font(.system(size: 17))
-                    .frame(width: 44, height: 44)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(t("Back", "返回"))
+            .accessibilityLabel(t("Back", "返回")).accessibilityIdentifier("main-chat-back")
             avatar(size: 34)
             Text("Nuri").font(.system(size: 18, weight: .medium))
                 .accessibilityAddTraits(.isHeader)
@@ -393,11 +577,16 @@ struct AlphaChat: View {
             .accessibilityHidden(true)
     }
 
+    private var visibleRemoteTurn: String? {
+        guard branchPresented, !showingOrigin, scenePhase == .active else { return nil }
+        return model.remoteBranchTurn
+    }
+
     private var transcript: some View {
         ScrollViewReader { scroll in
             ScrollView {
-                LazyVStack(spacing: 16) {
-                    if model.loading && model.messages.isEmpty {
+                LazyVStack(spacing: push == nil ? 16 : 24) {
+                    if model.loading && model.messages.isEmpty && (push != nil || showLoadingIndicator) {
                         ProgressView().padding(.vertical, 24)
                             .accessibilityLabel(t("Loading conversation", "正在加载对话…"))
                     }
@@ -424,8 +613,11 @@ struct AlphaChat: View {
                     }
                     ForEach(model.messages) { message in
                         chatMessage(message).id(message.id)
+                            .disabled(model.sessionID == nil)
                     }
-                    if let pending = model.pending, aiAllowed {
+                    if push != nil, let pending = model.pending, aiAllowed {
+                        branchPending(pending)
+                    } else if let pending = model.pending, aiAllowed {
                         bubble(user: true) {
                             let photos = pending.photos
                             if !photos.isEmpty { photoTiles(photos.map(Optional.some)) }
@@ -447,17 +639,58 @@ struct AlphaChat: View {
                             }
                         }
                     }
-                    Color.clear.frame(height: 1).id("chat-bottom")
+                    Color.clear.frame(height: push == nil ? 1 : 12).id("chat-bottom")
                 }
                 .padding(.horizontal, 24)
-                .padding(.top, 8)
-                .padding(.bottom, 16)
+                .padding(.top, push == nil ? 8 : 4)
+                .padding(.bottom, push == nil ? 16 : 0)
+                .background {
+                    if push != nil {
+                        ScrollActivityProbe(memory: branchMemory) { movement in
+                            if movement.scrolling { followingBranchEnd = movement.atEnd || branchMemory.atEnd }
+                        }
+                    }
+                }
+            }
+            .modifier(PushTranscriptKeyboard(enabled: push != nil))
+            .onChange(of: branchPresented) { active in
+                if push != nil {
+                    branchMemory.setSuspended(!active)
+                    if active && followingBranchEnd { branchMemory.jump(toEnd: true) }
+                }
+            }
+            .onChange(of: pushComposerHeight) { _ in
+                if branchPresented && followingBranchEnd { branchMemory.jump(toEnd: true) }
+            }
+            .onChange(of: editorFocused) { _ in
+                if branchPresented && followingBranchEnd { branchMemory.jump(toEnd: true) }
+            }
+            .task(id: model.loading && model.messages.isEmpty) {
+                showLoadingIndicator = false
+                guard push == nil, model.loading, model.messages.isEmpty else { return }
+                do { try await Task.sleep(nanoseconds: 200_000_000) } catch { return }
+                if !Task.isCancelled { showLoadingIndicator = true }
+            }
+            .task(id: visibleRemoteTurn) { [turn = visibleRemoteTurn] in
+                if let turn { await model.followRemoteTurn(turn) }
             }
             .refreshable { await model.refresh() }
-            .onChange(of: model.latestID) { _ in scroll.scrollTo("chat-bottom", anchor: .bottom) }
-            .onChange(of: model.partial) { _ in scroll.scrollTo("chat-bottom", anchor: .bottom) }
+            .onChange(of: [model.sessionID, model.latestID]) { _ in
+                if push == nil { scroll.scrollTo("chat-bottom", anchor: .bottom) }
+                else if followingBranchEnd { branchMemory.jump(toEnd: true) }
+            }
+            .onChange(of: model.partial) { value in
+                guard !value.isEmpty else { return }
+                if push == nil { scroll.scrollTo("chat-bottom", anchor: .bottom) }
+                else if followingBranchEnd && branchPresented { branchMemory.jump(toEnd: true) }
+            }
             .onChange(of: model.isSending) { sending in
-                if sending { scroll.scrollTo("chat-bottom", anchor: .bottom) }
+                guard sending else { return }
+                if push == nil { scroll.scrollTo("chat-bottom", anchor: .bottom) }
+                else {
+                    followingBranchEnd = true
+                    branchMemory.jump(toEnd: true)
+                }
             }
             .onChange(of: historyScroll) { id in
                 if let id { scroll.scrollTo(id, anchor: .top) }
@@ -468,25 +701,27 @@ struct AlphaChat: View {
 
     @ViewBuilder
     private func chatMessage(_ message: AlphaChatMessage) -> some View {
-        if message.transition?.kind == "push_branch", push == nil,
+        if message.isSupportedBranch, push == nil,
            let branchID = message.transition?.branch_id, UUID(uuidString: branchID) != nil {
             Button {
                 editorFocused = false
                 stopReading()
                 openedBranch = PushChatEntry(id: branchID, content: nil)
             } label: {
-                HStack {
-                    Text(message.transition?.title ?? t("Recommendation", "推送")).lineLimit(2).multilineTextAlignment(.leading)
-                    Spacer()
-                    Text(t("Original conversation", "原对话", "原對話")).foregroundStyle(ChatStyle.accent).fixedSize()
+                HStack(spacing: 8) {
+                    Text((message.transition?.title ?? t("Recommendation", "推送")).replacingOccurrences(of: "\n", with: ""))
+                        .foregroundColor(NuriTheme.ink).lineLimit(2).multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(t("Original conversation", "原对话", "原對話")).foregroundColor(NuriTheme.accent).fixedSize()
                 }
-                .font(.system(size: 14))
-                .foregroundStyle(ChatStyle.ink)
-                .padding(.horizontal, 16)
-                .frame(maxWidth: .infinity, minHeight: 56)
+                .font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing)
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .frame(minHeight: 56)
                 .background(ChatStyle.cream, in: RoundedRectangle(cornerRadius: 18))
                 .contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityIdentifier("push-branch-card")
+            }.buttonStyle(StableButtonStyle()).accessibilityIdentifier("push-branch-card")
+        } else if push != nil {
+            branchMessage(message)
         } else if message.transition?.kind == "memory_context", let transition = message.transition {
             VStack(alignment: .leading, spacing: 8) {
                 Label(t("Recovered family memories", "已恢复的家庭记忆"), systemImage: "sparkles")
@@ -523,13 +758,7 @@ struct AlphaChat: View {
                     }
                 }
                 if let text = message.text, !text.isEmpty, !(message.hasPhotos && text == "[图片]") {
-                    messageText(text, rich: !user)
-                }
-                if user, push != nil, message.id == model.latestID, message.state == "failed" || message.state == "stopped" {
-                    Button(t("Retry answer", "重新回答", "重新回答")) {
-                        if model.retryBranch(message, locale: locale) { deliver() }
-                    }
-                    .font(.footnote).disabled(!aiAllowed || model.pending != nil || model.isSending)
+                    messageText(text, rich: !user, settled: push == nil && !user)
                 }
                 if let title = message.transition?.label, !title.isEmpty {
                     Text(title).font(.system(size: 14, weight: .medium))
@@ -551,12 +780,17 @@ struct AlphaChat: View {
                     HStack(spacing: 0) {
                         if aiAllowed, message.text?.isEmpty == false, recording == nil, transcribeID == nil {
                             buttonIcon(readingReplyID == message.id ? "stop.circle" : "speaker.wave.2",
-                                       label: readingReplyID == message.id ? t("Stop reading", "停止朗读") : t("Read reply aloud with AI voice", "用 AI 语音朗读回复")) {
+                                       label: readingReplyID == message.id ? t("Stop reading", "停止朗读") : readReplyLabel) {
                                 readReply(message)
                             }
                             if readingReplyID == message.id {
+#if NURI_PUBLIC
+                                Text(t("On device", "设备朗读", "裝置朗讀")).font(.caption)
+                                    .foregroundStyle(ChatStyle.secondary).lineLimit(1)
+#else
                                 Text(t("AI voice", "AI 语音")).font(.caption)
                                     .foregroundStyle(ChatStyle.secondary).lineLimit(1)
+#endif
                             }
                         }
                         Spacer(minLength: 0)
@@ -568,26 +802,237 @@ struct AlphaChat: View {
         }
     }
 
+    private func pushAvatar(_ text: String) -> some View {
+        Circle().fill(Color(red: 0.85, green: 0.83, blue: 0.85))
+            .overlay(Text(text).font(NuriTheme.font(14, bold: true)).foregroundColor(NuriTheme.secondary))
+            .frame(width: 40, height: 40).accessibilityHidden(true)
+    }
+
+    private func pushQuestion<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Spacer(minLength: 20)
+            VStack(alignment: .leading, spacing: 10, content: content)
+                .font(NuriTheme.font()).lineSpacing(NuriMetrics.bodyLineSpacing)
+                .padding(.horizontal, 16).padding(.vertical, 12)
+                .background(Color(red: 0.92, green: 0.51, blue: 0.51).opacity(0.15), in: RoundedRectangle(cornerRadius: 18))
+            pushAvatar(t("Me", "我"))
+        }
+    }
+
+    private func pushAnswer<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            pushAvatar("N")
+            VStack(alignment: .leading, spacing: 12, content: content)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+                .background(ChatStyle.cream, in: RoundedRectangle(cornerRadius: 18))
+                .shadow(color: .black.opacity(0.04), radius: 4, y: 1)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var pushThinking: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+            Text(t("Preparing a reply…", "正在整理回复…", "正在整理回覆…"))
+                .font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing)
+        }
+    }
+
+    private func branchPending(_ pending: AlphaChatDraft) -> some View {
+        VStack(spacing: 24) {
+            pushQuestion {
+                if !pending.photos.isEmpty { photoTiles(pending.photos.map(Optional.some)) }
+                if !pending.text.isEmpty { Text(pending.text) }
+            }
+            pushAnswer {
+                if model.isSending || model.stopping || sendTask != nil {
+                    if model.partial.isEmpty { pushThinking }
+                    else {
+                        Text(ChatMessageText.render(model.partial, rich: true))
+                            .font(NuriTheme.font()).lineSpacing(NuriMetrics.bodyLineSpacing)
+                    }
+                } else { branchRetry(stopped: false, action: deliver) }
+            }
+        }
+    }
+
+    private func branchRetry(stopped: Bool, action: (() -> Void)?) -> some View {
+        HStack(spacing: 8) {
+            Text(stopped ? t("Reply stopped", "已停止回复", "已停止回覆")
+                 : t("Couldn’t finish this reply", "暂时没能完成回复", "暫時沒能完成回覆"))
+                .font(NuriTheme.font()).lineSpacing(NuriMetrics.bodyLineSpacing)
+            Spacer(minLength: 0)
+            if let action {
+                CompactAction(icon: "arrow.clockwise", label: t("Retry", "重试", "重試"), action: action)
+                    .disabled(!aiAllowed || model.isSending || model.stopping || sendTask != nil)
+                    .accessibilityIdentifier("retry")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func branchMessage(_ item: AlphaChatMessage) -> some View {
+        if item.role == "user" {
+            VStack(spacing: 24) {
+                pushQuestion {
+                    if item.hasPhotos {
+                        ChatPhotoThumbnails(message: item, model: model) { stopReading(); selectedPhotoMessage = item }
+                    }
+                    if let text = item.text, !text.isEmpty, !(item.hasPhotos && text == "[图片]") {
+                        Text(text).textSelection(.enabled)
+                    }
+                }
+                if item.state == "failed" || item.state == "stopped" {
+                    pushAnswer {
+                        if item.id == model.latestID && model.pending == nil {
+                            branchRetry(stopped: item.state == "stopped") {
+                                if model.retryBranch(item, locale: locale) { deliver() }
+                            }
+                        } else { branchRetry(stopped: item.state == "stopped", action: nil) }
+                    }
+                } else if item.state == "generating" {
+                    pushAnswer { pushThinking }
+                }
+            }
+        } else if let answer = item.text, !answer.isEmpty {
+            pushAnswer {
+                Text(ChatMessageText.render(answer, rich: true))
+                    .font(NuriTheme.font()).lineSpacing(NuriMetrics.bodyLineSpacing)
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                let count = restoredSources?.count ?? push?.sourceCount ?? 0
+                if count > 0 {
+                    HStack(spacing: 6) {
+                        Text(t("Article sources", "本篇来源", "本篇來源")).font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+                        CitationPill(count: count, primary: restoredSources?.firstThumbnail ?? push?.sourceThumbnail,
+                                     page: restoredSources?.firstURL ?? push?.sourceURL) {
+                            editorFocused = false
+                            if let restoredSources { visibleSources = restoredSources }
+                            else { push?.onShowSources?() }
+                        }
+                            .accessibilityLabel(t("View sources", "查看来源", "查看來源"))
+                    }
+                }
+                if UUID(uuidString: item.id) != nil { pushReplyActions(item, text: answer) }
+            }.accessibilityIdentifier("reply-\(item.id)")
+        }
+    }
+
+    private func pushReplyActions(_ item: AlphaChatMessage, text: String) -> some View {
+        let selected = item.feedbackRating == .dislike || pendingReplyDislikes[item.id] == true
+        let saving = model.savingRatings.contains(item.id) || pendingReplyDislikes[item.id] != nil
+        return HStack(spacing: 0) {
+            CompactAction(icon: "doc.on.doc", label: t("Copy reply", "复制回复", "複製回覆")) {
+                UIPasteboard.general.string = text
+                copiedReply = true
+            }
+#if NURI_PUBLIC
+            // The main-chat feedback contract only supports like / dislike.
+            CompactAction(icon: selected ? "hand.thumbsdown.fill" : "hand.thumbsdown",
+                          label: t("Dislike reply", "不喜欢这条回复", "不喜歡這則回覆")) {
+                Task { await model.rate(item, rating: .dislike) }
+            }
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .disabled(saving || selected)
+#else
+            CompactAction(icon: selected ? "hand.thumbsdown.fill" : "hand.thumbsdown",
+                          label: selected ? t("Undo reply feedback", "取消回复反馈", "取消回覆意見")
+                              : t("Reply feedback", "反馈回复", "回覆意見")) {
+                toggleReplyFeedback(item)
+            }
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .disabled(saving)
+#endif
+            if aiAllowed && !voiceBusy {
+                CompactAction(icon: readingReplyID == item.id ? "stop.circle" : "speaker.wave.2",
+                              label: readingReplyID == item.id ? t("Stop reading", "停止朗读", "停止朗讀") : readReplyLabel) {
+                    readReply(item)
+                }
+            }
+        }
+        .padding(.leading, -14)
+        .contextMenu {
+            Button { Task { await model.rate(item, rating: .like) } } label: {
+                Label(t("Like reply", "喜欢这条回复", "喜歡這條回覆"), systemImage: "hand.thumbsup")
+            }
+            .disabled(saving || item.feedbackRating == .like)
+            Button { reportMessage = item } label: {
+                Label(t("Report reply", "举报这条回复", "檢舉這條回覆"), systemImage: "flag")
+            }.disabled(item.reported == true)
+        }
+    }
+
+#if !NURI_PUBLIC
+    // The first tap rates the answer. Closing the optional reasons sheet
+    // never sends a second request. A second tap clears only this answer.
+    private func toggleReplyFeedback(_ item: AlphaChatMessage) {
+        guard let session = model.sessionID, item.role == "ai",
+              pendingReplyDislikes[item.id] == nil, !model.savingRatings.contains(item.id) else { return }
+        editorFocused = false
+        let selecting = item.feedbackRating != .dislike
+        pendingReplyDislikes[item.id] = selecting
+        if selecting { pushFeedback = item }
+        Task {
+            await model.setBranchDislike(item, session: session, selected: selecting)
+            guard model.sessionID == session else { return }
+            pendingReplyDislikes[item.id] = nil
+            if model.messages.first(where: { $0.id == item.id })?.feedbackRating != .dislike {
+                replyReasons[item.id] = nil
+                if pushFeedback?.id == item.id { pushFeedback = nil }
+            }
+        }
+    }
+
+#endif
+    private func pushFeedbackSheet(_ item: AlphaChatMessage) -> some View {
+        let labels = [t("Not interested", "不感兴趣", "不感興趣"), t("Content issue", "内容有问题", "內容有問題"),
+                      t("Not relevant", "不符合我的情况", "不符合我的情況")]
+        return PushReplyFeedbackForm(title: t("Reply feedback", "反馈这条回复", "回饋這則回覆"),
+            done: t("Done", "完成"),
+            note: t("Optional reasons stay in this conversation only.", "原因选填，仅在本次对话中保留。", "原因選填，僅在本次對話中保留。"),
+            labels: labels, selection: Binding(get: { replyReasons[item.id] ?? [] }, set: { selection in
+                guard pushFeedback?.id == item.id else { return }
+                replyReasons[item.id] = selection
+            }))
+    }
+
     private func toggleActions(for id: String) {
         actionMessageID = actionMessageID == id ? nil : id
     }
 
-    private func messageText(_ text: String, rich: Bool) -> some View {
-        var attributed = rich
-            ? (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
-            : AttributedString(text)
-        let unsupported = attributed.runs.compactMap { run -> Range<AttributedString.Index>? in
-            guard let link = run.link else { return nil }
-            guard link.scheme?.lowercased() == "https", link.host != nil,
-                  link.user == nil, link.password == nil else { return run.range }
-            return nil
+    @ViewBuilder
+    private func messageText(_ text: String, rich: Bool, settled: Bool = false) -> some View {
+        let label = ChatMessageText(text: text, rich: rich)
+        if settled { label.equatable() } else { label }
+    }
+
+    // Defer Markdown work until SwiftUI actually needs a new body. Compare the
+    // full text, not the message ID, because restored messages can change.
+    private struct ChatMessageText: View, Equatable {
+        let text: String
+        let rich: Bool
+
+        var body: some View {
+            let attributed = Self.render(text, rich: rich)
+            return Text(attributed)
+                .font(.system(size: 16))
+                .lineSpacing(3)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        for range in unsupported { attributed[range].link = nil }
-        return Text(attributed)
-            .font(.system(size: 16))
-            .lineSpacing(3)
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
+
+        static func render(_ text: String, rich: Bool) -> AttributedString {
+            var attributed = rich
+                ? (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+                : AttributedString(text)
+            let unsupported = attributed.runs.compactMap { run -> Range<AttributedString.Index>? in
+                guard let link = run.link else { return nil }
+                guard link.scheme?.lowercased() == "https", link.host != nil,
+                      link.user == nil, link.password == nil else { return run.range }
+                return nil
+            }
+            for range in unsupported { attributed[range].link = nil }
+            return attributed
+        }
     }
 
     private func bubble<Content: View>(user: Bool, fill: Bool = true, onAvatar: (() -> Void)? = nil,
@@ -636,17 +1081,11 @@ struct AlphaChat: View {
         return Button {
             Task { await model.rate(message, rating: rating) }
         } label: {
-            if push != nil {
-                Image(systemName: (rating == .like ? "hand.thumbsup" : "hand.thumbsdown") + (selected ? ".fill" : ""))
-                    .font(.system(size: 16)).foregroundStyle(ChatStyle.accent)
-                    .frame(width: 44, height: 44).contentShape(Rectangle())
-            } else {
-                Image(rating.imageName)
-                    .resizable().scaledToFit()
-                    .frame(width: 20, height: 20)
-                    .frame(width: 44, height: 44)
-                    .background(selected ? ChatStyle.accent.opacity(0.12) : .clear, in: Circle())
-            }
+            Image(rating.imageName)
+                .resizable().scaledToFit()
+                .frame(width: 20, height: 20)
+                .frame(width: 44, height: 44)
+                .background(selected ? ChatStyle.accent.opacity(0.12) : .clear, in: Circle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(rating == .like ? t("Like reply", "喜欢这条回复") : t("Dislike reply", "不喜欢这条回复"))
@@ -655,7 +1094,11 @@ struct AlphaChat: View {
     }
 
     private func composer(width: CGFloat, height: CGFloat, safeBottom: CGFloat) -> some View {
+#if NURI_PUBLIC
+        let usableWidth = max(0, width - 36)
+#else
         let usableWidth = max(0, width - 36 - 8 - 44)
+#endif
         // GeometryReader already gives the chat space above the keyboard.
         // Keep the idle dock aligned with Alpha's home-indicator spacing, but
         // never extend the controls beyond the keyboard safe area.
@@ -682,14 +1125,16 @@ struct AlphaChat: View {
                     } else {
                         mediaComposer(available: height)
                     }
+#if !NURI_PUBLIC
                     composerIcon("AlphaChatRealtimePulse", size: 22,
                                  label: t("Live voice", "实时语音", "即時語音"), action: openRealtimeVoice)
                         .accessibilityIdentifier("alpha-live-voice-open")
                         .disabled(composerBlocked)
                         .opacity(composerBlocked ? 0.4 : 1)
+#endif
                 }
             }
-            if let error = mediaError ?? model.error {
+            if let error = mediaError ?? (model.sessionID == nil ? nil : model.error) {
                 HStack {
                     Text(error).font(.footnote)
                     Spacer(minLength: 0)
@@ -772,6 +1217,7 @@ struct AlphaChat: View {
     }
 
     private func measuredDraftLines(width: CGFloat, lineLimit: Int) -> Int {
+        let draft = push == nil ? self.draft : model.pending?.text ?? self.draft
         guard !draft.isEmpty, width > 0, lineLimit > 1 else { return 1 }
         let paragraph = NSMutableParagraphStyle()
         let line = ceil(composerLineHeight)
@@ -789,18 +1235,18 @@ struct AlphaChat: View {
 
     private func textInput(expanded: Bool) -> some View {
         let font = ChatComposerFont.platform(size: composerFontSize, language: chatLanguage)
-        let styledFont = Font(font as CTFont)
-        return TextEditor(text: $draft)
+        let styledFont = push == nil ? Font(font as CTFont) : NuriTheme.font()
+        return TextEditor(text: $composerText.text)
             .font(styledFont)
             .lineSpacing(max(0, ceil(composerLineHeight) - font.lineHeight))
-            .foregroundStyle(ChatStyle.ink)
+            .foregroundStyle(push == nil ? ChatStyle.ink : NuriTheme.secondary)
             .modifier(AlphaChatEditorBackground())
             .focused(expanded ? $expandedEditorFocused : $editorFocused)
-            .disabled(composerBlocked)
+            .disabled(editorBlocked)
             .padding(.horizontal, -5)
             .overlay(alignment: .topLeading) {
                 if draft.isEmpty {
-                    Text(push != nil ? t("Ask Nuri more…", "继续问问 Nuri…", "繼續問問 Nuri…") : t("Say something to Nuri…", "和 Nuri 说点什么…", "和 Nuri 說點什麼…"))
+                    Text(push != nil ? (voiceBusy ? t("Listening…", "正在听…", "正在聽…") : t("Ask Nuri more…", "继续问问 Nuri…", "繼續問問 Nuri…")) : t("Say something to Nuri…", "和 Nuri 说点什么…", "和 Nuri 說點什麼…"))
                         .font(styledFont)
                         .foregroundStyle(ChatStyle.secondary)
                         .lineLimit(1)
@@ -911,6 +1357,7 @@ struct AlphaChat: View {
         }
     }
 
+#if !NURI_PUBLIC
     private func openRealtimeVoice() {
         guard !composerBlocked, !selectingAttachments, attachmentPreview == nil else { return }
         closeExpandedEditor()
@@ -920,6 +1367,7 @@ struct AlphaChat: View {
         presentingLiveVoice = true
     }
 
+#endif
     private func attachmentButton(iconSize: CGFloat, enclosingCircle: Bool, measured: Bool) -> some View {
         let blocked = composerBlocked || attachments.count >= 10
         let size: CGFloat = enclosingCircle ? 60 : 44
@@ -932,7 +1380,7 @@ struct AlphaChat: View {
         } label: {
             Group {
                 if push != nil {
-                    Image(systemName: "plus").font(.system(size: iconSize)).foregroundStyle(ChatStyle.accent)
+                    NuriIcon(name: "plus", size: iconSize)
                 } else {
                     Image(iconSize == 24 ? "AlphaChatComposerPlus" : "AlphaChatComposerPlusSmall")
                         .resizable().scaledToFit()
@@ -1137,8 +1585,13 @@ struct AlphaChat: View {
         .background { material(Capsule()) }
     }
 
+    private var editorBlocked: Bool {
+        !aiAllowed || connecting || model.pending != nil || attachmentWork != nil || presentingLiveVoice
+            || (push != nil && (voiceBusy || model.stopping || (push?.reader == nil && model.sessionID == nil)))
+    }
+
     private var composerBlocked: Bool {
-        !aiAllowed || connecting || model.pending != nil || (model.sessionID == nil && push?.reader == nil) || attachmentWork != nil || presentingLiveVoice
+        editorBlocked || (push == nil && model.sessionID == nil)
     }
 
     private var canSend: Bool {
@@ -1210,6 +1663,14 @@ struct AlphaChat: View {
         }
     }
 
+    private var readReplyLabel: String {
+#if NURI_PUBLIC
+        return t("Read reply aloud", "朗读回复", "朗讀回覆")
+#else
+        return t("Read reply aloud with AI voice", "用 AI 语音朗读回复", "用 AI 語音朗讀回覆")
+#endif
+    }
+
     private func readReply(_ message: AlphaChatMessage) {
         let toggleOff = readingReplyID == message.id
         stopReading()
@@ -1218,6 +1679,10 @@ struct AlphaChat: View {
         readingReplyID = message.id
         replyTask = Task {
             do {
+#if NURI_PUBLIC
+                guard let text = message.text else { throw AlphaChatFailure.malformedResponse }
+                try await AlphaLocalSpeech.speak(text, locale: chatLanguage, voice: voice)
+#else
                 for part in 0...120 {
                     let reply = try await model.replyAudio(message, part: part, voice: voice)
                     try Task.checkCancellation()
@@ -1235,6 +1700,7 @@ struct AlphaChat: View {
                     try Task.checkCancellation()
                     if !reply.hasMore { break }
                 }
+#endif
             } catch is CancellationError {
                 return
             } catch {
@@ -1330,9 +1796,15 @@ struct AlphaChat: View {
                     mediaError = t("No speech was recognized. Please retry.", "没有听清，请再说一次。")
                     return
                 }
-                let prefix = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                draft = prefix.isEmpty ? spoken : prefix + " " + spoken
-                if send { startNewMessage(draft) }
+                if push != nil {
+                    let separator = draft.isEmpty || draft.last?.isWhitespace == true ? "" : "\n"
+                    draft += separator + spoken
+                    editorFocused = true
+                } else {
+                    let prefix = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    draft = prefix.isEmpty ? spoken : prefix + " " + spoken
+                    if send { startNewMessage(draft) }
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -1367,6 +1839,73 @@ struct AlphaChat: View {
 
     private func t(_ english: String, _ chinese: String, _ traditional: String? = nil) -> String {
         localizedChatCopy(chatLanguage, english, chinese, traditional)
+    }
+}
+
+private struct PushDockHeight: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+private struct PushTranscriptKeyboard: ViewModifier {
+    let enabled: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled {
+            if #available(iOS 16, *) {
+                content.scrollDismissesKeyboard(.interactively).accessibilityIdentifier("conversationScroll")
+            } else { content.accessibilityIdentifier("conversationScroll") }
+        } else { content }
+    }
+}
+
+private struct PushReplyFeedbackForm: View {
+    let title, done, note: String
+    let labels: [String]
+    @Binding var selection: Set<Int>
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        if #available(iOS 16, *) {
+            form.presentationDetents([.height(220), .medium]).presentationDragIndicator(.visible)
+        } else { form }
+    }
+
+    private var form: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text(title).font(NuriTheme.font(18, bold: true))
+                    Spacer(minLength: 0)
+                    Button(done) { dismiss() }
+                        .font(NuriTheme.font(14)).frame(minWidth: 44, minHeight: 44)
+                }
+                Text(note).font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing)
+                    .foregroundColor(NuriTheme.secondary)
+                if #available(iOS 16, *) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 4) { reasons }
+                        VStack(alignment: .leading, spacing: 4) { reasons }
+                    }
+                } else { VStack(alignment: .leading, spacing: 4) { reasons } }
+            }
+            .padding(.horizontal, 24).padding(.top, 12)
+            .foregroundColor(NuriTheme.ink).tint(NuriTheme.accent)
+        }
+    }
+
+    private var reasons: some View {
+        ForEach(labels.indices, id: \.self) { i in
+            let selected = selection.contains(i)
+            Button {
+                if selected { selection.remove(i) } else { selection.insert(i) }
+            } label: {
+                Text(labels[i]).font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing).fixedSize()
+                    .padding(.horizontal, 10).frame(height: 44)
+                    .background(selected ? NuriTheme.accent.opacity(0.14) : .clear, in: Capsule())
+                    .overlay(Capsule().stroke(selected ? NuriTheme.accent.opacity(0.5) : .clear, lineWidth: 1))
+            }.buttonStyle(StableButtonStyle()).accessibilityAddTraits(selected ? .isSelected : [])
+        }
     }
 }
 
@@ -1433,8 +1972,8 @@ private struct ChatPhotoThumbnails: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(AlphaLanguage.text("查看照片", "View photos"))
-        .task(id: message.id) {
-            guard !requested else { return }
+        .task(id: model.sessionID == nil ? nil : message.id) {
+            guard model.sessionID != nil, !requested else { return }
             do {
                 thumbnails = try await model.photoThumbnails(message)
                 requested = !Task.isCancelled
@@ -1933,10 +2472,158 @@ private struct AlphaChatDraftVideoPlayer: UIViewControllerRepresentable {
     }
 }
 
+// Text only, with the lifetime of one signed-in workspace. Never attach
+// photos, recordings, files, credentials or disk storage to this object.
+@MainActor
+fileprivate final class AlphaComposerText: ObservableObject {
+    @Published var text = ""
+    private var conversationID: String?
+
+    func bind(to id: String) {
+        if let conversationID, conversationID != id { text = "" }
+        conversationID = id
+    }
+
+    func clear() {
+        text = ""
+        conversationID = nil
+    }
+}
+
+// One signed-in workspace owns one recent page. No transcript is written to disk.
+// Only the server's existing, unambiguous main conversation can be prefetched.
+@MainActor
+final class AlphaMainChatCache: ObservableObject {
+    // Cache invalidation (e.g. a newer server preview) must not discard typing.
+    fileprivate let unsentText = AlphaComposerText()
+    func clearDraft() { unsentText.clear() }
+
+    fileprivate struct Ticket {
+        let sessionID: String
+        let page: AlphaChatPage?
+        let preview: AlphaChatPage?
+        let request: Task<AlphaChatPage, Error>?
+    }
+
+    private var owner: String?
+    private var sessionID: String?
+    private var page: AlphaChatPage?
+    private var request: Task<AlphaChatPage, Error>?
+    private var loadedAt: TimeInterval = 0
+    private var resolvedAt: TimeInterval = 0
+    private var requestedTail: String?
+    private var ambiguousSession = false
+    fileprivate private(set) var revision = 0
+    private var now: TimeInterval { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
+    private var fresh: Bool { page != nil && now - loadedAt < 15 }
+
+    // A push question can insert a branch card outside this chat model.
+    // Revalidate a cached home preview before using it, even in the 15s window.
+    fileprivate static var branchRevision = 0
+    private var validatedBranchRevision = AlphaMainChatCache.branchRevision
+    private func invalidateBranchPreviewIfNeeded() {
+        guard validatedBranchRevision != Self.branchRevision else { return }
+        validatedBranchRevision = Self.branchRevision
+        reset()
+    }
+
+    deinit { request?.cancel() }
+
+    func reset() {
+        revision += 1
+        request?.cancel()
+        request = nil
+        requestedTail = nil
+        page = nil
+        sessionID = nil
+        owner = nil
+    }
+
+    func prime(sessionID id: String?, lastMessageID: String?, unique: Bool, token: String,
+               onUnauthorized: @escaping () -> Void) {
+        invalidateBranchPreviewIfNeeded()
+        // The session POST chooses a canonical row even for legacy accounts
+        // with duplicates. Never cache that choice after an ambiguous preview.
+        ambiguousSession = id != nil && !unique
+        guard unique, let id, UUID(uuidString: id) != nil, let lastMessageID, !lastMessageID.isEmpty else {
+            reset()
+            return
+        }
+        if owner == token && sessionID == id {
+            if request != nil && requestedTail == lastMessageID { return }
+            if fresh && page?.messages.last?.id == lastMessageID {
+                resolvedAt = now
+                return
+            }
+        }
+        reset()
+        owner = token
+        sessionID = id
+        resolvedAt = now
+        requestedTail = lastMessageID
+        let expected = revision
+        request = Task { [weak self] in
+            defer { if self?.revision == expected { self?.request = nil } }
+            do {
+                let result = try await AlphaChatPage.recent(sessionID: id, token: token)
+                try Task.checkCancellation()
+                if self?.revision == expected { self?.remember(result, sessionID: id, token: token) }
+                return result
+            } catch {
+                if self?.revision == expected {
+                    switch error {
+                    case AlphaAPIError.unauthorized:
+                        self?.reset()
+                        onUnauthorized()
+                        throw CancellationError() // The owner already handled this 401.
+                    case AlphaAPIError.http(404, _), AlphaAPIError.http(403, _):
+                        self?.reset()
+                    default: break // A failed speculative GET must not disable a normal open.
+                    }
+                }
+                // A memory warning or background transition can cancel a shared
+                // prefetch while the conversation itself is still on screen.
+                if error is CancellationError { throw AlphaAPIError.connection }
+                throw error
+            }
+        }
+    }
+
+    fileprivate func ticket(token: String) -> Ticket? {
+        invalidateBranchPreviewIfNeeded()
+        guard owner == token, let sessionID, now - resolvedAt < 120 else { return nil }
+        let current = fresh
+        return Ticket(sessionID: sessionID, page: current ? page : nil, preview: current ? nil : page, request: request)
+    }
+
+    fileprivate func changed(sessionID: String, token: String) {
+        guard owner == token, self.sessionID == sessionID else { return }
+        page = nil
+    }
+
+    fileprivate func remember(_ result: AlphaChatPage, sessionID id: String, token: String) {
+        // A legacy server can fall back to embedding photos. Never retain that payload.
+        guard !ambiguousSession, result.messages.count <= 32, !result.needsGreeting,
+              !result.messages.contains(where: { $0.imageBase64 != nil || $0.imagesBase64 != nil })
+        else { page = nil; return }
+        owner = token
+        sessionID = id
+        page = result
+        resolvedAt = now
+        loadedAt = resolvedAt
+    }
+}
+
 @MainActor
 private final class AlphaChatModel: ObservableObject {
     @Published private(set) var sessionID: String?
-    @Published private(set) var messages: [AlphaChatMessage] = []
+    private var messageRevision = 0
+    @Published private(set) var messages: [AlphaChatMessage] = [] {
+        didSet {
+            messageRevision += 1
+            if let sessionID { cache?.changed(sessionID: sessionID, token: token) }
+        }
+    }
     @Published private(set) var olderCursor: String?
     @Published private(set) var loading = false
     @Published private(set) var loadingOlder = false
@@ -1953,15 +2640,22 @@ private final class AlphaChatModel: ObservableObject {
     @Published private(set) var origin: PushContentLink?
     @Published private(set) var branchTitle: String?
     private var generation: String?
+    private var bufferedText = ""
+    private var flushTask: Task<Void, Never>?
     @Published private(set) var stopping = false
     private let notificationSessionID: String?
+    private let checkinID: String?
+    private let cache: AlphaMainChatCache?
     private let onUnauthorized: () -> Void
 
-    init(token: String, pushID: String?, pushContent: PushContentLink?, notificationSessionID: String?, onUnauthorized: @escaping () -> Void) {
+    init(token: String, pushID: String?, pushContent: PushContentLink?, notificationSessionID: String?,
+         checkinID: String? = nil, cache: AlphaMainChatCache? = nil, onUnauthorized: @escaping () -> Void) {
+        self.cache = pushID == nil && notificationSessionID == nil ? cache : nil
         self.pushID = pushID
         self.pushContent = pushContent
         self.token = token
         self.notificationSessionID = notificationSessionID
+        self.checkinID = checkinID
         self.onUnauthorized = onUnauthorized
     }
 
@@ -1974,6 +2668,32 @@ private final class AlphaChatModel: ObservableObject {
         defer { loading = false }
         do {
             if let pushID {
+#if NURI_PUBLIC
+                // The public API places a server-resolved card marker in the
+                // parent's main chat. Open only when they submit, never on read.
+                guard aiAllowed, !pushID.isEmpty, let link = pushContent, let cardID = link.mainChatCardID
+                    else { throw AlphaAPIError.invalidRequest }
+                let preview: AlphaChatMainPreview = try await api.get("/chat/main/preview", token: token)
+                try Task.checkCancellation()
+                if let id = preview.sessionID {
+                    guard UUID(uuidString: id) != nil else { throw AlphaAPIError.invalidResponse }
+                    if try await AlphaChatOutbox.restore(sessionID: id) != nil {
+                        error = localizedChatCopy(link.locale ?? "en", "Finish your pending message in Chat first.",
+                            "请先处理聊天中待发送的消息。", "請先處理聊天中待傳送的訊息。")
+                        return
+                    }
+                }
+                try Task.checkCancellation()
+                let session: AlphaChatSession = try await api.send("/chat/sessions", token: token,
+                                                                  body: ["card_id": cardID])
+                AlphaMainChatCache.branchRevision &+= 1
+                try Task.checkCancellation()
+                guard UUID(uuidString: session.id) != nil else { throw AlphaAPIError.invalidResponse }
+                // Prior main-chat turns must not appear as answers to this article.
+                sessionID = session.id
+                origin = link
+                branchTitle = localizedChatCopy(link.locale ?? "en", "Nuri chat", "Nuri 聊天")
+#else
                 let info: PushBranchHistory
                 if let pushContent {
                     guard aiAllowed else { return }
@@ -1997,8 +2717,35 @@ private final class AlphaChatModel: ObservableObject {
                 branchTitle = info.title
                 messages = info.messages.filter { $0.client_message_id == nil || $0.client_message_id != pending?.clientMessageID }
                 olderCursor = info.next_cursor
+#endif
                 return
             }
+            if aiAllowed, notificationSessionID == nil, let checkinID,
+               checkinID.range(of: #"^[A-Za-z0-9_-]{1,128}$"#, options: .regularExpression) != nil {
+                // Show the editor on the tap, but wait for the server to insert this
+                // check-in before reading its history. It must never be prefetched.
+                cache?.reset()
+                let revision = cache?.revision
+                if let id = try await openCheckin(checkinID) {
+                    try Task.checkCancellation()
+                    _ = try await openMain(sessionID: id, warm: nil, revision: revision)
+                    return
+                }
+            }
+            if aiAllowed, let ticket = cache?.ticket(token: token) {
+                // A slightly older page is read-only until revalidated. Never expose
+                // the send path against a stale ID or change a draft the user started.
+                if let preview = ticket.preview { messages = preview.messages }
+                do {
+                    if try await openMain(sessionID: ticket.sessionID, warm: ticket, revision: cache?.revision) { return }
+                } catch AlphaAPIError.http(404, _) {
+                    // Only the optional home hint may be resolved again. Never redirect a notification.
+                }
+                try Task.checkCancellation()
+                messages = []
+                cache?.reset()
+            }
+            let revision = aiAllowed ? cache?.revision : nil
             let selectedID: String
             if let notificationSessionID {
                 selectedID = notificationSessionID
@@ -2010,27 +2757,97 @@ private final class AlphaChatModel: ObservableObject {
                 guard let sessionID = preview.sessionID else { return }
                 selectedID = sessionID
             }
-            let page = try await history(sessionID: selectedID, cursor: nil)
             try Task.checkCancellation()
-            pending = try AlphaChatOutbox.read(sessionID: selectedID)
-            sessionID = selectedID
-            messages = page.messages
-            olderCursor = page.nextCursor
+            _ = try await openMain(sessionID: selectedID, warm: nil, revision: revision)
         } catch {
+            if sessionID == nil, !messages.isEmpty { messages = [] }
             handle(error, fallback: "Could not open this conversation. Please retry.")
         }
     }
 
+    private func openCheckin(_ id: String) async throws -> String? {
+        do {
+            let result: AlphaChatMainPreview = try await api.send("/chat/main/checkin/\(id)/open", token: token, body: EmptyChatBody())
+            return result.sessionID.flatMap { UUID(uuidString: $0)?.uuidString.lowercased() }
+        } catch AlphaAPIError.unauthorized {
+            throw AlphaAPIError.unauthorized
+        } catch {
+            try Task.checkCancellation()
+            if error is CancellationError { throw error }
+            return nil // Expired check-ins still open the normal conversation.
+        }
+    }
+
+    private func openMain(sessionID id: String, warm: AlphaMainChatCache.Ticket?, revision: Int?) async throws -> Bool {
+        guard UUID(uuidString: id) != nil else { throw AlphaAPIError.invalidRequest }
+        async let draft = AlphaChatOutbox.restore(sessionID: id)
+        let page: AlphaChatPage
+        if let cached = warm?.page {
+            page = cached
+        } else if let request = warm?.request {
+            do {
+                page = try await request.value
+            } catch AlphaAPIError.connection where request.isCancelled {
+                try Task.checkCancellation()
+                // The view still needs the page, but the reset cache must stay empty.
+                page = try await AlphaChatPage.recent(sessionID: id, token: token)
+            }
+        } else {
+            page = try await AlphaChatPage.recent(sessionID: id, token: token)
+        }
+        try Task.checkCancellation()
+        // Preserve the server's repair path for an interrupted first greeting.
+        if warm != nil && page.needsGreeting { return false }
+        let restored = try await draft
+        try Task.checkCancellation()
+        pending = restored
+        messages = page.messages
+        olderCursor = page.nextCursor
+        sessionID = id
+        if let revision, cache?.revision == revision, warm?.page == nil, warm?.request == nil {
+            cache?.remember(page, sessionID: id, token: token)
+        }
+        return true
+    }
+
+    // Only a turn started on another device lacks a local stream or outbox.
+    // Keep the key stable while refreshing but change it on retry or navigation.
+    var remoteBranchTurn: String? {
+        guard pushID != nil, let sessionID, pending == nil, !isSending, !stopping,
+              let turn = messages.last, turn.role == "user", turn.state == "generating" else { return nil }
+        return sessionID + ":" + turn.id + ":" + (turn.generation_id ?? "")
+    }
+
+    func followRemoteTurn(_ turn: String) async {
+        // The server marks abandoned generations failed after its 180 s lease.
+        let deadline = ProcessInfo.processInfo.systemUptime + 190
+        var delay: UInt64 = 1
+        while !Task.isCancelled, remoteBranchTurn == turn {
+            do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) } catch { return }
+            guard !Task.isCancelled, remoteBranchTurn == turn,
+                  ProcessInfo.processInfo.systemUptime < deadline else { return }
+            await refresh()
+            delay = min(delay * 2, 8)
+        }
+    }
+
     func refresh() async {
+#if NURI_PUBLIC
+        // A reading thread displays only the current in-page turns. All
+        // persisted turns remain available through the regular chat tab.
+        guard pushID == nil else { return }
+#endif
         guard let sessionID, !isSending, !stopping, !loading, !loadingOlder else { return }
         let previousDraft = pending?.clientMessageID
+        let previousMessages = messageRevision
         loading = true
         error = nil
         defer { loading = false }
         do {
             let page = try await history(sessionID: sessionID, cursor: nil)
             try Task.checkCancellation()
-            if pushID != nil && (isSending || stopping || previousDraft != pending?.clientMessageID) { return }
+            guard !isSending, !stopping, previousDraft == pending?.clientMessageID,
+                  previousMessages == messageRevision else { return }
             if pushID != nil, let draft = pending {
                 let completed = page.messages.contains { $0.client_message_id == draft.clientMessageID &&
                     ($0.state == "complete" || $0.state == "stopped") }
@@ -2042,6 +2859,7 @@ private final class AlphaChatModel: ObservableObject {
             if let existingMatch = messages.firstIndex(where: { refreshedIDs.contains($0.id) }) {
                 let older = messages.prefix(existingMatch).filter { $0.transition?.kind != "memory_context" }
                 messages = older + page.messages
+                if older.isEmpty { olderCursor = page.nextCursor }
             } else {
                 messages = page.messages
                 olderCursor = page.nextCursor
@@ -2111,6 +2929,7 @@ private final class AlphaChatModel: ObservableObject {
         }
     }
 
+#if !NURI_PUBLIC
     func stop() {
         guard pushID != nil, let generation, let sessionID, let pending, !stopping else { return }
         stopping = true
@@ -2133,16 +2952,42 @@ private final class AlphaChatModel: ObservableObject {
         }
     }
 
+#endif
+    // Keep the first token immediate. Coalesce bursts of subsequent tokens so
+    // a Markdown parse and scroll are not performed once per network event.
+    private func receive(_ delta: String) {
+        guard !delta.isEmpty, !stopping else { return }
+        if pushID != nil || partial.isEmpty {
+            partial += delta
+            return
+        }
+        bufferedText += delta
+        guard flushTask == nil else { return }
+        flushTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 33_000_000) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.flushTask = nil
+            self.partial += self.bufferedText
+            self.bufferedText.removeAll(keepingCapacity: true)
+        }
+    }
+
     func deliver() async {
         guard let sessionID, var pending, !isSending, !stopping else { return }
+#if !NURI_PUBLIC
         if pushID != nil {
             generation = UUID().uuidString.lowercased()
             pending.generation_id = generation
         }
+#endif
         isSending = true
         partial = ""
         error = nil
         defer {
+            if pushContent != nil { AlphaMainChatCache.branchRevision &+= 1 }
+            flushTask?.cancel()
+            flushTask = nil
+            bufferedText = ""
             isSending = false
             generation = nil
             partial = ""
@@ -2151,7 +2996,7 @@ private final class AlphaChatModel: ObservableObject {
             let route = try messagePath(sessionID: sessionID) + "/stream"
             let bytes = try await api.stream(route, token: token, body: pending, accepting: "text/event-stream")
             let result = try await AlphaChatSSE.read(bytes) { [weak self] delta in
-                if !Task.isCancelled && self?.stopping != true { self?.partial += delta }
+                if !Task.isCancelled { self?.receive(delta) }
             }
             try Task.checkCancellation()
             messages.removeAll { $0.transition?.kind == "memory_context" }
@@ -2163,6 +3008,65 @@ private final class AlphaChatModel: ObservableObject {
         }
     }
 
+#if !NURI_PUBLIC
+    // "clear" is a write-only branch command, not a stored chat rating.
+    // Keep it out of AlphaChatRating and the main chat's request contract.
+    func setBranchDislike(_ message: AlphaChatMessage, session: String, selected: Bool) async {
+        guard pushID != nil, sessionID == session, !savingRatings.contains(message.id),
+              let current = messages.first(where: { $0.id == message.id && $0.role == "ai" }),
+              current.feedbackRating == message.feedbackRating,
+              selected == (current.feedbackRating != .dislike) else { return }
+        savingRatings.insert(message.id)
+        defer { savingRatings.remove(message.id) }
+        error = nil
+        do {
+            let path = try messagePath(sessionID: session, messageID: message.id) + "/feedback"
+            let command = selected ? "dislike" : "clear"
+            let result: PushBranchRatingReceipt = try await api.send(path, method: "PUT", token: token,
+                                                                     body: ["rating": command])
+            guard sessionID == session else { return }
+            guard result.message_id == message.id, result.rating == command else { throw AlphaAPIError.invalidResponse }
+            if let index = messages.firstIndex(where: { $0.id == message.id && $0.role == "ai" }) {
+                messages[index].feedbackRating = selected ? .dislike : nil
+            }
+        } catch AlphaAPIError.http(409, _) {
+            // A newer rating may have won on another device. Never retry this
+            // clear as a blind update. Read back the owned branch instead.
+            guard sessionID == session else { return }
+            do {
+                try await reloadBranchRating(message.id, session: session)
+            } catch {
+                guard sessionID == session else { return }
+                handle(error, fallback: "Could not refresh your feedback. Please retry.")
+            }
+        } catch {
+            guard sessionID == session else { return }
+            handle(error, fallback: "Could not save your feedback. Please retry.")
+        }
+    }
+
+    private func reloadBranchRating(_ messageID: String, session: String) async throws {
+        // A conflict can concern an older, paginated reply, even during an
+        // active generation. Reconcile just that row, not the draft or scroll.
+        var cursor: String?
+        var remaining = messages.count + 1
+        while sessionID == session && remaining > 0 {
+            let page = try await history(sessionID: session, cursor: cursor)
+            guard sessionID == session else { return }
+            if let item = page.messages.first(where: { $0.id == messageID && $0.role == "ai" }) {
+                if let index = messages.firstIndex(where: { $0.id == messageID && $0.role == "ai" }) {
+                    messages[index].feedbackRating = item.feedbackRating
+                }
+                return
+            }
+            guard let next = page.nextCursor, next != cursor, !page.messages.isEmpty else { break }
+            cursor = next
+            remaining -= page.messages.count
+        }
+        throw AlphaAPIError.invalidResponse
+    }
+
+#endif
     func rate(_ message: AlphaChatMessage, rating: AlphaChatRating) async {
         guard let sessionID, !savingRatings.contains(message.id), message.feedbackRating != rating else { return }
         savingRatings.insert(message.id)
@@ -2194,12 +3098,14 @@ private final class AlphaChatModel: ObservableObject {
         }
     }
 
+#if !NURI_PUBLIC
     func replyAudio(_ message: AlphaChatMessage, part: Int, voice: AlphaVoice) async throws -> AlphaChatReplyAudio {
         guard let sessionID else { throw AlphaChatFailure.malformedResponse }
         let path = try messagePath(sessionID: sessionID, messageID: message.id) + "/audio?part=\(part)&voice=\(voice.rawValue)"
         return try await api.send(path, token: token, body: EmptyChatBody())
     }
 
+#endif
     func transcribe(_ audio: Data, locale: Locale) async throws -> String {
         let submittedLocale = String(locale.identifier.replacingOccurrences(of: "_", with: "-").prefix(32))
         let result: AlphaChatTranscription = try await api.send("/chat/transcribe", token: token, body:
@@ -2239,7 +3145,14 @@ private final class AlphaChatModel: ObservableObject {
 
     private func history(sessionID: String, cursor: String?) async throws -> AlphaChatPage {
         guard UUID(uuidString: sessionID) != nil else { throw AlphaAPIError.invalidRequest }
+        if pushID == nil && cursor == nil {
+            return try await AlphaChatPage.recent(sessionID: sessionID, token: token)
+        }
+#if NURI_PUBLIC
+        var path = try messagePath(sessionID: sessionID) + "?page_size=50&defer_images=true"
+#else
         var path = pushID != nil ? "/chat/push-branches/\(sessionID)" : try messagePath(sessionID: sessionID) + "?page_size=50&defer_images=true"
+#endif
         if let cursor {
             guard !cursor.isEmpty, cursor.utf8.allSatisfy({ byte in
                 (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte) || byte == 45 || byte == 95
@@ -2251,7 +3164,11 @@ private final class AlphaChatModel: ObservableObject {
 
     private func messagePath(sessionID: String, messageID: String? = nil) throws -> String {
         guard UUID(uuidString: sessionID) != nil else { throw AlphaChatFailure.malformedResponse }
+#if NURI_PUBLIC
+        let base = "/chat/sessions/\(sessionID)/messages"
+#else
         let base = pushID != nil ? "/chat/push-branches/\(sessionID)/messages" : "/chat/sessions/\(sessionID)/messages"
+#endif
         guard let messageID else { return base }
         guard UUID(uuidString: messageID) != nil else { throw AlphaChatFailure.malformedResponse }
         return base + "/" + messageID
@@ -2274,6 +3191,7 @@ private final class AlphaChatModel: ObservableObject {
         if Task.isCancelled || failure is CancellationError { return }
         if let apiError = failure as? AlphaAPIError {
             if case .unauthorized = apiError {
+                cache?.reset()
                 onUnauthorized()
                 return
             }
@@ -2313,6 +3231,15 @@ private struct AlphaChatPage: Decodable {
     let messages: [AlphaChatMessage]
     let nextCursor: String?
 
+    var needsGreeting: Bool {
+        nextCursor == nil && messages.allSatisfy { $0.transition?.kind == "memory_context" }
+    }
+
+    static func recent(sessionID: String, token: String) async throws -> AlphaChatPage {
+        guard UUID(uuidString: sessionID) != nil else { throw AlphaAPIError.invalidRequest }
+        return try await AlphaAPI().get("/chat/sessions/\(sessionID)/messages?page_size=16&defer_images=true", token: token)
+    }
+
     enum CodingKeys: String, CodingKey {
         case messages
         case nextCursor = "next_cursor"
@@ -2349,6 +3276,14 @@ private struct AlphaChatMessage: Decodable, Identifiable {
     var client_message_id: String?
     var generation_id: String?
     var state: String?
+
+    var isSupportedBranch: Bool {
+#if NURI_PUBLIC
+        return false
+#else
+        return transition?.kind == "push_branch"
+#endif
+    }
 
     var hasPhotos: Bool { imageAvailable == true || imageBase64?.isEmpty == false || imagesBase64?.isEmpty == false }
 
@@ -2397,6 +3332,7 @@ private enum AlphaChatRating: String, Codable {
     var imageName: String { self == .like ? "AlphaChatLike" : "AlphaChatDislike" }
 }
 
+private struct PushBranchRatingReceipt: Decodable { let message_id, rating: String }
 private struct AlphaChatFeedback: Codable { let rating: AlphaChatRating }
 private struct AlphaChatPhotoThumbnails: Decodable { let thumbnails: [String?] }
 private struct AlphaChatPhotoResponse: Decodable { let photo: String }
@@ -2467,6 +3403,12 @@ private struct AlphaChatDraft: Codable {
 }
 
 private enum AlphaChatOutbox {
+    // Keychain and protected-file I/O must not block the main actor or a keyboard frame.
+    static func restore(sessionID: String) async throws -> AlphaChatDraft? {
+        try Task.checkCancellation()
+        return try read(sessionID: sessionID)
+    }
+
     static func read(sessionID: String) throws -> AlphaChatDraft? {
         var query = query(for: sessionID)
         query[kSecReturnData as String] = true
@@ -2485,6 +3427,11 @@ private enum AlphaChatOutbox {
     static func save(_ draft: AlphaChatDraft, sessionID: String) throws {
         var newItem = query(for: sessionID)
         let data = try JSONEncoder().encode(draft)
+#if NURI_PUBLIC
+        // Reading and main chat share this protected outbox. Never overwrite
+        // a pending question, including a photo stored outside the Keychain.
+        guard try read(sessionID: sessionID) == nil else { throw AlphaChatFailure.outboxUnavailable }
+#endif
         if data.count > 8192 {
             // Photos and long multibyte questions can exceed Keychain limits. Keep those in the
             // private container with device-unlock protection and no backup.
@@ -2522,7 +3469,7 @@ private enum AlphaChatOutbox {
 
     private static func query(for sessionID: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "com.ordashtech.nuri.alpha0.chat-outbox",
+         kSecAttrService as String: "\(AlphaPush.bundleID).chat-outbox",
          kSecAttrAccount as String: sessionID]
     }
 }

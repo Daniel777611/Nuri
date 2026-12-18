@@ -2,6 +2,55 @@ import Foundation
 import SwiftUI
 import MapKit
 
+#if NURI_PUBLIC
+import AVFoundation
+
+/// Beta and Pro do not expose Alpha's remote narrator. Never relay speech to another channel.
+@MainActor
+enum AlphaLocalSpeech {
+    static func utterance(_ text: String, locale: String, voice: AlphaVoice) throws -> AVSpeechUtterance {
+        let language = locale == "en" ? "en-US" : locale.replacingOccurrences(of: "_", with: "-")
+        let available = AVSpeechSynthesisVoice.speechVoices()
+            .filter { $0.language.caseInsensitiveCompare(language) == .orderedSame }
+            .sorted {
+                if $0.quality != $1.quality { return $0.quality.rawValue > $1.quality.rawValue }
+                return $0.identifier < $1.identifier
+            }
+        let matches = available.filter { $0.gender == voice.deviceGender }
+        let index = voice.prefersAlternateDeviceVoice && matches.count > 1 ? 1 : 0
+        let selected = matches.isEmpty ? available.first : matches[index]
+        guard !text.isEmpty, let installed = selected ?? AVSpeechSynthesisVoice(language: language) else {
+            throw AlphaAPIError.invalidResponse
+        }
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = installed
+        // The phone may only have one installed voice for this language.
+        let style: (rate: Float, pitch: Float)
+        switch voice {
+        case .marin: style = (0.93, 1.00)
+        case .coral: style = (1.00, 1.06)
+        case .cedar: style = (0.95, matches.isEmpty ? 0.88 : 1.00)
+        case .echo: style = (0.89, matches.isEmpty ? 0.81 : 0.94)
+        }
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * style.rate
+        utterance.pitchMultiplier = style.pitch
+        return utterance
+    }
+
+    static func speak(_ text: String, locale: String, voice: AlphaVoice) async throws {
+        try Task.checkCancellation()
+        let line = try utterance(text, locale: locale, voice: voice)
+        let speaker = AVSpeechSynthesizer()
+        // Give iOS ownership of the audio session. A cancelled preview must not
+        // deactivate the recording session or the next preview selected by the user.
+        speaker.usesApplicationAudioSession = false
+        defer { speaker.stopSpeaking(at: .immediate) }
+        speaker.speak(line)
+        repeat { try await Task.sleep(nanoseconds: 80_000_000) } while speaker.isSpeaking
+    }
+}
+#endif
+
 // The server resolves content by identity. Article text and user IDs are never
 // accepted as branch context or as recommendation metadata from the client.
 struct PushContentLink: Codable, Sendable {
@@ -17,6 +66,18 @@ struct PushContentLink: Codable, Sendable {
     var key: String {
         [kind, item_id, kind == "learning_card" ? (recommendation_id ?? content_category ?? "") : ""].joined(separator: ":")
     }
+#if NURI_PUBLIC
+    var mainChatCardID: String? {
+        guard item_id.range(of: "^[A-Za-z0-9_-]{1,128}$", options: .regularExpression) != nil else { return nil }
+        switch kind {
+        case "daily_post": return "dailypost:" + item_id
+        case "daily_video": return "dailyvideo:" + item_id
+        case "learning_card": return item_id
+        default: return nil
+        }
+    }
+#endif
+
     var parameters: [String: String] {
         var result = ["kind": kind, "item_id": item_id]
         result["locale"] = locale
@@ -69,6 +130,7 @@ struct PushFeedbackRequest: Encodable, Sendable {
     }
 }
 
+#if !NURI_PUBLIC
 struct PushFeedbackClient {
     let token: String
     func all() async throws -> [PushFeedbackRecord] {
@@ -93,6 +155,7 @@ struct PushFeedbackClient {
     }
 }
 
+#endif
 struct PushVenue: Decodable, Sendable {
     struct Point: Decodable, Sendable {
         let latitude, longitude: Double
@@ -120,52 +183,337 @@ struct PushVenue: Decodable, Sendable {
     }
 }
 
+// The local-events feed verifies the venue's published street address. Its
+// location.coordinate is optional. Resolve only the public address, never a
+// user location, room number, venue-name search, or an unverified raw pin.
+private extension PushVenue {
+    var addressQuery: String? {
+        guard isMock != true, !id.isEmpty, !name.isEmpty else { return nil }
+        let query = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (8...360).contains(query.count), query.first?.isNumber == true,
+              query.contains(","), query.contains(where: { $0.isLetter }) else { return nil }
+        return query
+    }
+
+    var mapIdentity: String {
+        [id, name, address, pin.map { "\($0.latitude),\($0.longitude)" } ?? "", String(isMock == true)]
+            .joined(separator: "\u{1f}")
+    }
+}
+
+@MainActor
+private enum VenueAddressResolver {
+    // Session only. A return to the article, keyboard changes, scrolling and
+    // presentation of sheets should not cause another address lookup.
+    private static let cache: NSCache<NSString, CLLocation> = {
+        let cache = NSCache<NSString, CLLocation>()
+        cache.countLimit = 40
+        return cache
+    }()
+
+    static func resolve(_ address: String) async throws -> CLLocationCoordinate2D? {
+        let key = address as NSString
+        if let cached = cache.object(forKey: key) { return cached.coordinate }
+        let locale = Locale(identifier: "en_US")
+        let candidates: [(String, CLLocationCoordinate2D)]
+        if #available(iOS 26, *) {
+            guard let request = MKGeocodingRequest(addressString: address) else { return nil }
+            request.preferredLocale = locale
+            let items = try await request.mapItems
+            candidates = items.compactMap { item in
+                guard let label = item.addressRepresentations?.fullAddress(includingRegion: false, singleLine: true)
+                       ?? item.address?.fullAddress else { return nil }
+                return (label, item.location.coordinate)
+            }
+        } else {
+            let places = try await CLGeocoder().geocodeAddressString(address, in: nil, preferredLocale: locale)
+            candidates = places.compactMap { place in
+                guard let location = place.location, let street = place.thoroughfare, let number = place.subThoroughfare,
+                      let city = place.locality, let state = place.administrativeArea else { return nil }
+                return ([number, street, city, state, place.postalCode ?? ""].joined(separator: " "), location.coordinate)
+            }
+        }
+        try Task.checkCancellation()
+        guard let point = match(address, candidates) else { return nil }
+        cache.setObject(CLLocation(latitude: point.latitude, longitude: point.longitude), forKey: key)
+        return point
+    }
+
+    // Reject ambiguous, street-only and city-centre results. In particular,
+    // Apple may abbreviate the street type or extend a five-digit ZIP.
+    static func match(_ address: String, _ candidates: [(String, CLLocationCoordinate2D)]) -> CLLocationCoordinate2D? {
+        let expected = parts(address)
+        guard expected.count >= 4, expected.first?.first?.isNumber == true else { return nil }
+        let matches = candidates.filter { label, point in
+            guard CLLocationCoordinate2DIsValid(point), point.latitude != 0 || point.longitude != 0 else { return false }
+            let actual = parts(label)
+            return actual == expected || (actual.last?.count == 5 && actual.last?.allSatisfy(\.isNumber) == true
+                                        && actual.dropLast().elementsEqual(expected))
+        }
+        return matches.count == 1 ? matches[0].1 : nil
+    }
+
+    private static func parts(_ text: String) -> [String] {
+        let suffixes = ["road":"rd", "avenue":"ave", "street":"st", "drive":"dr", "boulevard":"blvd",
+                        "lane":"ln", "highway":"hwy", "parkway":"pkwy", "place":"pl", "court":"ct",
+                        "north":"n", "south":"s", "east":"e", "west":"w"]
+        let folded = text.lowercased().folding(options: [.diacriticInsensitive, .widthInsensitive], locale: nil)
+            .replacingOccurrences(of: #"\b([0-9]{5})-[0-9]{4}\b"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"\b(united states( of america)?|usa|us)\s*$"#, with: "", options: .regularExpression)
+        return folded.components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }.map { suffixes[$0] ?? $0 }
+    }
+}
+
+// Route to the published venue, never to the centre of a panned map or to
+// the room description. The selected provider supplies the user's origin.
+private enum VenueDirections {
+    case apple, google
+
+    func url(for venue: PushVenue) -> URL? {
+        guard venue.isMock != true, !venue.id.isEmpty else { return nil }
+        let destination: String
+        if let pin = venue.pin {
+            destination = "\(pin.latitude),\(pin.longitude)"
+        } else {
+            let address = venue.address.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !address.isEmpty, address.count <= 360, !address.contains("://") else { return nil }
+            destination = address
+        }
+
+        var link = URLComponents()
+        link.scheme = "https"
+        switch self {
+        case .apple:
+            link.host = "maps.apple.com"
+            if #available(iOS 18.4, *) {
+                link.path = "/directions"
+                link.queryItems = [URLQueryItem(name: "destination", value: destination)]
+            } else {
+                link.path = "/"
+                link.queryItems = [URLQueryItem(name: "daddr", value: destination)]
+            }
+        case .google:
+            link.host = "www.google.com"
+            link.path = "/maps/dir/"
+            // Open the route overview. Starting turn-by-turn guidance is the user's choice.
+            link.queryItems = [URLQueryItem(name: "api", value: "1"),
+                               URLQueryItem(name: "destination", value: destination)]
+        }
+        // Keep literal plus signs in addresses and Google Plus Codes.
+        link.percentEncodedQuery = link.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return link.url
+    }
+}
+
 struct PushMapCard: View {
     let venue: PushVenue
     let language: String
+    @Environment(\.openURL) private var openURL
+    @State private var choosingMap = false
+    @State private var openFailed = false
     @State private var copied = false
-    @State private var failed = false
-    @State private var attempt = 0
-    @State private var region: MKCoordinateRegion?
+    @State private var copyCount = 0
+
+    private static let copyArtwork: UIImage = {
+        if let url = Bundle.main.url(forResource: "u6-address-copy@3x", withExtension: "png"),
+           let data = try? Data(contentsOf: url), let image = UIImage(data: data, scale: 3) {
+            return image.withRenderingMode(.alwaysOriginal)
+        }
+        return UIImage(systemName: "doc.on.doc") ?? UIImage()
+    }()
+
     private func t(_ en: String, _ zh: String, _ tw: String) -> String {
         language == "en" ? en : language == "zh-TW" ? tw : zh
     }
 
+    private var copiedLabel: String { t("Address copied", "地址已复制", "地址已複製") }
+    private var directionsTitle: String { t("Get directions", "选择导航地图", "選擇導航地圖") }
+    private var appleLabel: String { t("Apple Maps", "苹果地图", "Apple 地圖") }
+    private var googleLabel: String { t("Google Maps", "Google 地图", "Google 地圖") }
+    private var cancelLabel: String { t("Cancel", "取消", "取消") }
+    private var canNavigate: Bool { VenueDirections.apple.url(for: venue) != nil }
+
+    private func chooseMap() {
+        guard canNavigate else { return }
+        copied = false
+        choosingMap = true
+    }
+
+    private func navigate(_ provider: VenueDirections) {
+        choosingMap = false
+        guard let url = provider.url(for: venue) else { openFailed = true; return }
+        openURL(url) { accepted in
+            if !accepted { openFailed = true }
+        }
+    }
+
+    @ViewBuilder private var directionsButtons: some View {
+        Button(appleLabel) { navigate(.apple) }.accessibilityIdentifier("u6.apple-maps")
+        Button(googleLabel) { navigate(.google) }.accessibilityIdentifier("u6.google-maps")
+    }
+
     var body: some View {
-        VStack(spacing: 8) {
-            Color.secondary.opacity(0.08).aspectRatio(338.0 / 190, contentMode: .fit)
+        Group {
+            if #available(iOS 16, *) {
+                card.sheet(isPresented: $choosingMap) {
+                    VenueDirectionsSheet(title: directionsTitle, destination: venue.name,
+                                         cancel: cancelLabel, actions: { directionsButtons })
+                }
+            } else {
+                card.confirmationDialog(directionsTitle, isPresented: $choosingMap, titleVisibility: .visible) {
+                    directionsButtons
+                    Button(cancelLabel, role: .cancel) { choosingMap = false }
+                } message: { Text(venue.name) }
+            }
+        }
+        .alert(t("Couldn’t open the map", "无法打开地图", "無法打開地圖"), isPresented: $openFailed) {
+            Button(t("Choose another map", "重新选择地图", "重新選擇地圖"), action: chooseMap)
+            Button(cancelLabel, role: .cancel) {}
+        }
+    }
+
+    private var card: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Color(red: 0.941, green: 0.941, blue: 0.910).aspectRatio(338.0 / 190, contentMode: .fit)
                 .overlay {
-                    if let pin = venue.pin, !failed {
-                        VenueMap(pin: pin, name: venue.name, failed: $failed, region: $region)
-                            .id(attempt)
-                            .accessibilityLabel(venue.name)
-                    } else {
-                        VStack(spacing: 8) {
-                            Label(t("Map unavailable", "地图暂不可用", "地圖暫不可用"), systemImage: "map")
-                            if failed {
-                                Button(t("Try again", "重试", "重試")) { attempt += 1; failed = false }
-                                    .frame(minHeight: 44)
-                            }
-                        }.font(.footnote)
-                    }
+                    ResolvedVenueMap(venue: venue, t: t, navigate: canNavigate ? chooseMap : nil)
+                        .id(venue.mapIdentity)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 16))
-            HStack(alignment: .top) {
-                Text(venue.label).font(.system(size: 14)).lineSpacing(4).textSelection(.enabled)
-                Spacer()
+                .accessibilityIdentifier("u6.location-map")
+                .overlay {
+                    if copied {
+                        // Center the transient label clear of the Apple Maps attribution.
+                        Text(copiedLabel).font(NuriTheme.font(14))
+                            .padding(.horizontal, 20).frame(height: 44)
+                            .background(.regularMaterial, in: Capsule())
+                            .allowsHitTesting(false).accessibilityHidden(true)
+                    }
+                }
+            HStack(alignment: .top, spacing: 12) {
+                Button(action: chooseMap) {
+                    Text(venue.label).font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing)
+                        .fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, minHeight: NuriMetrics.hitSize, alignment: .topLeading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(StableButtonStyle()).disabled(!canNavigate)
+                .accessibilityHint(directionsTitle)
+                .accessibilityIdentifier("u6.navigate-address")
                 Button {
-                    UIPasteboard.general.string = venue.label
+                    UIPasteboard.general.string = [venue.address, venue.name, venue.detail]
+                        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }.joined(separator: "\n")
                     copied = true
+                    copyCount += 1
+                    UIAccessibility.post(notification: .announcement, argument: copiedLabel)
                 } label: {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc").frame(width: 44, height: 44)
+                    Image(uiImage: Self.copyArtwork).resizable().frame(width: 15, height: 15)
+                        .frame(width: NuriMetrics.hitSize, height: NuriMetrics.hitSize)
+                        .contentShape(Rectangle())
                 }
-                .accessibilityLabel(copied ? t("Copied", "已复制", "已複製") : t("Copy address", "复制地址", "複製地址"))
-                .task(id: copied) {
-                    guard copied else { return }
-                    try? await Task.sleep(nanoseconds: 1_600_000_000)
-                    if !Task.isCancelled { copied = false }
-                }
+                .buttonStyle(StableButtonStyle())
+                .accessibilityLabel(t("Copy address", "复制地址", "複製地址"))
+                .accessibilityHint(t("Copy street address and venue", "复制街道地址及场地名称", "複製街道地址及場地名稱"))
+                .accessibilityIdentifier("u6.copy-address")
             }
+        }
+        .task(id: copyCount) {
+            guard copyCount > 0 else { return }
+            do { try await Task.sleep(nanoseconds: 800_000_000) } catch { return }
+            copied = false
+        }
+        .onDisappear { copied = false }
+    }
+}
+
+@available(iOS 16, *)
+private struct VenueDirectionsSheet<Actions: View>: View {
+    let title: String
+    let destination: String
+    let cancel: String
+    @ViewBuilder let actions: () -> Actions
+    @Environment(\.dismiss) private var dismiss
+    @ScaledMetric(relativeTo: .body) private var compactHeight: CGFloat = 226
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                Text(title).font(NuriTheme.font(18, bold: true)).accessibilityAddTraits(.isHeader)
+                Text(destination).font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary)
+                    .lineLimit(1).padding(.top, 4).padding(.bottom, 12)
+                actions().buttonStyle(DirectionActionStyle())
+                Button(cancel, role: .cancel) { dismiss() }
+                    .buttonStyle(DirectionActionStyle()).foregroundColor(NuriTheme.secondary)
+                    .accessibilityIdentifier("u6.cancel-navigation")
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 20).padding(.top, 24)
+        }
+        .foregroundColor(NuriTheme.ink)
+        .background(Color(red: 1, green: 0.98, blue: 0.95).ignoresSafeArea())
+        .presentationDetents([.height(max(226, compactHeight)), .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private struct DirectionActionStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label.font(NuriTheme.font(17))
+                .foregroundColor(configuration.role == .cancel ? NuriTheme.secondary : NuriTheme.accent)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .contentShape(Rectangle())
+                .background(NuriTheme.accent.opacity(configuration.isPressed ? 0.09 : 0), in: Capsule())
+        }
+    }
+}
+
+private struct ResolvedVenueMap: View {
+    let venue: PushVenue
+    let t: (String, String, String) -> String
+    let navigate: (() -> Void)?
+    @State private var resolved: CLLocationCoordinate2D?
+    @State private var failed = false
+    @State private var attempt = 0
+    @State private var region: MKCoordinateRegion?
+
+    var body: some View {
+        Group {
+            if failed {
+                VStack(spacing: 8) {
+                    Button { navigate?() } label: {
+                        Label(t("Map unavailable", "地图暂不可用", "地圖暫不可用"), systemImage: "map")
+                            .frame(maxWidth: .infinity, minHeight: NuriMetrics.hitSize)
+                    }.buttonStyle(StableButtonStyle()).disabled(navigate == nil)
+                    HStack(spacing: 20) {
+                        Button(t("Try again", "重试", "重試")) {
+                            failed = false
+                            attempt += 1
+                        }.frame(minHeight: NuriMetrics.hitSize)
+                        if let navigate {
+                            Button(t("Get directions", "导航", "導航"), action: navigate)
+                                .frame(minHeight: NuriMetrics.hitSize)
+                        }
+                    }.buttonStyle(StableButtonStyle())
+                }.font(NuriTheme.font(14))
+            } else if let pin = venue.pin ?? resolved {
+                VenueMap(pin: pin, name: venue.name, navigate: navigate, failed: $failed, region: $region)
+                    .id(attempt)
+                    .accessibilityLabel(venue.name)
+            } else {
+                Button { navigate?() } label: {
+                    ProgressView().tint(NuriTheme.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                }.buttonStyle(StableButtonStyle()).disabled(navigate == nil)
+                    .accessibilityLabel(t("Get directions", "导航", "導航"))
+            }
+        }
+        .task(id: attempt) {
+            guard venue.pin == nil, resolved == nil, !failed else { return }
+            guard let query = venue.addressQuery else { failed = true; return }
+            let result = try? await VenueAddressResolver.resolve(query)
+            guard !Task.isCancelled else { return }
+            resolved = result
+            failed = result == nil
         }
     }
 }
@@ -173,11 +521,30 @@ struct PushMapCard: View {
 private struct VenueMap: UIViewRepresentable {
     let pin: CLLocationCoordinate2D
     let name: String
+    let navigate: (() -> Void)?
     @Binding var failed: Bool
     @Binding var region: MKCoordinateRegion?
-    final class Delegate: NSObject, MKMapViewDelegate {
+    final class Delegate: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
         let parent: VenueMap
         init(_ parent: VenueMap) { self.parent = parent }
+        @objc func tapped() { parent.navigate?() }
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            // Keep MapKit controls (including attribution) independent of navigation.
+            var view = touch.view
+            while let child = view, child !== gestureRecognizer.view {
+                if child is UIControl { return false }
+                view = child.superview
+            }
+            return true
+        }
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRequireFailureOf other: UIGestureRecognizer) -> Bool {
+            (other as? UITapGestureRecognizer)?.numberOfTapsRequired ?? 0 > 1
+        }
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            (other as? UITapGestureRecognizer)?.numberOfTapsRequired == 1
+        }
         func mapViewDidFailLoadingMap(_ mapView: MKMapView, withError error: Error) {
             if (error as? URLError)?.code != .cancelled { parent.failed = true }
         }
@@ -193,6 +560,12 @@ private struct VenueMap: UIViewRepresentable {
         view.isZoomEnabled = true
         view.isRotateEnabled = false
         view.isPitchEnabled = false
+        if navigate != nil {
+            let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Delegate.tapped))
+            tap.cancelsTouchesInView = false
+            tap.delegate = context.coordinator
+            view.addGestureRecognizer(tap)
+        }
         let mark = MKPointAnnotation()
         mark.coordinate = pin
         mark.title = name

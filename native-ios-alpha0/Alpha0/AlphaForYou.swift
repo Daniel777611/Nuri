@@ -1,8 +1,29 @@
 import AVFoundation
 import CoreText
+#if !NURI_PUBLIC
+import CryptoKit
+#endif
 import MediaPlayer
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
+import PhotosUI
+import ImageIO
+
+// Both entry points resolve the same account-scoped push library.
+struct AlphaPushShelf: View {
+    let userID: String
+    let token: String
+    let locale: String
+    let aiAllowed: Bool
+    let onUnauthorized: () -> Void
+    var body: some View {
+        PushShelf(userID: userID,
+                  service: ForYouService(token: token, language: ForYouLanguage(locale), aiAllowed: aiAllowed),
+                  onUnauthorized: onUnauthorized)
+            .id(userID + ":" + locale + ":" + String(aiAllowed))
+    }
+}
 
 struct AlphaForYou: View {
     let userID: String
@@ -29,6 +50,7 @@ struct AlphaForYouDailyArticle: View {
     let itemID: String
     let title: String
     let isVideo: Bool
+    var onExit: (() -> Void)? = nil
     let onUnauthorized: () -> Void
 
     var body: some View {
@@ -38,7 +60,7 @@ struct AlphaForYouDailyArticle: View {
             userID: userID,
             item: item,
             service: ForYouService(token: token, language: ForYouLanguage(localeCode), aiAllowed: aiAllowed),
-            onUnauthorized: onUnauthorized
+            onExit: onExit, onUnauthorized: onUnauthorized
         )
         .task(id: item.id) {
             guard !Task.isCancelled, ForYouReference.validID(itemID) else { return }
@@ -55,18 +77,114 @@ struct PushOriginArticle: View {
     let token: String
     let aiAllowed: Bool
     let locale: String
+    let onExit: () -> Void
     let onUnauthorized: () -> Void
-    @Environment(\.dismiss) private var dismiss
     var body: some View {
         if let ref = link.reference {
             ForYouDetail(userID: userID, item: ForYouItem(reference: ref, title: ""),
                          service: ForYouService(token: token, language: ForYouLanguage(locale), aiAllowed: aiAllowed),
-                         readOnly: true, onUnauthorized: onUnauthorized)
+                         readOnly: true, onExit: onExit, onUnauthorized: onUnauthorized)
         } else {
-            Button(ForYouLanguage(locale).copy("Unavailable · Close", "内容不可用 · 关闭", "內容不可用 · 關閉")) { dismiss() }
+            Button(ForYouLanguage(locale).copy("Unavailable · Close", "内容不可用 · 关闭", "內容不可用 · 關閉")) { onExit() }
         }
     }
 }
+
+#if !NURI_PUBLIC
+// Only IDs and the reader's selected language cross the wire. Source revisions
+// prevent an edited event from inheriting an earlier translation in this view.
+struct AlphaEventTranslations {
+    struct Source: Hashable, Codable, Sendable {
+        let id: String
+        private let revision: Data
+
+        init(id: String, description: String, notes: String?) {
+            self.id = id
+            revision = Data(SHA256.hash(data: Data((description + "\0" + (notes ?? "")).utf8)))
+        }
+    }
+
+    struct Request: Equatable, Sendable {
+        let token: String
+        let locale: String
+        let sources: [Source]
+
+        init?(token: String, language: String, allowed: Bool, sources: [Source]) {
+            guard allowed, !token.isEmpty else { return nil }
+            var seen = Set<String>()
+            let unique = sources.filter {
+                $0.id.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil && seen.insert($0.id).inserted
+            }
+            guard !unique.isEmpty else { return nil }
+            self.token = token
+            self.locale = ForYouLanguage(language).code
+            self.sources = Array(unique.prefix(8))
+        }
+    }
+
+    // No title, venue, price, date, URL or location field can be replaced.
+    struct Copy: Decodable {
+        let id: String
+        let description: String
+        let summary: String
+        let registration_notes: String?
+    }
+    private struct Response: Decodable {
+        let locale: String
+        let items: [Copy]
+    }
+    private struct Body: Encodable {
+        let item_ids: [String]
+        let locale: String
+        let ai_consent_version = AlphaAPI.aiConsentVersion
+    }
+
+    private var owner: String?
+    private var language: String?
+    private var values: [Source: Copy] = [:]
+
+    func text(_ source: Source?, for request: Request?) -> Copy? {
+        guard let source, let request, request.token == owner, request.locale == language,
+              request.sources.contains(source) else { return nil }
+        return values[source]
+    }
+
+    // Render originals immediately. Keep successes from a partial batch while
+    // retrying just the missing IDs once. Never mutate the stored event/history.
+    @MainActor func load(_ request: Request?, update: (Self) -> Void) async {
+        guard !Task.isCancelled else { return }
+        guard let request else { update(Self()); return }
+        var result = Self()
+        result.owner = request.token
+        result.language = request.locale
+        for source in request.sources { result.values[source] = text(source, for: request) }
+        update(result)
+        for attempt in 0...1 {
+            let pending = request.sources.filter { result.values[$0] == nil }
+            guard !pending.isEmpty, !Task.isCancelled else { return }
+            do {
+                if attempt > 0 { try await Task.sleep(nanoseconds: 800_000_000) }
+                try Task.checkCancellation()
+                let reply: Response = try await AlphaAPI().send(
+                    "/feed/local-activities/translations", token: request.token, timeout: 22,
+                    body: Body(item_ids: pending.map(\.id), locale: request.locale)
+                )
+                guard !Task.isCancelled, reply.locale == request.locale else { return }
+                let grouped = Dictionary(grouping: reply.items, by: \.id)
+                for source in pending {
+                    guard let matches = grouped[source.id], matches.count == 1, let copy = matches.first,
+                          !copy.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          !copy.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                    result.values[source] = copy
+                }
+                update(result)
+            } catch let error as AlphaAPIError where error.isTransient {
+                continue
+            } catch { return }
+        }
+    }
+}
+#endif
 
 private struct ForYouPage: View {
     let userID: String
@@ -79,7 +197,21 @@ private struct ForYouPage: View {
     @State private var loading = true
     @State private var pending = false
     @State private var failed = false
+    private struct ReaderRoute: Identifiable {
+        let item: ForYouItem
+        let listen: Bool
+        var id: String { item.id }
+    }
+    @State private var selected: ReaderRoute?
     @State private var loadID: UUID?
+    @State private var activityClock = Date.now
+#if !NURI_PUBLIC
+    @State private var eventText = AlphaEventTranslations()
+    private var eventRequest: AlphaEventTranslations.Request? {
+        .init(token: service.token, language: language.code, allowed: service.aiAllowed,
+              sources: visibleToday.compactMap(\.eventSource))
+    }
+#endif
 
     private var language: ForYouLanguage { service.language }
     private var dateLabel: String {
@@ -89,18 +221,31 @@ private struct ForYouPage: View {
         return formatter.string(from: .now)
     }
     private var visibleToday: [ForYouItem] {
-        today.filter { !history.isHidden($0.id) }
+        today.filter { !history.isHidden($0.id) && !$0.hasEnded(at: activityClock) }
+    }
+
+    private var nextActivityEnd: Date? {
+        (today + history.recent + history.saved).compactMap(\.activityEnd).filter { $0 > activityClock }.min()
     }
 
     private var collection: [ForYouItem] {
-        guard !showingSaved else { return history.saved }
         let visible = Set(visibleToday.map(\.id))
         return history.recent.filter { !visible.contains($0.id) && !history.isHidden($0.id) }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            ForYouNavigation(title: language.pageTitle, language: language)
+            HStack(spacing: 0) {
+                ForYouNavigation(title: language.pageTitle, language: language)
+                Button { showingSaved = true } label: {
+                    HStack(spacing: 6) {
+                        NuriIcon(name: "bookmark", size: 18)
+                        Text(language.copy("My Favorites", "我的收藏", "我的收藏")).font(NuriTheme.font(16, bold: true))
+                    }
+                    .frame(minHeight: NuriMetrics.hitSize)
+                }.buttonStyle(StableButtonStyle()).foregroundColor(NuriTheme.accent)
+                    .padding(.trailing, 20).accessibilityIdentifier("push-saved-toggle")
+            }
             ScrollView(showsIndicators: false) {
                 content
             }
@@ -109,8 +254,30 @@ private struct ForYouPage: View {
         .background { ForYouBackdrop() }
         .navigationBarHidden(true)
         .accessibilityIdentifier("alpha-push-hub")
+        .fullScreenCover(isPresented: $showingSaved, onDismiss: {
+            history = ForYouHistory.read(userID: userID)
+        }) {
+            PushShelf(userID: userID, service: service, onUnauthorized: onUnauthorized)
+        }
+        .fullScreenCover(item: $selected) { route in
+            detail(route.item, listen: route.listen)
+        }
         .task(id: service.token) { await refresh() }
-        .onAppear { history = ForYouHistory.read(userID: userID) }
+#if !NURI_PUBLIC
+        .task(id: eventRequest) { [request = eventRequest] in
+            await eventText.load(request) { eventText = $0 }
+        }
+#endif
+        .onAppear { history = ForYouHistory.read(userID: userID); activityClock = .now }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            history = ForYouHistory.read(userID: userID)
+            activityClock = .now
+        }
+        .task(id: nextActivityEnd) {
+            guard let end = nextActivityEnd else { return }
+            await waitForActivityEnd(end)
+            if !Task.isCancelled { activityClock = .now }
+        }
     }
 
     private var content: some View {
@@ -139,34 +306,23 @@ private struct ForYouPage: View {
             }
 
             HStack {
-                Text(showingSaved ? language.saved : language.recent)
+                Text(language.recent)
                     .font(.system(size: 20, weight: .bold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
-                Button(showingSaved ? language.copy("Recent", "最近推荐", "最近推薦") : language.saved) {
-                    showingSaved.toggle()
-                }
-                .font(.system(size: 14))
-                .foregroundStyle(ForYouColor.accent)
-                .frame(width: 88, alignment: .trailing)
-                .frame(minHeight: 44)
-                .accessibilityLabel(showingSaved ? language.recent : language.saved)
-                .accessibilityIdentifier("push-saved-toggle")
             }
             .padding(.horizontal, 12)
             .padding(.top, 9)
 
             if collection.isEmpty {
-                ForYouFont.text(showingSaved
-                    ? language.copy("No saved articles yet.", "还没有收藏的内容。", "還沒有收藏的內容。")
-                    : language.copy("Earlier recommendations will appear here.", "之前推送给你的内容会在这里显示。", "之前推薦給你的內容會在這裡顯示。"),
+                ForYouFont.text(language.copy("Earlier recommendations will appear here.", "之前推送给你的内容会在这里显示。", "之前推薦給你的內容會在這裡顯示。"),
                     size: 14, lineHeight: 22)
                     .foregroundStyle(ForYouColor.quiet)
                     .padding(.leading, 8)
             } else {
                 VStack(spacing: 0) {
                     ForEach(collection) { item in
-                        NavigationLink(destination: detail(item)) {
+                        Button { selected = ReaderRoute(item: item, listen: false) } label: {
                             historyRow(item)
                         }
                         .buttonStyle(.plain)
@@ -216,11 +372,16 @@ private struct ForYouPage: View {
 
     private func todayCard(_ item: ForYouItem, index: Int) -> some View {
         let isFirst = index == 0
+#if NURI_PUBLIC
+        let summary = item.summary
+#else
+        let summary = eventText.text(item.eventSource, for: eventRequest)?.summary ?? item.summary
+#endif
         return VStack(alignment: .leading, spacing: 0) {
-            NavigationLink(destination: detail(item)) {
+            Button { selected = ReaderRoute(item: item, listen: false) } label: {
                 VStack(alignment: .leading, spacing: 0) {
-                    if item.image != nil || isFirst {
-                        ForYouCover(url: item.image)
+                    if item.image != nil || item.previewPage != nil || isFirst {
+                        ForYouCover(item: item)
                             .frame(height: isFirst ? 184 : 122)
                             .clipShape(RoundedRectangle(cornerRadius: 22))
                             .padding(.bottom, 12)
@@ -229,18 +390,22 @@ private struct ForYouPage: View {
                         .foregroundStyle(ForYouColor.quiet)
                     ForYouFont.text(item.title, size: 24, lineHeight: 32, weight: .bold, serif: isFirst)
                         .padding(.bottom, 3)
-                    if let summary = item.summary {
+                    if let summary {
                         ForYouFont.text(summary, size: 14, lineHeight: 22, limit: 2)
                             .foregroundStyle(ForYouColor.quiet)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(item.title)
+#if !NURI_PUBLIC
+            .accessibilityValue(item.eventSource != nil ? (summary ?? "") : "")
+#endif
             .accessibilityIdentifier("push-today-item-\(index)")
             if item.canListen {
-                NavigationLink(destination: detail(item, listen: true)) {
+                Button { selected = ReaderRoute(item: item, listen: true) } label: {
                     ForYouListenLabel(language: language)
                 }
                 .buttonStyle(.plain)
@@ -256,12 +421,13 @@ private struct ForYouPage: View {
 
     private func historyRow(_ item: ForYouItem) -> some View {
         HStack(spacing: 12) {
-            ForYouCover(url: item.image)
+            ForYouCover(item: item)
                 .frame(width: 54, height: 54)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.title).font(.system(size: 16, weight: .semibold)).lineLimit(2)
-                Text(item.reference.label(language)).font(.system(size: 12)).foregroundColor(ForYouColor.quiet)
+                Text(item.hasEnded(at: activityClock) ? language.activityEnded : item.reference.label(language))
+                    .font(.system(size: 12)).foregroundColor(ForYouColor.quiet)
             }
             Spacer()
             ForYouIcon(name: "AlphaPushRight")
@@ -273,15 +439,20 @@ private struct ForYouPage: View {
     }
 
     private func detail(_ item: ForYouItem, listen: Bool = false) -> some View {
-        ForYouDetail(
+        var page = ForYouDetail(
             userID: userID,
             item: item,
             service: service,
             openListening: listen,
             today: visibleToday,
             onHistoryChanged: { history = ForYouHistory.read(userID: userID) },
+            onExit: { selected = nil },
             onUnauthorized: onUnauthorized
         )
+#if !NURI_PUBLIC
+        page.listTranslations = eventText
+#endif
+        return page
     }
 
     @MainActor private func refresh() async {
@@ -291,17 +462,23 @@ private struct ForYouPage: View {
         failed = false
         pending = false
         history = ForYouHistory.read(userID: userID)
+#if NURI_PUBLIC
+        let kinds: [ForYouKind] = service.aiAllowed ? [.dailyPost, .personalized, .dailyVideo] : []
+#else
         let kinds: [ForYouKind] = service.aiAllowed ? ForYouKind.allCases : [.localActivity]
+#endif
         await withTaskGroup(of: ForYouRefresh.self) { group in
             for kind in kinds {
                 group.addTask { await service.fetch(kind) }
             }
             group.addTask { await service.delivered() }
+#if !NURI_PUBLIC
             group.addTask {
                 do { return .feedback(try await PushFeedbackClient(token: service.token).all()) }
                 catch AlphaAPIError.unauthorized { return .unauthorized }
                 catch { return .feedback([]) } // Keep the user cache offline or against a legacy API.
             }
+#endif
             var groups: [ForYouKind: [ForYouItem]] = [:]
             for await result in group {
                 guard loadID == generation, !Task.isCancelled else { return }
@@ -347,7 +524,10 @@ private struct ForYouDetail: View {
     var readOnly = false
     var openListening = false
     var today: [ForYouItem] = []
+    var albumID: String? = nil
+    var albumOldestFirst = false
     var onHistoryChanged: () -> Void = {}
+    var onExit: (() -> Void)? = nil
     let onUnauthorized: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -369,11 +549,23 @@ private struct ForYouDetail: View {
     @State private var syncError = false
     @State private var feedbackNotice: String?
     @State private var atEnd = false
-    @State private var canJump = false
+    @StateObject private var readingMemory = ScrollMemory()
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @State private var touching = false
+    @State private var dockHeight: CGFloat = 64
+    @State private var branchActive = false
+    @State private var hasBranch = false
+    @State private var resumeRequest = 0
+    @State private var copyToken: UUID?
+    @State private var choosingAlbum = false
+    @State private var openingOriginal = false
+    @State private var originalFailed = false
+    @State private var captions: [String] = []
+    private final class MotionClock { var deadline: TimeInterval = 0 }
+    @State private var motion = MotionClock()
     @State private var jumpVisible = false
     @State private var editorFocused = false
     @State private var galleryIndex = 0
-    @State private var lastMotion: TimeInterval = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showGallery = false
     @State private var gallery: [URL] = []
@@ -381,20 +573,52 @@ private struct ForYouDetail: View {
     @State private var showingPlayer = false
     @State private var recordedOpen = false
     @State private var attempt = 0
+    @State private var activityUnavailable = false
+#if !NURI_PUBLIC
+    var listTranslations = AlphaEventTranslations()
+    @State private var detailTranslations = AlphaEventTranslations()
+    private var eventRequest: AlphaEventTranslations.Request? {
+        guard let source = article?.item.eventSource else { return nil }
+        return .init(token: service.token, language: language.code, allowed: service.aiAllowed, sources: [source])
+    }
+#endif
+
+    private var displayedArticle: ForYouArticle? {
+#if !NURI_PUBLIC
+        guard var value = article, var event = value.eventInfo, let source = value.item.eventSource,
+              let text = detailTranslations.text(source, for: eventRequest) ?? listTranslations.text(source, for: eventRequest)
+        else { return article }
+        event.details = text.description
+        if event.attendance != nil, let notes = text.registration_notes, !notes.isEmpty { event.attendance = notes }
+        value.eventInfo = event
+        value.item.summary = text.summary
+        value.sections = Array(value.sections.prefix(1)) + [.init(title: nil, body: text.description)]
+        return value
+#else
+        return article
+#endif
+    }
 
     private var language: ForYouLanguage { service.language }
 
 
     var body: some View {
         VStack(spacing: 0) {
-            if let article {
-                if service.aiAllowed && !readOnly && article.sourceAvailable {
+            if let article = displayedArticle {
+                if canDiscuss {
                     AlphaChat(userID: userID, token: service.token,
                               push: PushChatEntry(id: item.id, content: article.item.reference.link(language.code),
                                                   reader: AnyView(reader(article)), onEditorFocus: { focused in
                                                     editorFocused = focused
-                                                    if focused { jumpVisible = false }
-                                                  }),
+                                                    if !focused { markScrollActivity() }
+                                                  }, controlsVisible: jumpVisible || voiceOver,
+                                                  onComposerHeight: { if dockHeight != $0 { dockHeight = $0 } },
+                                                  onBranchChange: { branchActive = $0 },
+                                                  onContinueAvailable: { hasBranch = $0 },
+                                                  resumeRequest: resumeRequest,
+                                                  onShowSources: { presentSources(article.links) },
+                                                  sourceCount: article.links.count, sourceURL: article.links.first?.url,
+                                                  sourceThumbnail: article.links.first?.thumbnail),
                               onUnauthorized: onUnauthorized, aiAllowed: service.aiAllowed)
                         .environment(\.locale, Locale(identifier: language.code))
                 } else { reader(article) }
@@ -403,9 +627,11 @@ private struct ForYouDetail: View {
                 ProgressView().tint(ForYouColor.accent)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
+                readerBack
                 VStack(spacing: 12) {
-                    readerBack
-                    Text(error ?? language.copy("This recommendation is unavailable.", "这条推荐暂时不可用。", "這則推薦暫時無法使用。"))
+                    Text(activityUnavailable
+                         ? language.copy("This event is no longer available.", "这场活动的详情已不可用。", "這場活動的詳情已無法查看。")
+                         : error ?? language.copy("This recommendation is unavailable.", "这条推荐暂时不可用。", "這則推薦暫時無法使用。"))
                         .multilineTextAlignment(.center)
                     // A withdrawn source must not strand a saved item or a dislike.
                     if saved {
@@ -418,9 +644,14 @@ private struct ForYouDetail: View {
                     }
                     if syncing { ProgressView() }
                     feedbackStatus
-                    Button(language.copy("Try again", "重试", "重試")) { attempt += 1 }
-                        .foregroundStyle(ForYouColor.accent)
-                        .disabled(syncing)
+                    if activityUnavailable {
+                        Button(language.copy("Go back", "返回上一页", "返回上一頁")) { exitReader() }
+                            .foregroundStyle(ForYouColor.accent)
+                    } else {
+                        Button(language.copy("Try again", "重试", "重試")) { attempt += 1 }
+                            .foregroundStyle(ForYouColor.accent)
+                            .disabled(syncing)
+                    }
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -430,249 +661,667 @@ private struct ForYouDetail: View {
         .background { ForYouBackdrop() }
         .navigationBarHidden(true)
         .accessibilityIdentifier("alpha-push-reader")
-        .task(id: attempt) { await load() }
+        .task(id: attempt) {
+            // Full-screen covers can re-trigger appearance. Keep the original
+            // reader and scroll anchor intact when dismissing a photo or audio.
+            guard article == nil else { return }
+            await load()
+        }
+#if !NURI_PUBLIC
+        .task(id: eventRequest) { [request = eventRequest] in
+            guard let request else { return }
+            let cached = detailTranslations.text(request.sources.first, for: request) == nil ? listTranslations : detailTranslations
+            await cached.load(request) { detailTranslations = $0 }
+        }
+#endif
+        .task(id: article?.item.activityEnd) {
+            guard let end = article?.item.activityEnd, article?.item.endedByServer != true else { return }
+            await waitForActivityEnd(end)
+            if !Task.isCancelled { article?.item.endedByServer = true }
+        }
         .sheet(item: $activeSources) { selection in
             sourceSheet(selection.links)
+                .accessibilityAction(.escape) { activeSources = nil }
                 .modifier(PushSheetSize(height: 399))
         }
         .sheet(isPresented: $showingFeedback) {
-            reasonSheet.modifier(PushSheetSize(height: 220))
+            reasonSheet.modifier(PushSheetSize(height: 220, expandsToMedium: true))
         }
-        .fullScreenCover(isPresented: $showGallery) {
-            ZStack(alignment: .topTrailing) {
-                Color.black.ignoresSafeArea()
-                TabView(selection: $galleryIndex) {
-                    ForEach(Array(gallery.enumerated()), id: \.offset) { index, url in
-                        AsyncImage(url: url) { phase in
-                            if let image = phase.image { image.resizable().scaledToFit() }
-                            else if phase.error != nil { Image(systemName: "photo").foregroundStyle(.white) }
-                            else { ProgressView().tint(.white) }
-                        }.tag(index)
-                    }
-                }
-                .tabViewStyle(.page(indexDisplayMode: .never))
-                .accessibilityIdentifier("push-gallery")
-                .overlay(alignment: .bottom) {
-                    if gallery.count > 1 {
-                        HStack(spacing: 24) {
-                            Button { withAnimation { galleryIndex -= 1 } } label: {
-                                Image(systemName: "chevron.left").frame(width: 44, height: 44)
-                            }
-                            .disabled(galleryIndex == 0)
-                            .accessibilityLabel(language.copy("Previous", "上一张", "上一張"))
-                            Text("\(galleryIndex + 1) / \(gallery.count)").monospacedDigit()
-                            Button { withAnimation { galleryIndex += 1 } } label: {
-                                Image(systemName: "chevron.right").frame(width: 44, height: 44)
-                            }
-                            .disabled(galleryIndex >= gallery.count - 1)
-                            .accessibilityLabel(language.copy("Next", "下一张", "下一張"))
-                        }
-                        .foregroundStyle(.white)
-                        .background(.black.opacity(0.5), in: Capsule()).padding(.bottom, 12)
-                    }
-                }
-                Button { showGallery = false } label: {
-                    Image(systemName: "xmark.circle.fill").font(.title).foregroundStyle(.white).frame(width: 52, height: 52)
-                }.accessibilityLabel(language.copy("Close", "关闭", "關閉"))
+        .fullScreenCover(isPresented: $showGallery) { galleryScreen }
+        .sheet(isPresented: $choosingAlbum) {
+            PushShelfPicker(userID: userID, item: article?.item ?? item, service: service,
+                            onUnauthorized: onUnauthorized) {
+                reflect(ForYouHistory.read(userID: userID))
+                onHistoryChanged()
             }
         }
         .fullScreenCover(isPresented: $showingPlayer) {
             if let article, article.item.canListen {
-                ForYouNarrationPlayer(initial: article, today: today, userID: userID, service: service) {
+                ForYouNarrationPlayer(initial: article, today: today, userID: userID, service: service,
+                                     albumID: albumID, albumOldestFirst: albumOldestFirst,
+                                     onUnauthorized: onUnauthorized) {
+                    reflect(ForYouHistory.read(userID: userID))
+                    onHistoryChanged()
                     showingPlayer = false
                 }
             }
         }
     }
 
+    private func exitReader() {
+        if let onExit { onExit() } else { dismiss() }
+    }
+
     private var readerBack: some View {
-        HStack {
-            Button { dismiss() } label: {
-                Image(systemName: "chevron.left").font(.system(size: 18))
-                    .foregroundStyle(ForYouColor.action)
-                    .frame(width: 44, height: 44)
-                    .background(.ultraThinMaterial, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("push-reader-back")
-            .accessibilityLabel(language.copy("Back", "返回", "返回"))
-            Spacer()
-        }
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
+        let ref = article?.item.reference ?? item.reference
+        let title = ref.template == "U7" ? language.copy("Safety alert", "安全提醒", "安全提醒")
+            : ref.kind == .localActivity ? language.copy("Activities", "活动", "活動")
+            : language.copy("Push", "推送", "推送")
+        return PushNavigationRow(title: title, label: language.copy("Back", "返回", "返回"),
+                                 identifier: "push-reader-back", action: exitReader)
+    }
+
+    private var covered: Bool {
+        branchActive || activeSources != nil || showGallery || showingPlayer || showingFeedback || choosingAlbum
+    }
+
+    private var canDiscuss: Bool {
+        service.aiAllowed && !readOnly && article?.allowsNewActions == true
     }
 
     private func reader(_ article: ForYouArticle) -> some View {
-        GeometryReader { bounds in
-            ScrollViewReader { proxy in
-                ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 16) {
-                        Color.clear.frame(height: 48).id("reader-top")
-                        if article.isReading { readerHeading(article) }
+        GeometryReader { viewport in
+            ZStack(alignment: .top) {
+                ScrollView {
+                    VStack(spacing: 16) {
+                        if article.isReading {
+                            readerHeading(article)
+                        } else {
+                            Color.clear.frame(height: max(64, viewport.safeAreaInsets.top))
+                        }
+                        if !article.sourceAvailable {
+                            Text(language.copy("Source unavailable. New feedback and questions are paused.",
+                                               "来源暂不可用，暂时无法新增反馈或提问。",
+                                               "來源暫時無法使用，暫時無法新增回饋或提問。"))
+                                .font(NuriTheme.font(14)).modifier(CardSurface())
+                        }
                         story(article)
                         feedbackActions(article)
-                        Color.clear.frame(height: 56).id("reader-bottom")
+                        if hasBranch && canDiscuss {
+                            Button { resumeRequest += 1 } label: {
+                                HStack {
+                                    Text(language.copy("Continue chatting with Nuri", "继续与 Nuri 聊聊", "繼續與 Nuri 聊聊"))
+                                    Spacer()
+                                    NuriIcon(name: "chevron.right", size: 20)
+                                }.font(NuriTheme.font()).lineSpacing(5).modifier(CardSurface())
+                            }.buttonStyle(StableButtonStyle()).accessibilityIdentifier("continuePushBranch")
+                        }
+                        Color.clear.frame(height: max(100, dockHeight + 12))
                     }
-                    .padding(.horizontal, 12)
-                    .background(PushScrollMotion { position, userScrolled in
-                        if atEnd != position.atEnd { atEnd = position.atEnd }
-                        if canJump != position.canJump { canJump = position.canJump }
-                        if !position.canJump { jumpVisible = false }
-                        else if userScrolled { markScrollActivity() }
+                    .frame(width: max(0, viewport.size.width - NuriMetrics.pageInset * 2))
+                    .padding(.horizontal, NuriMetrics.pageInset)
+                    .background(ScrollActivityProbe(memory: readingMemory) { event in
+                        guard !covered else { return }
+                        if atEnd != event.atEnd { atEnd = event.atEnd }
+                        if event.scrolling { markScrollActivity(touching: event.touching) }
                     })
                 }
-                .frame(width: bounds.size.width, height: bounds.size.height)
-                .accessibilityIdentifier("push-article-scroll")
-                .overlay(alignment: .topLeading) { readerBack }
+                .ignoresSafeArea(.container, edges: .top)
+                .accessibilityIdentifier("articleScroll")
+                .modifier(InteractivePushKeyboard())
+                .simultaneousGesture(TapGesture().onEnded { markScrollActivity() })
                 .overlay(alignment: .bottomTrailing) {
-                    if jumpVisible && canJump && !editorFocused {
-                        Button {
-                            markScrollActivity()
-                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
-                                proxy.scrollTo(atEnd ? "reader-top" : "reader-bottom", anchor: atEnd ? .top : .bottom)
-                            }
-                        } label: {
-                            Image(systemName: atEnd ? "arrow.up" : "arrow.down")
-                                .font(.system(size: 16)).foregroundStyle(ForYouColor.action)
-                                .frame(width: 32, height: 32).background(.ultraThinMaterial, in: Circle())
-                                .frame(width: 44, height: 44).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("push-reader-jump")
-                        .accessibilityLabel(atEnd ? language.copy("Back to top", "回到文章顶部", "回到文章頂部")
-                                                : language.copy("Jump to end", "滑到文章底部", "滑到文章底部"))
-                        .padding(.trailing, 24)
-                        .transition(.opacity)
-                    }
+                    ZStack { jumpControl }
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: jumpVisible)
                 }
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: jumpVisible)
-                .task(id: jumpVisible) {
-                    guard jumpVisible else { return }
-                    while !Task.isCancelled {
-                        let remaining = lastMotion + 2 - ProcessInfo.processInfo.systemUptime
-                        if remaining <= 0 { jumpVisible = false; return }
-                        do { try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000)) }
-                        catch { return }
+                .overlay(alignment: .bottom) {
+                    if let copyToken {
+                        CopyNotice(label: language.copy("Copied", "已复制", "已複製"))
+                            .padding(.bottom, max(120, dockHeight + 12))
+                            .task(id: copyToken) {
+                                try? await Task.sleep(nanoseconds: 1_400_000_000)
+                                if !Task.isCancelled && self.copyToken == copyToken { self.copyToken = nil }
+                            }
                     }
                 }
             }
+            .foregroundColor(NuriTheme.ink).tint(NuriTheme.accent)
+            .background { NuriBackground() }
+            .overlay(alignment: .top) {
+                TopFade().frame(height: viewport.safeAreaInsets.top + 36)
+                    .offset(y: -viewport.safeAreaInsets.top)
+            }
+            .overlay(alignment: .topLeading) {
+                ZStack(alignment: .topLeading) {
+                    if jumpVisible || voiceOver {
+                        Button(action: exitReader) {
+                            NuriIcon(name: "chevron.left", size: 18)
+                                .frame(width: NuriMetrics.hitSize, height: NuriMetrics.hitSize)
+                                .background(GlassLens())
+                        }
+                        .buttonStyle(StableButtonStyle())
+                        .accessibilityLabel(language.copy("Back", "返回", "返回"))
+                        .accessibilityIdentifier("push-reader-back")
+                        .padding(.leading, NuriMetrics.pageInset).padding(.top, 8)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                }.animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: jumpVisible)
+            }
+            .accessibilityAction(.escape) { exitReader() }
+            .onAppear { readingMemory.setSuspended(covered); if !covered { readingMemory.restore() } }
+            .onChange(of: covered) { obscured in readingMemory.setSuspended(obscured) }
+            .onChange(of: editorFocused) { if !$0 && !covered { readingMemory.restore() } }
+            .onDisappear { readingMemory.setSuspended(true); touching = false }
+            .task(id: jumpVisible) {
+                guard jumpVisible else { return }
+                while !Task.isCancelled {
+                    let remaining = motion.deadline - ProcessInfo.processInfo.systemUptime
+                    if remaining <= 0, !touching {
+                        jumpVisible = false
+                        return
+                    }
+                    do { try await Task.sleep(nanoseconds: UInt64(max(0.15, remaining) * 1_000_000_000)) }
+                    catch { return }
+                }
+            }
         }
-        .background { ForYouBackdrop() }
     }
 
-    private func markScrollActivity() {
-        guard !editorFocused else { return }
-        lastMotion = ProcessInfo.processInfo.systemUptime
-        jumpVisible = true
+    @ViewBuilder private var jumpControl: some View {
+        if (jumpVisible || voiceOver) && !editorFocused {
+            Button {
+                markScrollActivity()
+                readingMemory.jump(toEnd: !atEnd, animated: !reduceMotion)
+            } label: {
+                NuriIcon(name: "arrow.down", size: 16)
+                    .rotationEffect(.degrees(atEnd ? 180 : 0))
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: atEnd)
+                    .frame(width: 32, height: 32).background(GlassLens())
+                    .frame(width: 44, height: 44)
+            }
+            .buttonStyle(StableButtonStyle()).accessibilityIdentifier("jumpArticle")
+            .accessibilityLabel(atEnd ? language.copy("Back to top", "回到文章顶部", "回到文章頂部")
+                                      : language.copy("Jump to end", "滑到文章底部", "滑到文章底部"))
+            .padding(.trailing, 24).padding(.bottom, canDiscuss ? dockHeight + 4 : 8)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    private func markScrollActivity(touching: Bool = false) {
+        if self.touching != touching { self.touching = touching }
+        motion.deadline = ProcessInfo.processInfo.systemUptime + 2
+        if !jumpVisible { jumpVisible = true }
+    }
+
+    private func readerDate(_ date: Date) -> String {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: language.code)
+        format.calendar = Calendar(identifier: .gregorian)
+        format.dateFormat = language.copy("MMM d, yyyy · HH:mm", "yyyy年M月d日 · HH:mm", "yyyy年M月d日 · HH:mm")
+        return format.string(from: date)
+    }
+
+    private func readingLabel(_ article: ForYouArticle) -> String {
+        let label: String
+        if article.item.reference.kind == .dailyPost {
+            label = language.copy("Quick read", "短读", "短讀")
+        } else if article.item.reference.kind == .dailyVideo || article.item.reference.template == "U3" {
+            label = language.copy("Nuri guide", "Nuri 导读", "Nuri 導讀")
+        } else {
+            label = language.copy("In depth", "长文阅读", "長文閱讀")
+        }
+        let minutes = article.readingMinutes ?? max(1, Int(ceil(Double(article.bodyText.count) / (language.code == "en" ? 1050 : 350))))
+        return label + language.copy(" · About \(minutes) min", " · 约 \(minutes) 分钟", " · 約 \(minutes) 分鐘")
     }
 
     private func readerHeading(_ article: ForYouArticle) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             if article.item.published != nil || article.item.canListen {
                 HStack(spacing: 8) {
-                    if let published = article.item.published {
-                        let locale = Locale(identifier: language.code == "en" ? "en-US" : language.code)
-                        Text(published.formatted(Date.FormatStyle(date: .long, time: .shortened, locale: locale)))
-                            .font(.system(size: 12)).foregroundStyle(ForYouColor.ink)
+                    if let date = article.item.published {
+                        Text(readerDate(date)).font(NuriTheme.font(12))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(minHeight: 21)
                     }
                     Spacer(minLength: 0)
                     if article.item.canListen {
                         Button { showingPlayer = true } label: {
                             HStack(spacing: 4) {
-                                Image(systemName: "headphones").font(.system(size: 16)).foregroundStyle(ForYouColor.action)
-                                Text(language.copy("Listen", "听全文", "聽全文")).font(.system(size: 12))
-                            }
-                            .padding(.horizontal, 12).frame(minHeight: 32)
-                            .background(.white.opacity(0.55), in: Capsule())
-                            .frame(minHeight: 44).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("push-article-listen")
+                                NuriIcon(name: "headphones", size: 16, tint: NuriTheme.ink)
+                                Text(language.copy("Listen", "听全文", "聽全文")).lineLimit(1)
+                            }.font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+                                .padding(.horizontal, NuriMetrics.pageInset).frame(minHeight: 32)
+                                .background { Capsule().fill(.white.opacity(0.55))
+                                    .shadow(color: NuriTheme.ink.opacity(0.14), radius: 9, y: 2) }
+                                .frame(minHeight: 44).contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityIdentifier("push-article-listen")
+                            .fixedSize()
                     }
                 }
             }
-            ForYouFont.text(article.item.title, size: 32, lineHeight: 42, weight: .bold, serif: true)
-                .foregroundStyle(ForYouColor.plum)
+            Text(article.item.title).font(NuriTheme.font(32, bold: true, serif: true))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .foregroundColor(NuriTheme.title)
                 .accessibilityAddTraits(.isHeader)
-            Text(article.item.reference.label(language)).font(.system(size: 12)).foregroundStyle(ForYouColor.quiet)
+            Text(readingLabel(article))
+                .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 20).padding(.bottom, 12)
+        .padding(.horizontal, NuriMetrics.cardInset).padding(.top, 64).padding(.bottom, 12)
     }
 
-    private func story(_ article: ForYouArticle) -> some View {
-        let sections = article.sections
-        let media = article.item.reference.template == "U3" || article.item.reference.kind == .dailyVideo
-        let longForm = article.item.reference.kind == .personalized && (article.item.reference.template ?? "U2") == "U2"
-        return VStack(alignment: .leading, spacing: 15) {
-            if !article.isReading {
-                Text(article.item.title)
-                    .font(ForYouFont.serif(28))
-                    .foregroundStyle(ForYouColor.plum)
-                    .accessibilityAddTraits(.isHeader)
+    @ViewBuilder private func story(_ article: ForYouArticle) -> some View {
+        if !article.isReading {
+            LabResourceContent(article: article, language: language, showSources: presentSources,
+                               openSource: openArticleLink, showGallery: openGallery)
+        } else if article.item.reference.kind == .dailyVideo || article.item.reference.template == "U3" {
+            mediaGuide(article)
+        } else if article.item.reference.kind == .dailyPost {
+            tips(article)
+        } else {
+            longArticle(article)
+        }
+    }
+
+    private func presentSources(_ links: [ForYouArticle.Source]) {
+        if !links.isEmpty { activeSources = SourceSelection(links: links) }
+    }
+
+    private func openArticleLink(_ url: URL) {
+        openURL(url)
+        Task { await service.record(item.reference, event: "external_resource_click") }
+    }
+
+    @ViewBuilder private func sourceIntro(_ article: ForYouArticle) -> some View {
+        let count = article.links.count
+        if count > 0 {
+            Button { presentSources(article.links) } label: {
+                HStack(spacing: 8) {
+                    Text(language.copy("Compiled by Nuri · \(count) sources", "Nuri整理 · 参考 \(count) 篇内容", "Nuri整理 · 參考 \(count) 篇內容"))
+                    NuriIcon(name: "chevron.right", size: 20)
+                }.font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary).frame(minHeight: 32)
+            }.buttonStyle(StableButtonStyle()).accessibilityIdentifier("openSources")
+        } else {
+            guideLabel
+        }
+    }
+
+    private var guideLabel: some View {
+        Text(language.copy("Nuri guide", "Nuri 导读", "Nuri 導讀"))
+            .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary).frame(minHeight: 32)
+    }
+
+    @ViewBuilder private func citation(_ links: [ForYouArticle.Source]) -> some View {
+        if let first = links.first {
+            Button { presentSources(links) } label: {
+                HStack(spacing: 6) {
+                    readerSourceThumbnail(first, side: 26)
+                    if links.count > 1 { Text("+\(links.count - 1)").font(NuriTheme.font(12)) }
+                }.padding(.horizontal, 8).padding(.vertical, 6).background(ForYouColor.sourcePaper, in: Capsule())
+            }.buttonStyle(StableButtonStyle()).frame(minHeight: 44)
+                .accessibilityLabel(language.copy("View \(links.count) sources", "查看 \(links.count) 篇参考来源", "查看 \(links.count) 篇參考來源"))
+        }
+    }
+
+    private func paragraph(_ text: String) -> some View {
+        Text(text).font(NuriTheme.font()).lineSpacing(NuriMetrics.bodyLineSpacing).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func tips(_ article: ForYouArticle) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            sourceIntro(article)
+            if article.sections.isEmpty, let summary = article.item.summary {
+                paragraph(summary)
             }
-            if !article.sourceAvailable {
-                Text(language.copy("Source unavailable. New feedback and questions are paused.",
-                                   "来源暂不可用，暂时无法新增反馈或提问。",
-                                   "來源暫時無法使用，暫時無法新增回饋或提問。"))
-                    .font(.footnote).foregroundStyle(ForYouColor.quiet)
-            }
-            if article.isReading && !media && !article.links.isEmpty { sourceSummary(article.links) }
-            if let cover = article.item.image { galleryButton([cover], title: article.item.title) }
-            if media, let original = article.links.first {
-                Button {
-                    openURL(original.url)
-                    Task { await service.record(item.reference, event: "external_resource_click") }
-                } label: {
-                    Label(article.item.reference.kind == .dailyVideo
-                          ? language.copy("Watch original", "观看原视频", "觀看原影片")
-                          : language.copy("Original podcast", "听原播客", "聽原播客"), systemImage: "play.circle")
-                }.foregroundStyle(ForYouColor.accent)
-                if let title = original.title, title != article.item.title { Text(title).font(.headline) }
-                if let source = article.item.source, source != original.title { Text(source).font(.footnote) }
-                Text(language.copy("Nuri guide", "Nuri 导读", "Nuri 導讀")).font(.headline)
-            }
-            if let summary = article.item.summary {
-                Text(summary).font(.system(size: 16)).lineSpacing(5)
-            }
-            ForEach(Array(sections.enumerated()), id: \.offset) { index, section in
-                VStack(alignment: .leading, spacing: 6) {
-                    if let title = section.title {
-                        if longForm {
-                            Button {
-                                if collapsed.contains(index) { collapsed.remove(index) } else { collapsed.insert(index) }
-                            } label: {
-                                HStack {
-                                    Text(title).font(.system(size: 20, weight: .bold)).multilineTextAlignment(.leading)
-                                    Spacer()
-                                    Image(systemName: collapsed.contains(index) ? "plus" : "minus")
-                                        .font(.system(size: 20)).foregroundStyle(ForYouColor.action)
-                                        .frame(width: 32, height: 32).background(.white.opacity(0.6), in: Circle())
-                                }.frame(minHeight: 48).contentShape(Rectangle()).transaction { $0.animation = nil }
+            if article.sections.isEmpty, let cover = article.item.image { images([cover], caption: article.item.title, stack: true) }
+            VStack(spacing: 0) {
+                ForEach(Array(article.sections.enumerated()), id: \.offset) { index, point in
+                    HStack(alignment: .top, spacing: 12) {
+                        Text(String(format: "%02d", index + 1)).font(NuriTheme.font(12, bold: true))
+                            .frame(width: 28, height: 28)
+                            .background(NuriTheme.accent.opacity(0.2), in: Circle())
+                        VStack(alignment: .leading, spacing: 8) {
+                            if let title = point.title {
+                                Text(title).font(NuriTheme.font(20, bold: true)).fixedSize(horizontal: false, vertical: true)
                             }
-                            .buttonStyle(PushStableButtonStyle())
-                            .accessibilityIdentifier("push-chapter-\(index)")
-                            .accessibilityValue(collapsed.contains(index)
-                                ? language.copy("Collapsed", "已收拢", "已收攏")
-                                : language.copy("Expanded", "已展开", "已展開"))
-                        } else { Text(title).font(.headline) }
-                    }
-                    if !collapsed.contains(index) {
-                        Text(section.body).font(.system(size: 16)).lineSpacing(5)
-                        if !section.images.isEmpty { galleryButton(section.images, title: section.title ?? article.item.title) }
-                        if !media && !section.links.isEmpty { sourcePill(section.links, index: index) }
+                            paragraph(point.body)
+                            citation(point.links)
+                            let pictures = index == 0 && point.images.isEmpty ? article.item.image.map { [$0] } ?? [] : point.images
+                            if !pictures.isEmpty { images(pictures, caption: point.title ?? article.item.title, stack: true) }
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, index == article.sections.count - 1 ? 0 : 24)
+                    }.background(alignment: .topLeading) {
+                        if index < article.sections.count - 1 {
+                            Rectangle().fill(NuriTheme.accent.opacity(0.2)).frame(width: 1)
+                                .padding(.top, 36).padding(.bottom, 8).padding(.leading, 14)
+                        }
                     }
                 }
-                .fixedSize(horizontal: false, vertical: true)
             }
-            if let venue = article.venue {
-                PushMapCard(venue: venue, language: language.code).id(venue.id)
+            if !article.sections.isEmpty, let summary = article.item.summary,
+               !article.sections.contains(where: { $0.body == summary }) {
+                paragraph(summary)
             }
-            if !article.isReading && !article.links.isEmpty { sourceSummary(article.links, curated: false) }
+        }.modifier(CardSurface())
+    }
+
+    @ViewBuilder private func longArticle(_ article: ForYouArticle) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            sourceIntro(article)
+            if let first = article.sections.first, first.title == nil {
+                chapterContent(first)
+                    .padding(.bottom, article.item.image == nil ? 0 : 26)
+            }
+            if let image = article.item.image, article.sections.first?.images.contains(image) != true {
+                images([image], caption: article.item.title)
+            }
+            VStack(spacing: 0) {
+                ForEach(Array(article.sections.enumerated()), id: \.offset) { index, section in
+                    if let title = section.title {
+                        Divider().overlay(NuriTheme.accent.opacity(0.2))
+                        chapter(section, title: title, index: index)
+                    } else if index > 0 {
+                        chapterContent(section).padding(.bottom, 16)
+                    }
+                }
+                if article.sections.last?.title != nil { Divider() }
+            }
+            if article.sections.contains(where: { $0.title != nil }) {
+                Text(language.copy("Adapt examples to your child’s age and communication skills.",
+                                   "话术与图解为场景示例，请结合孩子的年龄和表达能力调整。",
+                                   "話術與圖解為情境示例，請結合孩子的年齡和表達能力調整。"))
+                    .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+            }
+        }.modifier(CardSurface())
+        if let summary = article.item.summary, !article.sections.contains(where: { $0.body == summary }) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(language.copy("Summary", "文章小结", "文章小結")).font(NuriTheme.font(24, bold: true, serif: true))
+                let lines = summary.components(separatedBy: "\n\n")
+                ForEach(Array(lines.enumerated()), id: \.offset) { i, line in
+                    HStack(spacing: 8) {
+                        paragraph(line)
+                        if i == lines.count - 1 { citation(article.summarySources) }
+                    }
+                }
+            }.modifier(CardSurface())
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(20)
-        .background { ForYouSurface(radius: 28) }
+    }
+
+    private func chapter(_ section: ForYouArticle.Section, title: String, index: Int) -> some View {
+        let expanded = !collapsed.contains(index)
+        return VStack(alignment: .leading, spacing: 12) {
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+                    if expanded { collapsed.insert(index) } else { collapsed.remove(index) }
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    Text(title).font(NuriTheme.font(20, bold: true)).multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    NuriIcon(name: expanded ? "minus" : "plus").frame(width: 32, height: 32).background(.white.opacity(0.6), in: Circle())
+                }.padding(.vertical, 8).frame(minHeight: 48)
+                    .foregroundColor(NuriTheme.ink).contentShape(Rectangle()).transaction { $0.animation = nil }
+            }.buttonStyle(StableButtonStyle()).accessibilityIdentifier("chapter-\(index)")
+                .accessibilityValue(expanded ? language.copy("Expanded", "已展开", "已展開") : language.copy("Collapsed", "已收拢", "已收攏"))
+            if expanded {
+                chapterContent(section).padding(.bottom, 16).transition(.identity)
+                    .accessibilityIdentifier("chapter-body-\(index)")
+            }
+        }
+    }
+
+    private func chapterContent(_ section: ForYouArticle.Section) -> some View {
+        VStack(alignment: .leading, spacing: section.title == nil ? 20 : 16) {
+            ForEach(Array(section.body.components(separatedBy: "\n\n").enumerated()), id: \.offset) { _, text in
+                if text.hasPrefix("> ") || (text.hasPrefix("“") && text.hasSuffix("”")) {
+                    HStack(alignment: .top, spacing: 10) {
+                        RoundedRectangle(cornerRadius: 1).fill(NuriTheme.accent).frame(width: 2)
+                        paragraph(text.hasPrefix("> ") ? String(text.dropFirst(2)) : text).foregroundColor(NuriTheme.accent)
+                    }.fixedSize(horizontal: false, vertical: true)
+                } else if text.hasPrefix("## ") || text.hasPrefix("### ") || (text.hasPrefix("**") && text.hasSuffix("**") && text.count > 4) {
+                    let label = text.hasPrefix("**") ? String(text.dropFirst(2).dropLast(2)) : String(text.dropFirst(text.hasPrefix("### ") ? 4 : 3))
+                    Text(label).font(NuriTheme.font(18, bold: true)).lineSpacing(NuriMetrics.bodyLineSpacing)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else { paragraph(text) }
+            }
+            if !section.images.isEmpty { images(section.images, caption: section.title ?? item.title) }
+            if !section.links.isEmpty {
+                HStack(spacing: 6) {
+                    if let note = section.citationCaption { paragraph(note).foregroundColor(NuriTheme.secondary) }
+                    citation(section.links)
+                }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func mediaGuide(_ article: ForYouArticle) -> some View {
+        let video = article.item.reference.kind == .dailyVideo
+        return VStack(alignment: .leading, spacing: 20) {
+            guideLabel
+            VStack(alignment: .leading, spacing: 16) {
+                if video {
+                    Button { openOriginal(article) } label: {
+                        mediaImage(article.item.image, radius: 20)
+                            .aspectRatio(1.35, contentMode: .fit)
+                            .overlay(alignment: .bottomTrailing) {
+                                if let duration = article.durationLabel {
+                                    Text(duration).font(NuriTheme.font(12)).monospacedDigit()
+                                        .padding(.horizontal, 10).padding(.vertical, 6)
+                                        .background(.white.opacity(0.85), in: Capsule()).padding(12)
+                                }
+                            }
+                    }.buttonStyle(StableButtonStyle())
+                        .disabled(article.originalURL == nil || openingOriginal)
+                        .accessibilityIdentifier("openOriginalCover")
+                        .accessibilityLabel(language.copy("Watch original", "观看原视频", "觀看原影片"))
+                    mediaMetadata(article)
+                } else {
+                    Text(language.copy("Original podcast", "原播客", "原播客"))
+                        .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+                    VStack(alignment: .leading, spacing: 14) {
+                        podcastArtwork(article).aspectRatio(1, contentMode: .fit)
+                        mediaMetadata(article)
+                    }
+                }
+                Button { openOriginal(article) } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "play.fill").font(.system(size: 16))
+                        Text(mediaActionTitle(article))
+                    }.font(NuriTheme.font(16)).lineSpacing(NuriMetrics.bodyLineSpacing).foregroundColor(.white)
+                        .padding(.horizontal, 16).padding(.vertical, 12)
+                        .frame(maxWidth: .infinity, minHeight: NuriMetrics.primaryButtonHeight)
+                        .background(NuriTheme.accent, in: RoundedRectangle(cornerRadius: NuriMetrics.primaryButtonRadius))
+                }.buttonStyle(StableButtonStyle()).accessibilityIdentifier("openOriginalMedia")
+                    .disabled(article.originalURL == nil || openingOriginal)
+                if article.originalURL == nil || originalFailed {
+                    Text(article.originalURL == nil
+                         ? language.copy("Source unavailable", "来源暂不可用", "來源暫時無法使用")
+                         : language.copy("Could not open the link. Try again.", "暂时无法打开链接，请重试。", "暫時無法打開連結，請重試。"))
+                        .font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary)
+                }
+            }.padding(NuriMetrics.nestedCardInset).frame(maxWidth: .infinity, alignment: .leading)
+                .background(.white.opacity(0.9), in: RoundedRectangle(cornerRadius: 24))
+            if article.item.summary != nil || !article.sections.isEmpty {
+                Text(language.copy("Key points", "本期要点", "本期要點")).font(NuriTheme.font(20, bold: true))
+            }
+            if let summary = article.item.summary, !article.sections.contains(where: { $0.body == summary }) {
+                paragraph(summary)
+            }
+            ForEach(Array(article.sections.enumerated()), id: \.offset) { index, point in
+                VStack(alignment: .leading, spacing: 8) {
+                    if let title = point.title {
+                        Text(String(format: "%02d ", index + 1) + title).font(NuriTheme.font(18, bold: true))
+                    }
+                    paragraph(point.body)
+                    if !point.images.isEmpty { images(point.images, caption: point.title ?? article.item.title, stack: true) }
+                }.padding(.bottom, 4)
+            }
+        }.modifier(CardSurface())
+    }
+
+    private func podcastArtwork(_ article: ForYouArticle) -> some View {
+        let link = article.links.first
+        let name = link?.publisher ?? link?.title?.split(separator: "\n").first.map(String.init) ?? article.item.title
+        return PushArtwork(primary: article.item.image ?? link?.thumbnail, page: article.item.previewPage,
+                           purpose: .cover, podcastName: name, podcastHost: article.item.source)
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func mediaMetadata(_ article: ForYouArticle) -> some View {
+        let video = article.item.reference.kind == .dailyVideo
+        return VStack(alignment: .leading, spacing: video ? 16 : 8) {
+            let title = article.links.first?.title ?? article.item.title
+            if video {
+                Text(title).font(NuriTheme.font(20, bold: true)).fixedSize(horizontal: false, vertical: true)
+            } else {
+                let show = article.links.first?.publisher
+                let parts = title.split(separator: "\n", maxSplits: 1).map(String.init)
+                let heading = show ?? parts.first ?? title
+                let episode = parts.first == heading && parts.count == 2 ? parts[1] : title
+                Text(heading).font(NuriTheme.font(20, bold: true)).fixedSize(horizontal: false, vertical: true)
+                if heading != episode {
+                    Text(episode).font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if let source = article.item.source ?? article.links.first?.publisher, video || source != article.links.first?.publisher {
+                HStack(spacing: 8) {
+                    if video {
+                        if let thumbnail = article.links.first?.thumbnail {
+                            mediaImage(thumbnail, radius: 14).frame(width: 28, height: 28)
+                        } else {
+                            Text(String(source.suffix(1))).font(NuriTheme.font(12, bold: true))
+                                .frame(width: 28, height: 28).background(NuriTheme.accent.opacity(0.16), in: Circle())
+                        }
+                    }
+                    Text(source).font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing).foregroundColor(NuriTheme.secondary)
+                }
+            }
+            if !video, let duration = article.durationLabel {
+                Text(duration).font(NuriTheme.font(12)).monospacedDigit().foregroundColor(NuriTheme.secondary)
+            }
+        }
+    }
+
+    private func mediaActionTitle(_ article: ForYouArticle) -> String {
+        if article.item.reference.kind == .dailyVideo {
+            return language.copy("Watch original", "观看原视频", "觀看原影片")
+        }
+        return language.copy("Listen to original", "听原播客", "聽原播客") + (article.durationLabel.map { " · " + $0 } ?? "")
+    }
+
+    private func openOriginal(_ article: ForYouArticle) {
+        guard !openingOriginal, let url = article.originalURL else { return }
+        openingOriginal = true
+        originalFailed = false
+        openURL(url) { accepted in
+            openingOriginal = false
+            originalFailed = !accepted
+            if accepted {
+                Task { await service.record(item.reference, event: "external_resource_click") }
+            }
+        }
+    }
+
+    private func mediaImage(_ url: URL?, radius: CGFloat, fit: Bool = false) -> some View {
+        PushArtwork(primary: url, page: fit ? nil : article?.item.previewPage, purpose: .cover, fit: fit)
+            .clipShape(RoundedRectangle(cornerRadius: radius))
+    }
+
+    private func openGallery(_ images: [URL], _ title: String) {
+        guard !images.isEmpty else { return }
+        var pages = images
+        var labels: [URL: String] = [:]
+        if let article, article.isReading, article.item.reference.kind == .personalized,
+           article.item.reference.template != "U3" {
+            var seen = Set<URL>()
+            pages = ([article.item.image].compactMap { $0 } + article.sections.flatMap(\.images) + images)
+                .filter { seen.insert($0).inserted }
+            for section in article.sections {
+                for url in section.images { labels[url] = section.title }
+            }
+        }
+        gallery = pages
+        captions = pages.map { article?.imageCaptions[$0] ?? labels[$0] ?? article?.item.title ?? title }
+        galleryIndex = pages.firstIndex(of: images[0]) ?? 0
+        showGallery = true
+    }
+
+    private func images(_ urls: [URL], caption: String, stack: Bool = false) -> some View {
+        Button { openGallery(urls, caption) } label: {
+            if stack {
+                GeometryReader { geometry in
+                    ZStack(alignment: .bottomTrailing) {
+                        ForEach((0..<min(urls.count, 3)).reversed(), id: \.self) { index in
+                            mediaImage(urls[index], radius: 16)
+                                .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white, lineWidth: 3))
+                                .frame(width: max(0, geometry.size.width - 35), height: 152)
+                                .rotationEffect(.degrees(index == 0 ? -2 : Double(index * 3)))
+                                .offset(x: CGFloat(index * 18) - 16, y: CGFloat(index * 5) - 14)
+                                .shadow(color: NuriTheme.ink.opacity(0.1), radius: 4, y: 3)
+                        }
+                        HStack(spacing: 4) {
+                            Text(language.copy("\(urls.count) photos", "\(urls.count) 张", "\(urls.count) 張")).font(NuriTheme.font(12))
+                            NuriIcon(name: "chevron.right", size: 20)
+                        }.padding(.horizontal, 10).frame(height: 30).background(.white.opacity(0.95), in: Capsule())
+                    }.frame(width: geometry.size.width, height: geometry.size.height)
+                }.frame(height: 170).contentShape(Rectangle())
+            } else {
+                mediaImage(urls.first, radius: 24).frame(height: 251).contentShape(Rectangle())
+            }
+        }.buttonStyle(StableButtonStyle()).accessibilityLabel(caption).accessibilityIdentifier("openGallery")
+    }
+
+    private var galleryScreen: some View {
+        Group {
+            if #available(iOS 16.0, *) {
+                NavigationStack { galleryContent }
+            } else {
+                NavigationView { galleryContent }.navigationViewStyle(.stack)
+            }
+        }
+        .tint(NuriTheme.accent)
+        .accessibilityAction(.escape) { showGallery = false }
+    }
+
+    private var galleryContent: some View {
+        VStack(spacing: 20) {
+            TabView(selection: $galleryIndex) {
+                ForEach(gallery.indices, id: \.self) { index in
+                    mediaImage(gallery[index], radius: 24, fit: true)
+                        .aspectRatio(1.5, contentMode: .fit)
+                        .padding(20).tag(index)
+                        .accessibilityLabel(captions.indices.contains(index) ? captions[index] : "")
+                }
+            }.tabViewStyle(.page(indexDisplayMode: .never)).accessibilityIdentifier("gallery")
+            // Reserve the longest caption so paging never moves the controls.
+            ZStack {
+                ForEach(captions.indices, id: \.self) { index in
+                    Text(captions[index]).hidden().accessibilityHidden(true)
+                }
+                if captions.indices.contains(galleryIndex) { Text(captions[galleryIndex]) }
+            }.font(NuriTheme.font(20, bold: true)).multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 20)
+            HStack(spacing: 36) {
+                Button { withAnimation { galleryIndex = max(0, galleryIndex - 1) } } label: {
+                    NuriIcon(name: "chevron.left").frame(width: 44, height: 44).contentShape(Rectangle())
+                }.disabled(galleryIndex == 0).accessibilityLabel(language.copy("Previous", "上一张", "上一張"))
+                Text("\(galleryIndex + 1) / \(gallery.count)").monospacedDigit().accessibilityIdentifier("imageCounter")
+                Button { withAnimation { galleryIndex = min(gallery.count - 1, galleryIndex + 1) } } label: {
+                    NuriIcon(name: "chevron.right").frame(width: 44, height: 44).contentShape(Rectangle())
+                }.disabled(galleryIndex >= gallery.count - 1).accessibilityLabel(language.copy("Next", "下一张", "下一張"))
+            }.padding(.bottom, 40)
+        }
+        .background(Color(red: 1, green: 0.98, blue: 0.95).ignoresSafeArea())
+        .foregroundColor(NuriTheme.ink)
+        .navigationTitle(language.copy("Article images", "文章配图", "文章配圖"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button(language.copy("Close", "关闭", "關閉")) { showGallery = false }
+                    .font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing)
+                    .frame(minHeight: NuriMetrics.hitSize).accessibilityIdentifier("closeGallery")
+            }
+        }
     }
 
     private func feedbackActions(_ article: ForYouArticle) -> some View {
@@ -680,6 +1329,7 @@ private struct ForYouDetail: View {
             HStack(spacing: 0) {
                 actionIcon("doc.on.doc", label: language.copy("Copy", "复制", "複製")) {
                     UIPasteboard.general.string = article.bodyText
+                    copyToken = UUID()
                 }
                 .accessibilityIdentifier("push-article-copy")
                 actionIcon(hidden ? "hand.thumbsdown.fill" : "hand.thumbsdown", label: hidden
@@ -689,16 +1339,16 @@ private struct ForYouDetail: View {
                     update(undo ? "undo_dislike" : "dislike")
                     showingFeedback = !undo
                 }
-                .disabled(syncing || retryRequest != nil || (!article.sourceAvailable && !hidden))
+                .disabled(syncing || retryRequest != nil || (!article.allowsNewActions && !hidden))
                 .accessibilityAddTraits(hidden ? [.isSelected] : [])
                 .accessibilityIdentifier("push-article-dislike")
                 Spacer()
                 if syncing { ProgressView() }
                 actionIcon(saved ? "bookmark.fill" : "bookmark", label: saved
-                           ? language.copy("Remove from Saved", "取消收藏", "取消收藏") : language.saved) {
-                    update(saved ? "unsave" : "save")
+                           ? language.copy("Edit saved post", "更改收藏", "變更收藏") : language.saved) {
+                    choosingAlbum = true
                 }
-                .disabled(syncing || retryRequest != nil || (!article.sourceAvailable && !saved))
+                .disabled(syncing || retryRequest != nil || (!article.allowsNewActions && !saved))
                 .accessibilityAddTraits(saved ? [.isSelected] : [])
                 .accessibilityIdentifier("push-article-save")
             }
@@ -709,11 +1359,11 @@ private struct ForYouDetail: View {
 
     private var reasonSheet: some View {
         VStack(alignment: .leading, spacing: 12) {
-            sheetTitle(language.copy("See fewer like this", "减少这类推荐", "減少這類推薦")) {
+            readerSheetTitle(language, language.copy("See fewer like this", "减少这类推荐", "減少這類推薦")) {
                 showingFeedback = false
             }
             Text(language.copy("Reasons are optional", "原因选填", "原因選填"))
-                .font(.system(size: 14)).foregroundStyle(ForYouColor.quiet)
+                .font(NuriTheme.font(14)).foregroundStyle(ForYouColor.quiet)
             ScrollView(showsIndicators: false) {
                 if #available(iOS 16, *) {
                     ViewThatFits(in: .horizontal) {
@@ -730,6 +1380,9 @@ private struct ForYouDetail: View {
         .padding(.horizontal, 24).padding(.top, 12)
         .foregroundStyle(ForYouColor.ink)
         .tint(ForYouColor.action)
+        .background(Color.white.ignoresSafeArea())
+        .accessibilityAction(.escape) { showingFeedback = false }
+        .preferredColorScheme(.light)
     }
 
     @ViewBuilder private var reasonChoices: some View {
@@ -756,154 +1409,28 @@ private struct ForYouDetail: View {
             if next.contains(code) { next.remove(code) } else { next.insert(code) }
             update("set_reasons", next)
         } label: {
-            Text(label).font(.system(size: 14)).fixedSize()
+            Text(label).font(NuriTheme.font(14)).fixedSize()
                 .padding(.horizontal, 10).frame(minHeight: 44)
                 .background(reasons.contains(code) ? ForYouColor.action.opacity(0.14) : .clear, in: Capsule())
+                .overlay(Capsule().stroke(reasons.contains(code) ? NuriTheme.accent.opacity(0.5) : .clear, lineWidth: 1))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StableButtonStyle())
         .accessibilityAddTraits(reasons.contains(code) ? [.isSelected] : [])
         .accessibilityIdentifier("push-reason-" + code)
         .disabled(!hidden || syncing || retryRequest != nil)
     }
 
-    private func galleryButton(_ images: [URL], title: String) -> some View {
-        Button {
-            galleryIndex = 0
-            gallery = images
-            showGallery = true
-        } label: {
-            ZStack(alignment: .bottomTrailing) {
-                ForEach(Array(images.prefix(3).enumerated().reversed()), id: \.offset) { i, url in
-                    ForYouCover(url: url).frame(height: 184).clipShape(RoundedRectangle(cornerRadius: 22))
-                        .offset(x: CGFloat(i * 4), y: CGFloat(i * -4))
-                }
-                if images.count > 1 { Text("\(images.count)").padding(8).background(.thinMaterial, in: Circle()).padding(8) }
-            }
-        }.buttonStyle(.plain).accessibilityLabel(title)
-    }
-
-    private func sourceSummary(_ links: [ForYouArticle.Source], curated: Bool = true) -> some View {
-        let count = links.count
-        let label = curated
-            ? language.copy("Curated by Nuri · \(count) " + (count == 1 ? "source" : "sources"),
-                            "Nuri 整理 · 参考 \(count) 篇内容", "Nuri 整理 · 參考 \(count) 篇內容")
-            : language.copy("Sources", "参考来源", "參考來源") + " · \(count)"
-        return Button {
-            activeSources = SourceSelection(links: links)
-        } label: {
-            HStack(spacing: 8) {
-                Text(label).font(.system(size: 12)).foregroundStyle(ForYouColor.quiet)
-                Image(systemName: "chevron.right").font(.system(size: 16)).foregroundStyle(ForYouColor.action)
-            }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).accessibilityIdentifier("push-article-source-entry")
-    }
-
-    private func sourcePill(_ links: [ForYouArticle.Source], index: Int) -> some View {
-        Button {
-            activeSources = SourceSelection(links: links)
-        } label: {
-            HStack(spacing: 6) {
-                if let first = links.first { sourceThumbnail(first, side: 20) }
-                if links.count > 1 {
-                    Text("+\(links.count - 1)").font(.system(size: 12)).foregroundStyle(ForYouColor.quiet)
-                }
-            }
-            .padding(.horizontal, 8).padding(.vertical, 6)
-            .background(ForYouColor.sourcePaper, in: Capsule())
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(language.copy("View sources for this section · \(links.count)",
-                                         "查看此段 \(links.count) 篇参考来源", "查看此段 \(links.count) 篇參考來源"))
-        .accessibilityIdentifier("push-citation-\(index)")
-    }
-
-    private func sourceThumbnail(_ source: ForYouArticle.Source, side: CGFloat) -> some View {
-        let fallback = Text(String((source.publisher ?? source.title ?? source.url.host ?? "↗").prefix(1)))
-            .font(.system(size: side < 30 ? 12 : 22, weight: .medium))
-            .foregroundStyle(ForYouColor.action)
-        return ZStack {
-            ForYouColor.action.opacity(0.12)
-            if let thumbnail = source.thumbnail {
-                AsyncImage(url: thumbnail) { phase in
-                    if let image = phase.image { image.resizable().scaledToFill() }
-                    else { fallback }
-                }
-            } else { fallback }
-        }
-        .frame(width: side, height: side)
-        .clipShape(RoundedRectangle(cornerRadius: min(12, side / 2)))
-        .accessibilityHidden(true)
-    }
-
     private func actionIcon(_ icon: String, label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 16, weight: .regular)).symbolRenderingMode(.monochrome)
-                .foregroundStyle(ForYouColor.action)
-                .frame(width: 44, height: 44).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
-    }
-
-    private func sheetTitle(_ title: String, close: @escaping () -> Void) -> some View {
-        HStack {
-            Text(title).font(.system(size: 18, weight: .bold)).accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 8)
-            Button(language.copy("Done", "完成", "完成"), action: close)
-                .font(.system(size: 14)).frame(minWidth: 44, minHeight: 44)
-                .accessibilityIdentifier("push-sheet-done")
-        }
+        CompactAction(icon: icon, label: label, action: action)
     }
 
     private func sourceSheet(_ links: [ForYouArticle.Source]) -> some View {
-        VStack(spacing: 8) {
-            sheetTitle(language.copy("Sources", "参考来源", "參考來源") + " · \(links.count)") {
-                activeSources = nil
-            }
-            ScrollView(showsIndicators: false) {
-                VStack(spacing: 8) {
-                    ForEach(links, id: \.url) { link in
-                        Button {
-                            openURL(link.url)
-                            Task { await service.record(item.reference, event: "external_resource_click") }
-                        } label: {
-                            HStack(alignment: .top, spacing: 12) {
-                                sourceThumbnail(link, side: 68)
-                                VStack(alignment: .leading, spacing: 8) {
-                                    Text(link.title ?? link.url.host ?? language.copy("View source", "查看原文", "查看原文"))
-                                        .font(.system(size: 14)).lineSpacing(4)
-                                    if let publisher = link.publisher ?? link.url.host {
-                                        Text(publisher).font(.system(size: 12)).foregroundStyle(ForYouColor.quiet)
-                                    }
-                                }
-                                .multilineTextAlignment(.leading)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                Image(systemName: "chevron.right").font(.system(size: 16))
-                                    .foregroundStyle(ForYouColor.action)
-                            }
-                            .padding(.vertical, 12)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, 24).padding(.top, 12)
-        .background(ForYouColor.sourcePaper.ignoresSafeArea())
-        .foregroundStyle(ForYouColor.ink).tint(ForYouColor.action)
-        .accessibilityIdentifier("push-source-sheet")
+        ReaderSourcesSheet(links: links, reference: item.reference, service: service) { activeSources = nil }
     }
 
     @MainActor private func reflect(_ history: ForYouHistory) {
-        saved = history.saved.contains { $0.id == item.id }
+        saved = history.saved.contains { $0.shelfKey == item.shelfKey }
         hidden = history.disliked?.contains(item.id) == true || history.isHidden(item.id)
         if !hidden { showingFeedback = false }
         reasons = history.reasonSets?[item.id] ?? []
@@ -911,6 +1438,9 @@ private struct ForYouDetail: View {
     }
 
     @MainActor private func reloadFeedback() async {
+#if NURI_PUBLIC
+        reflect(ForYouHistory.read(userID: userID))
+#else
         do {
             let records = try await PushFeedbackClient(token: service.token).all()
             guard !Task.isCancelled else { return }
@@ -920,6 +1450,7 @@ private struct ForYouDetail: View {
             if !syncing { reflect(history); syncError = false; retryRequest = nil }
         } catch AlphaAPIError.unauthorized { onUnauthorized() }
         catch { if !Task.isCancelled { syncError = true } }
+#endif
     }
 
     @MainActor private func update(_ action: String, _ selected: Set<String>? = nil) {
@@ -929,7 +1460,7 @@ private struct ForYouDetail: View {
     }
 
     @MainActor private func submit(_ request: PushFeedbackRequest) {
-        guard !syncing, article?.sourceAvailable == true ||
+        guard !syncing, article?.allowsNewActions == true ||
             request.action == "unsave" || request.action == "undo_dislike" else { return }
         syncing = true
         retryRequest = nil
@@ -943,6 +1474,31 @@ private struct ForYouDetail: View {
         case "set_reasons": reasons = request.reasons ?? []
         default: break
         }
+#if NURI_PUBLIC
+        // These servers have no cross-device push feedback store. Update the
+        // same per-account history as the reader, including undo and reasons.
+        let current = article?.item ?? item
+        var history = ForYouHistory.read(userID: userID)
+        history.hiddenKeys?.removeAll { $0 == item.id }
+        history.saved.removeAll { $0.id == item.id }
+        if saved { history.saved.insert(current, at: 0) }
+        if history.disliked == nil { history.disliked = [] }
+        if history.reasonSets == nil { history.reasonSets = [:] }
+        if hidden {
+            history.disliked?.insert(item.id)
+            history.reasonSets?[item.id] = reasons
+        } else {
+            history.disliked?.remove(item.id)
+            history.reasonSets?[item.id] = nil
+        }
+        history.persist(userID: userID)
+        syncing = false
+        reflect(history)
+        if service.aiAllowed && item.reference.kind == .personalized {
+            let event = ["save": "favorite", "dislike": "not_relevant"][request.action]
+            if let event { Task { await service.record(item.reference, event: event) } }
+        }
+#else
         Task {
             defer { syncing = false }
             do {
@@ -966,13 +1522,14 @@ private struct ForYouDetail: View {
                 syncError = true
             }
         }
+#endif
     }
 
     @MainActor private func load() async {
         loading = true
         error = nil
         let history = ForYouHistory.read(userID: userID)
-        saved = history.saved.contains { $0.id == item.id }
+        saved = history.saved.contains { $0.shelfKey == item.shelfKey }
         hidden = history.isHidden(item.id) || history.disliked?.contains(item.id) == true
         reasons = history.reasonSets?[item.id] ?? []
         defer { if !Task.isCancelled { loading = false } }
@@ -980,6 +1537,13 @@ private struct ForYouDetail: View {
             let next = try await service.detail(item.reference)
             guard !Task.isCancelled else { return }
             article = next
+            if let next, next.item.activityEnd != nil {
+                // Backfill only the timing on pre-upgrade rows. Keep their ordering and cover.
+                var latest = ForYouHistory.read(userID: userID)
+                latest.updateActivityTime(from: next.item)
+                latest.persist(userID: userID)
+                onHistoryChanged()
+            }
             if let next, !recordedOpen {
                 recordedOpen = true
                 showingPlayer = openListening && next.item.canListen
@@ -991,7 +1555,19 @@ private struct ForYouDetail: View {
         } catch is CancellationError {
             return
         } catch {
-            self.error = language.copy("This content couldn’t load.", "暂时无法加载内容。", "暫時無法載入內容。")
+            guard !Task.isCancelled else { return }
+            if item.reference.kind == .localActivity,
+               case AlphaAPIError.http(let status, _) = error, status == 404 || status == 410 {
+                // An expired archive and revoked access are both terminal. Never
+                // display cached details in place of a fresh authorization check.
+                activityUnavailable = true
+                var latest = ForYouHistory.read(userID: userID)
+                latest.recent.removeAll { $0.id == item.id }
+                latest.persist(userID: userID)
+                onHistoryChanged()
+            } else {
+                self.error = language.copy("This content couldn’t load.", "暂时无法加载内容。", "暫時無法載入內容。")
+            }
         }
         guard !Task.isCancelled else { return }
         loading = false
@@ -999,118 +1575,20 @@ private struct ForYouDetail: View {
     }
 }
 
-private struct PushStableButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View { configuration.label }
-}
-
-// SwiftUI preference frames can transiently be .zero. Use the same scroll range
-// as UIScrollView and ignore unmeasured layouts instead of treating them as the end.
-private struct PushReaderPosition: Equatable {
-    let canJump: Bool
-    let atEnd: Bool
-
-    init?(offset: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat,
-          topInset: CGFloat, bottomInset: CGFloat) {
-        guard contentHeight > 0, viewportHeight > 0 else { return nil }
-        let tolerance: CGFloat = 24
-        let start = -topInset
-        let end = max(start, contentHeight - viewportHeight + bottomInset)
-        canJump = end - start > tolerance
-        atEnd = canJump && offset >= end - tolerance
-    }
-}
-
-// All movements update the arrow, including animated jumps. Only user motion
-// should show it or restart its idle timer. Keep SwiftUI's scroll delegate intact.
-private struct PushScrollMotion: UIViewRepresentable {
-    let changed: (PushReaderPosition, Bool) -> Void
-    final class Probe: UIView {
-        var changed: ((PushReaderPosition, Bool) -> Void)?
-        private weak var owner: UIScrollView?
-        private var observations = [NSKeyValueObservation]()
-        private var scheduled = false
-        private var userScrolled = false
-        private var lastPosition: PushReaderPosition?
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            attach()
-        }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            attach()
-        }
-
-        private func attach() {
-            var ancestor = superview
-            while let node = ancestor, !(node is UIScrollView) { ancestor = node.superview }
-            guard window != nil, let scroll = ancestor as? UIScrollView else { detach(); return }
-            if owner !== scroll {
-                detach()
-                owner = scroll
-                observations = [
-                    scroll.observe(\.contentOffset, options: [.old, .new]) { [weak self] view, change in
-                        guard change.oldValue?.y != change.newValue?.y else { return }
-                        self?.schedule(user: view.isTracking || view.isDragging || view.isDecelerating)
-                    },
-                    scroll.observe(\.contentSize) { [weak self] _, _ in self?.schedule() },
-                    scroll.observe(\.bounds, options: [.old, .new]) { [weak self] _, change in
-                        if change.oldValue?.size != change.newValue?.size { self?.schedule() }
-                    },
-                    scroll.observe(\.adjustedContentInset) { [weak self] _, _ in self?.schedule() }
-                ]
-            }
-            schedule()
-        }
-
-        // Coalesce the size, inset and offset changes from each layout pass.
-        private func schedule(user: Bool = false) {
-            userScrolled = userScrolled || user
-            guard !scheduled else { return }
-            scheduled = true
-            DispatchQueue.main.async { [weak self] in self?.report() }
-        }
-
-        private func report() {
-            scheduled = false
-            let active = userScrolled
-            userScrolled = false
-            guard let scroll = owner, scroll.window != nil,
-                  let position = PushReaderPosition(offset: scroll.contentOffset.y,
-                                                    contentHeight: scroll.contentSize.height,
-                                                    viewportHeight: scroll.bounds.height,
-                                                    topInset: scroll.adjustedContentInset.top,
-                                                    bottomInset: scroll.adjustedContentInset.bottom),
-                  active || position != lastPosition else { return }
-            lastPosition = position
-            changed?(position, active)
-        }
-
-        func detach() {
-            observations.removeAll()
-            owner = nil
-            userScrolled = false
-            lastPosition = nil
-        }
-    }
-    func makeUIView(context: Context) -> Probe {
-        let probe = Probe()
-        probe.isUserInteractionEnabled = false
-        return probe
-    }
-    func updateUIView(_ view: Probe, context: Context) { view.changed = changed }
-    static func dismantleUIView(_ view: Probe, coordinator: ()) {
-        view.detach()
-        view.changed = nil
+private struct InteractivePushKeyboard: ViewModifier {
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 16.0, *) {
+            content.scrollDismissesKeyboard(.interactively)
+        } else { content }
     }
 }
 
 private struct PushSheetSize: ViewModifier {
     let height: CGFloat
+    var expandsToMedium = false
     @ViewBuilder func body(content: Content) -> some View {
         if #available(iOS 16, *) {
-            content.presentationDetents([.height(height), .large]).presentationDragIndicator(.visible)
+            content.presentationDetents([.height(height), expandsToMedium ? .medium : .large]).presentationDragIndicator(.visible)
         } else {
             content.background(PushSheetConfiguration())
         }
@@ -1146,7 +1624,7 @@ private struct ForYouNavigation: View {
         HStack(spacing: 6) {
             if let onBack {
                 Button(action: onBack) {
-                    ForYouIcon(name: "AlphaPushBack", size: 24).frame(width: 44, height: 44)
+                    ForYouIcon(name: "AlphaPushBack", size: 24).frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(language.copy("Back", "返回", "返回"))
@@ -1248,21 +1726,10 @@ private enum ForYouFont {
 }
 
 private struct ForYouCover: View {
-    let url: URL?
-
+    let item: ForYouItem
     var body: some View {
-        GeometryReader { geometry in
-            AsyncImage(url: url) { phase in
-                if let image = phase.image {
-                    image.resizable().scaledToFill()
-                } else {
-                    Image("AlphaPushPlaceholder").resizable().scaledToFill()
-                }
-            }
-            .frame(width: geometry.size.width, height: geometry.size.height)
-            .clipped()
-        }
-        .accessibilityHidden(true)
+        PushArtwork(primary: item.image, page: item.previewPage, purpose: item.artworkPurpose)
+            .saturation(item.hasEnded() ? 0 : 1)
     }
 }
 
@@ -1278,7 +1745,7 @@ private enum ForYouColor {
     static let playlistSelection = Color(red: 104 / 255, green: 68 / 255, blue: 84 / 255).opacity(33 / 255)
 }
 
-private struct ForYouLanguage: Sendable {
+struct ForYouLanguage: Sendable {
     let code: String
 
     init(_ value: String) {
@@ -1292,6 +1759,7 @@ private struct ForYouLanguage: Sendable {
 
     var saved: String { copy("Saved", "收藏", "收藏") }
     var recent: String { copy("Recently recommended", "最近推荐", "最近推薦") }
+    var activityEnded: String { copy("Event ended", "活动已结束", "活動已結束") }
     var pageTitle: String { copy("For You", "推送", "推送") }
 
     func copy(_ english: String, _ simplified: String, _ traditional: String) -> String {
@@ -1380,6 +1848,16 @@ private extension PushContentLink {
     }
 }
 
+// Sleep only until an event changes state. Recheck wall time after suspension.
+private func waitForActivityEnd(_ end: Date) async {
+    while !Task.isCancelled {
+        let remaining = end.timeIntervalSinceNow
+        guard remaining > 0 else { return }
+        do { try await Task.sleep(nanoseconds: UInt64(min(remaining, 86_400) * 1_000_000_000)) }
+        catch { return }
+    }
+}
+
 private struct ForYouItem: Identifiable, Codable, Sendable {
     let reference: ForYouReference
     let title: String
@@ -1390,6 +1868,17 @@ private struct ForYouItem: Identifiable, Codable, Sendable {
     var contentLanguage: String?
     var hasNarration: Bool?
     var seenAt: Date = .now
+    var deliveryID: String?
+    var previewPage: URL?
+    var activityEnd: Date?
+    var endedByServer: Bool?
+#if !NURI_PUBLIC
+    var eventSource: AlphaEventTranslations.Source?
+#endif
+    func hasEnded(at date: Date = .now) -> Bool {
+        reference.kind == .localActivity && (endedByServer == true || (activityEnd.map { date >= $0 } ?? false))
+    }
+    var artworkPurpose: PushMediaPurpose { reference.kind == .localActivity ? .event : .cover }
     var id: String { reference.stableID }
     var canListen: Bool {
         reference.kind != .localActivity && reference.template != "U7" &&
@@ -1404,6 +1893,12 @@ private struct ForYouHistory: Codable {
     var disliked: Set<String>?
     var revisions: [String: Int]?
     var reasonSets: [String: Set<String>]?
+#if !NURI_PUBLIC
+    // Old v1 rows decode without these optional fields. Never infer a delivery
+    // or a bookmark time from a card fetch, article opening or migration.
+    var shelf: ShelfMetadata?
+    var deliveries: [ForYouItem]?
+#endif
 
     mutating func apply(_ record: PushFeedbackRecord, known: ForYouItem? = nil) {
         let key = record.link.key
@@ -1415,8 +1910,15 @@ private struct ForYouHistory: Codable {
         let candidate = ([known].compactMap { $0 } + saved + recent).first { $0.reference.link().key == key }
         let item = candidate ?? ForYouItem(reference: ref, title: record.title ?? ref.label(ForYouLanguage(AlphaLanguage.serverCode)))
         hiddenKeys?.removeAll { $0 == item.id }
+        let prior = saved.firstIndex { $0.reference.link().key == key }
         saved.removeAll { $0.reference.link().key == key }
-        if record.saved { saved.insert(item, at: 0) }
+        if record.saved {
+            saved.insert(item, at: min(prior ?? 0, saved.count))
+        } else {
+#if !NURI_PUBLIC
+            shelf?.clear(key)
+#endif
+        }
         if record.disliked { disliked?.insert(item.id); reasonSets?[item.id] = record.reasons }
         else { disliked?.remove(item.id); reasonSets?[item.id] = nil }
     }
@@ -1425,17 +1927,35 @@ private struct ForYouHistory: Codable {
 
     static func read(userID: String) -> Self {
         guard ForYouReference.validID(userID),
-              let data = UserDefaults.standard.data(forKey: "nuri.alpha0.push.history.v1.\(userID)"),
-              let history = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+              let data = UserDefaults.standard.data(forKey: "nuri.swiftAlpha.push.history.v1.\(userID)"),
+              var history = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+#if !NURI_PUBLIC
+        if history.pruneDeliveries(), Thread.isMainThread { history.persist(userID: userID) }
+#endif
         return history
     }
 
     func persist(userID: String) {
         guard ForYouReference.validID(userID), let data = try? JSONEncoder().encode(self) else { return }
-        UserDefaults.standard.set(data, forKey: "nuri.alpha0.push.history.v1.\(userID)")
+        UserDefaults.standard.set(data, forKey: "nuri.swiftAlpha.push.history.v1.\(userID)")
+    }
+
+    mutating func updateActivityTime(from item: ForYouItem) {
+        guard let end = item.activityEnd else { return }
+        if let i = recent.firstIndex(where: { $0.id == item.id }) {
+            recent[i].activityEnd = end
+            recent[i].endedByServer = item.endedByServer
+        }
+        if let i = saved.firstIndex(where: { $0.id == item.id }) {
+            saved[i].activityEnd = end
+            saved[i].endedByServer = item.endedByServer
+        }
     }
 
     mutating func remember(_ items: [ForYouItem]) {
+#if !NURI_PUBLIC
+        if items.contains(where: { $0.deliveryID != nil }) { rememberDeliveries(items) }
+#endif
         var previous = Dictionary(recent.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for var item in items.reversed() where !isHidden(item.id) {
             if let existing = previous[item.id] {
@@ -1444,6 +1964,7 @@ private struct ForYouHistory: Codable {
                 if item.source == nil { item.source = existing.source }
                 item.seenAt = min(item.seenAt, existing.seenAt)
             }
+            if item.activityEnd != nil { updateActivityTime(from: item) }
             previous[item.id] = item
         }
         recent = Array(previous.values.sorted {
@@ -1460,19 +1981,33 @@ private struct ForYouArticle: Sendable {
         var links: [Source] = []
         var images: [URL] = []
         var blockID: String?
+        var citationCaption: String?
     }
     struct Source: Sendable {
         let title: String?
         let url: URL
         var publisher: String?
         var thumbnail: URL?
+        var kind: String?
     }
 
     var item: ForYouItem
     var sections: [Section] = []
     var venue: PushVenue?
+    var eventInfo: LabEventInfo?
+    var recallInfo: LabRecallInfo?
     var links: [Source] = []
     var sourceAvailable = true
+    var allowsNewActions: Bool { sourceAvailable && !item.hasEnded() }
+    var originalURL: URL?
+    var mediaSeconds: Int?
+    var readingMinutes: Int?
+    var summarySources: [Source] = []
+    var imageCaptions: [URL: String] = [:]
+    var durationLabel: String? {
+        guard let seconds = mediaSeconds, seconds > 0 else { return nil }
+        return String(format: "%02d:%02d", seconds / 60, seconds % 60)
+    }
     var isReading: Bool { item.reference.kind != .localActivity && item.reference.template != "U7" }
     var bodyText: String {
         var seen = Set<String>()
@@ -1500,15 +2035,22 @@ private struct ForYouService: Sendable {
     let language: ForYouLanguage
     let aiAllowed: Bool
 
-    func narrationFile(_ text: String, locale: String, voice: AlphaVoice) async throws -> URL {
+#if !NURI_PUBLIC
+    func narrationFile(_ text: String, locale: String, voice: AlphaVoice,
+                       cached: AlphaNarrationPart?,
+                       preview: @escaping @MainActor @Sendable (AlphaNarrationPart) -> Void) async throws -> URL {
         guard aiAllowed else { throw AlphaAPIError.invalidRequest }
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("alpha0-narration-\(UUID().uuidString).wav")
         do {
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask {
                     let api = AlphaAPI()
-                    let first = try await api.downloadNarrationPart(text: text, locale: locale, voice: voice, part: 0, token: token)
-                    try await writeNarration(to: file, beginningWith: first, text: text, locale: locale, voice: voice, api: api)
+                    try Task.checkCancellation()
+                    let first: AlphaNarrationPart
+                    if let cached { first = cached }
+                    else { first = try await api.downloadNarrationPart(text: text, locale: locale, voice: voice, part: 0, token: token) }
+                    try await writeNarration(to: file, beginningWith: first, text: text, locale: locale, voice: voice,
+                                             api: api, preview: preview)
                 }
                 group.addTask {
                     try await Task.sleep(nanoseconds: 65_000_000_000)
@@ -1526,7 +2068,8 @@ private struct ForYouService: Sendable {
     }
 
     private func writeNarration(to file: URL, beginningWith first: AlphaNarrationPart, text: String, locale: String,
-                                voice: AlphaVoice, api: AlphaAPI) async throws {
+                                voice: AlphaVoice, api: AlphaAPI,
+                                preview: @escaping @MainActor @Sendable (AlphaNarrationPart) -> Void) async throws {
         let writer = try AVAudioFile(forWriting: file, settings: [
             AVFormatIDKey: kAudioFormatLinearPCM, AVNumberOfChannelsKey: 1, AVSampleRateKey: 24_000,
             AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false,
@@ -1551,6 +2094,9 @@ private struct ForYouService: Sendable {
             }
         }
         try append(first)
+        // Do not play unvalidated data, or interpret a part boundary as end-of-track.
+        try Task.checkCancellation()
+        if first.count > 1 { await preview(first) }
         for index in stride(from: 1, to: first.count, by: 2) {
             try Task.checkCancellation()
             async let next = api.downloadNarrationPart(text: text, locale: locale, voice: voice, part: index, token: token)
@@ -1564,6 +2110,7 @@ private struct ForYouService: Sendable {
         }
     }
 
+#endif
     func record(_ reference: ForYouReference, event: String, reason: String? = nil) async {
         guard ForYouReference.validID(reference.itemID) else { return }
         struct Acknowledgement: Decodable {}
@@ -1595,11 +2142,15 @@ private struct ForYouService: Sendable {
                 let response: ForYouEnvelope = try await AlphaAPI().get(path, token: token)
                 let cards = response.items?.prefix(6).compactMap { article($0, kind: kind)?.item } ?? []
                 return .cards(kind, cards, response.publication_state == "preparing")
+#if NURI_PUBLIC
+            case .localActivity: return .cards(kind, [], false)
+#else
             case .localActivity:
                 let path = query(kind.endpoint, [("locale", language.code)])
                 let response: ForYouEnvelope = try await AlphaAPI().get(path, token: token)
                 let cards = response.state == "ready" ? response.items?.prefix(6).compactMap { article($0, kind: kind)?.item } ?? [] : []
                 return .cards(kind, cards, false)
+#endif
             }
         } catch AlphaAPIError.unauthorized {
             return .unauthorized
@@ -1623,12 +2174,19 @@ private struct ForYouService: Sendable {
         return found.filter { $0.canListen && !history.isHidden($0.id) }
     }
 
-    func delivered() async -> ForYouRefresh {
+    func delivered(excluding known: Set<String>? = nil) async -> ForYouRefresh {
         do {
-            let response: ForYouDeliveryList = try await AlphaAPI().get("/notifications?limit=50", token: token)
+            // The hub keeps its small refresh. History backfills the server's
+            // supported page, skipping already resolved notification IDs.
+            let limit = known == nil ? 50 : 100
+            let response: ForYouDeliveryList = try await AlphaAPI().get("/notifications?limit=\(limit)", token: token)
+            let calendar = Calendar.current
+            let cutoff = calendar.date(byAdding: .day, value: -14, to: calendar.startOfDay(for: Date())) ?? .distantPast
             let deliveries = Array(response.items.filter {
-                ForYouKind(rawValue: $0.kind ?? "") != nil && ForYouReference.validID($0.id) && Self.stamp($0.sent_at) != nil
-            }.prefix(12))
+                guard ForYouKind(rawValue: $0.kind ?? "") != nil, ForYouReference.validID($0.id),
+                      let sent = Self.stamp($0.sent_at) else { return false }
+                return known == nil || (sent >= cutoff && known?.contains($0.id) != true)
+            }.prefix(known == nil ? 12 : limit))
             var items: [ForYouItem] = []
             for offset in stride(from: 0, to: deliveries.count, by: 6) {
                 guard !Task.isCancelled else { break }
@@ -1646,7 +2204,7 @@ private struct ForYouService: Sendable {
         } catch AlphaAPIError.unauthorized {
             return .unauthorized
         } catch {
-            return .history([])
+            return known == nil ? .history([]) : .failed
         }
     }
 
@@ -1658,8 +2216,16 @@ private struct ForYouService: Sendable {
                   let id = ForYouReference.optionalID(target.id), let sent = Self.stamp(delivery.sent_at),
                   let title = clean(target.title, limit: 360) ?? (kind == .localActivity ? clean(delivery.title, limit: 360) : nil)
             else { return nil }
+#if NURI_PUBLIC
+            guard kind != .localActivity else { return nil }
+#endif
             return ForYouItem(reference: reference(target, kind: kind, id: id), title: title,
-                             source: clean(target.source_label), seenAt: sent)
+                             image: target.source_status == nil || target.source_status == "available"
+                                ? safeURL(target.image_url) ?? safeURL(target.thumbnail_url) : nil,
+                             source: clean(target.source_label), seenAt: sent, deliveryID: delivery.id,
+                             previewPage: kind == .localActivity && target.event_source_verified == true &&
+                                (target.source_status == nil || target.source_status == "available")
+                                ? officialEventURL(target.source_url) : nil)
         } catch AlphaAPIError.unauthorized {
             throw AlphaAPIError.unauthorized
         } catch {
@@ -1679,7 +2245,12 @@ private struct ForYouService: Sendable {
             let response: ForYouEnvelope = try await AlphaAPI().get(path, token: token)
             card = response.state == "ready" ? response.card : nil
         case .localActivity:
-            card = try await AlphaAPI().get(reference.kind.endpoint + "/" + itemID, token: token)
+#if NURI_PUBLIC
+            return nil
+#else
+            let path = query(reference.kind.endpoint + "/" + itemID, [("locale", language.code)])
+            card = try await AlphaAPI().get(path, token: token)
+#endif
         case .personalized:
             let path = query("/feed/\(itemID)/detail", [
                 ("session_id", reference.sessionID), ("context_created_at", reference.contextDate),
@@ -1695,7 +2266,11 @@ private struct ForYouService: Sendable {
             if let summary: VideoSummary = try? await AlphaAPI().get(query(
                 reference.kind.endpoint + "/" + itemID + "/summary", [("locale", language.code)]
             ), token: token), let synopsis = clean(summary.summary) {
-                result?.sections = [.init(title: language.copy("Key points", "本期重点", "本期重點"), body: synopsis)]
+                if result?.item.summary == nil {
+                    result?.item.summary = synopsis
+                } else if result?.item.summary != synopsis {
+                    result?.sections = [.init(title: nil, body: synopsis)]
+                }
                 result?.item.hasNarration = true
             }
         }
@@ -1727,16 +2302,20 @@ private struct ForYouService: Sendable {
         if let status = card.source_status { result.sourceAvailable = status == "available" }
         if kind == .dailyPost || (kind == .personalized && (result.item.reference.template ?? "U2") == "U2") {
             var indexed = [String: ForYouArticle.Source]()
+            let earlier = Dictionary(result.links.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
             if card.source_index != nil { result.links = [] }
             var seen = Set(result.links.map(\.url))
             for source in card.source_index ?? [] {
                 guard let id = source.source_id, let url = dailyPostURL(source.url) else { continue }
-                let link = ForYouArticle.Source(title: clean(source.title) ?? clean(source.label), url: url,
-                                                publisher: clean(source.publisher), thumbnail: safeURL(source.thumbnail_url))
+                let prior = earlier[url]
+                let preview = safeURL(source.thumbnail_url) ?? safeURL(source.image_url) ?? prior?.thumbnail
+                let link = ForYouArticle.Source(title: clean(source.title) ?? clean(source.label) ?? prior?.title, url: url,
+                                                publisher: clean(source.publisher) ?? prior?.publisher, thumbnail: preview, kind: source.kind)
                 indexed[id] = link
                 if seen.insert(url).inserted { result.links.append(link) }
             }
             let assets = Dictionary((card.assets ?? []).map { ($0.asset_id, $0) }, uniquingKeysWith: { first, _ in first })
+            var captions: [URL: String] = [:]
             // Only attach links to a matching, explicitly bound server block.
             for i in result.sections.indices {
                 let section = result.sections[i]
@@ -1757,16 +2336,59 @@ private struct ForYouService: Sendable {
                 result.sections[i].images = linkedImages.compactMap { asset in
                     guard block.source_ids?.contains(asset.source_id) == true, indexed[asset.source_id] != nil,
                           let url = safeURL(asset.url), seenImages.insert(url).inserted else { return nil }
+                    if let caption = clean(asset.alt, limit: 360) { captions[url] = caption }
                     return url
                 }
             }
+            result.imageCaptions = captions
         }
+        // Use only the validated episode or video, never a secondary citation.
+        if result.sourceAvailable, kind == .dailyVideo || result.item.reference.template == "U3" {
+            let candidate: URL?
+            if kind == .dailyVideo, let id = card.video_id {
+                candidate = verifiedYouTube(card.source_url, id: id)
+            } else if kind == .personalized, result.item.reference.template == "U3",
+                      let m = card.original_media, m.kind == "podcast", m.source_verified == true, clean(m.title) != nil, clean(m.publisher) != nil {
+                candidate = safeURL(m.url)
+            } else { candidate = nil }
+            if let url = candidate {
+                if let primary = card.primary_source_id, !primary.isEmpty {
+                    let matches = (card.source_index ?? []).filter { $0.source_id == primary }
+                    if matches.count == 1, safeURL(matches.first?.url) == url,
+                       card.original_media?.source_id.map({ $0 == primary }) ?? true {
+                        result.originalURL = url
+                    }
+                } else if card.source_index == nil && card.original_media?.source_id == nil {
+                    // Existing authenticated legacy feeds have no indexed source contract.
+                    result.originalURL = url
+                }
+            }
+        }
+        result.mediaSeconds = card.original_media?.duration_seconds?.value ?? card.duration_seconds?.value
+        result.readingMinutes = card.reading_minutes?.value.flatMap { $0 <= 600 ? $0 : nil }
         let locales = kind == .personalized ? [card.preferred_locale, card.locale] : [card.locale]
         result.item.contentLanguage = locales.compactMap { $0 }
             .first { ["en", "zh-CN", "zh-TW"].contains($0) }
         let day = Self.dateOnly(card.day ?? "") ? Self.stamp(card.day.map { $0 + "T00:00:00Z" }) : nil
         result.item.published = Self.stamp(card.push_published_at) ?? day ?? result.item.published
         result.item.hasNarration = result.narrationText != nil
+        if result.sourceAvailable {
+            // Resolve only the originating page. Secondary citations are never substituted for article photos.
+            if kind == .localActivity || kind == .dailyVideo || result.item.reference.template == "U3" {
+                result.item.previewPage = result.links.first?.url
+            } else if let page = safeURL(card.source_url), result.links.contains(where: { $0.url == page }) {
+                result.item.previewPage = page
+            }
+        } else {
+            result.item.image = nil
+            result.item.previewPage = nil
+            result.links = []
+            result.summarySources = []
+            for index in result.sections.indices {
+                result.sections[index].links = []
+                result.sections[index].images = []
+            }
+        }
         return result
     }
 
@@ -1777,6 +2399,7 @@ private struct ForYouService: Sendable {
               !["expired", "withdrawn", "unavailable"].contains(card.resource_status ?? "") else { return nil }
         var ref = context ?? reference(card, kind: kind, id: id)
         if ref.kind == .personalized && ref.template == nil { ref.template = card.template ?? card.push_template }
+        if kind == .personalized, card.original_media?.kind == "podcast", card.recall == nil, ref.template != "U7" { ref.template = "U3" }
         let image = safeURL(card.image_url) ?? safeURL(card.thumbnail_url)
         let source = clean(card.source_label) ?? clean(card.publisher)
         switch kind {
@@ -1793,7 +2416,12 @@ private struct ForYouService: Sendable {
             if let caution = section(card.caution), !takeaways.isEmpty { takeaways.append(caution) }
             let fullSections = sections(card.long_form?.sections)
             guard !links.isEmpty, summary != nil || !takeaways.isEmpty || !fullSections.isEmpty else { return nil }
-            let cover = safeURL(card.source_url) == nil ? nil : socialThumbnail(card.thumbnail_url) ?? socialThumbnail(card.image_url)
+            let cover: URL?
+            if let origin = dailyPostURL(card.source_url), let host = origin.host?.lowercased() {
+                if host == "facebook.com" || host.hasSuffix(".facebook.com") || host == "fb.com" {
+                    cover = socialThumbnail(card.thumbnail_url) ?? socialThumbnail(card.image_url)
+                } else { cover = image }
+            } else { cover = nil }
             return ForYouArticle(item: ForYouItem(reference: ref, title: title, summary: summary, image: cover, source: source,
                                                  published: Self.stamp(card.published_at)),
                                  sections: takeaways.isEmpty ? fullSections : takeaways, links: links)
@@ -1801,11 +2429,17 @@ private struct ForYouService: Sendable {
             guard let title = clean(card.display_title, limit: 360) ?? clean(card.title, limit: 360),
                   let videoID = card.video_id, videoID.range(of: "^[A-Za-z0-9_-]{11}$", options: .regularExpression) != nil,
                   let video = verifiedYouTube(card.source_url, id: videoID) else { return nil }
-            let summary = clean(card.key_points) ?? clean(card.summary)
+            let points = clean(card.key_points)
+            let synopsis = clean(card.summary)
+            let summary = points ?? synopsis
+            var guide: [ForYouArticle.Section] = []
+            if let synopsis, points != nil, synopsis != points {
+                guide = [.init(title: nil, body: synopsis)]
+            }
             return ForYouArticle(item: ForYouItem(reference: ref, title: title, summary: summary,
                 image: URL(string: "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg"), source: clean(card.channel),
                 published: Self.stamp(card.published_at)),
-                links: [.init(title: clean(card.channel), url: video)])
+                sections: guide, links: [.init(title: clean(card.title, limit: 360) ?? title, url: video, publisher: clean(card.channel))])
         case .localActivity:
             return activity(card, reference: ref, image: image, source: source)
         case .personalized:
@@ -1817,7 +2451,7 @@ private struct ForYouService: Sendable {
         guard let title = clean(card.title, limit: 360), card.kind == "dated_event", card.event_source_verified == true,
               let event = officialEventURL(card.source_url), let start = Self.stamp(card.starts_at), let end = Self.stamp(card.ends_at),
               start < end, let venue = clean(card.venue_name), let address = clean(card.address),
-              clean(card.age_label) != nil, clean(card.match_reason) != nil, let description = clean(card.description),
+              clean(card.age_label) != nil, clean(card.match_reason) != nil, let description = clean(card.description, limit: 8_000),
               let startDay = card.start_date, Self.dateOnly(startDay),
               card.end_date.map({ Self.dateOnly($0) && $0 >= startDay }) ?? true,
               clean(card.time_zone) != nil else { return nil }
@@ -1828,14 +2462,25 @@ private struct ForYouService: Sendable {
         date.dateStyle = .medium
         date.timeStyle = .short
         let details = [date.string(from: start), date.string(from: end), tz.identifier, clean(card.cost), clean(card.age_label)].compactMap { $0 }.joined(separator: "\n")
-        let place = card.location.flatMap { location -> PushVenue? in
+        var place = card.location.flatMap { location -> PushVenue? in
             guard location.isMock != true, clean(location.address) == address, clean(location.name) == venue else { return nil }
             return location
         } ?? PushVenue(id: reference.itemID, name: venue, address: address)
+        if clean(place.detail) == nil { place.detail = clean(card.room) }
+        let schedule = (card.schedule ?? []).filter { $0.isValid }
+        let eventInfo = LabEventInfo(start: start, end: end, zone: tz, cost: clean(card.cost),
+                                     age: clean(card.age_label), details: description,
+                                     attendance: clean(card.registration_notes), needsRegistration: card.registration_required,
+                                     cutoff: Self.stamp(card.registration_closes_at), schedule: schedule)
         let links: [ForYouArticle.Source] = [.init(title: source, url: event)] +
             (officialEventURL(card.registration_url).map { [.init(title: language.copy("Registration", "报名", "報名"), url: $0)] } ?? [])
-        return ForYouArticle(item: ForYouItem(reference: reference, title: title, summary: clean(card.summary), image: image, source: source),
-                             sections: [.init(title: nil, body: details), .init(title: nil, body: description)], venue: place, links: links)
+        var item = ForYouItem(reference: reference, title: title, summary: clean(card.summary) ?? String(description.prefix(220)),
+                              image: image, source: source, activityEnd: end, endedByServer: card.event_ended)
+#if !NURI_PUBLIC
+        item.eventSource = .init(id: reference.itemID, description: description, notes: eventInfo.attendance)
+#endif
+        return ForYouArticle(item: item,
+                             sections: [.init(title: nil, body: details), .init(title: nil, body: description)], venue: place, eventInfo: eventInfo, links: links)
     }
 
     private func personalized(_ card: ForYouWireCard, reference: ForYouReference, image: URL?, source: String?) -> ForYouArticle? {
@@ -1849,24 +2494,36 @@ private struct ForYouService: Sendable {
         var details = sections(card.sections)
         if reference.template == "U7" || card.recall != nil {
             guard let recall = card.recall, recall.source_verified == true, recall.review_status == "approved",
+                  recall.isMock != true, recall.is_mock != true,
                   let region = clean(recall.region), let noticeID = clean(recall.official_notice_id),
                   let updated = clean(recall.updated_at),
                   let notice = officialEventURL(recall.notice_url), let risk = clean(recall.risk),
                   let product = clean(recall.product_name), let manufacturer = clean(recall.manufacturer),
-                  let model = clean(recall.model), let status = clean(recall.status),
+                  let model = recall.model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty,
+                  let status = clean(recall.status),
+                  !["withdrawn", "expired", "retracted", "pending", "unavailable", "removed"].contains(status.lowercased()),
                   let batches = recall.batches, !batches.isEmpty,
-                  let steps = recall.action_steps, !steps.isEmpty else { return nil }
+                  batches.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+                  let steps = recall.action_steps, !steps.isEmpty,
+                  steps.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return nil }
+            // Preserve identifiers as strings, including leading zeroes.
+            let recallInfo = LabRecallInfo(region: region, noticeID: noticeID, updated: updated,
+                                           product: product, manufacturer: manufacturer, model: model, status: status,
+                                           batches: batches, steps: steps)
             details = [.init(title: product, body: [region, noticeID, updated, manufacturer, model, status, batches.joined(separator: ", ")].joined(separator: "\n"))] + steps.compactMap { section($0) }
             links = [.init(title: product, url: notice)]
             if let action = officialEventURL(recall.action_url) { links.append(.init(title: language.copy("Recall instructions", "召回处理说明", "召回處理說明"), url: action)) }
-            return ForYouArticle(item: ForYouItem(reference: reference, title: title, summary: risk, image: image, source: source),
-                                 sections: details, links: links)
+            var recallReference = reference
+            recallReference.template = "U7"
+            return ForYouArticle(item: ForYouItem(reference: recallReference, title: title, summary: risk, image: image, source: source),
+                                 sections: details, recallInfo: recallInfo, links: links)
         }
         if reference.template == "U3" || card.original_media?.kind == "podcast" {
-            guard let original = card.original_media, original.kind == "podcast", original.source_verified == true,
-                  let url = safeURL(original.url), let episode = clean(original.title), clean(original.publisher) != nil else { return nil }
-            source = clean(original.publisher)
-            links = [.init(title: episode, url: url)] + links.filter { $0.url != url }
+            if let original = card.original_media, original.kind == "podcast", original.source_verified == true,
+               let url = safeURL(original.url), let episode = clean(original.title), let publisher = clean(original.publisher) {
+                source = publisher
+                links = [.init(title: episode, url: url, publisher: source)] + links.filter { $0.url != url }
+            } else { links = [] }
         }
         if details.isEmpty {
             if card.is_dynamic_research_card != true, let body = clean(card.body, limit: 24_000), body != summary {
@@ -1890,6 +2547,7 @@ private struct ForYouService: Sendable {
         (values ?? []).prefix(50).compactMap { value in
             var piece = section(value.body ?? value.text, title: value.title)
             piece?.blockID = value.push_block_id
+            piece?.citationCaption = clean(value.citation_caption, limit: 360)
             return piece
         }
     }
@@ -1905,7 +2563,7 @@ private struct ForYouService: Sendable {
         let verified = (values ?? []).prefix(25).compactMap { item -> ForYouArticle.Source? in
             guard let url = validate(item.url), seen.insert(url).inserted else { return nil }
             return .init(title: clean(item.title) ?? clean(item.label), url: url,
-                         publisher: clean(item.publisher), thumbnail: safeURL(item.thumbnail_url))
+                         publisher: clean(item.publisher), thumbnail: safeURL(item.thumbnail_url) ?? safeURL(item.image_url), kind: item.kind)
         }
         if verified.isEmpty, let url = validate(fallback) { return [.init(title: title, url: url)] }
         return verified
@@ -2016,6 +2674,7 @@ private struct ForYouDeliveryList: Decodable {
 }
 
 private struct ForYouWireSection: Decodable, Sendable {
+    let citation_caption: String?
     let push_block_id: String?
     let title: String?
     let body: String?
@@ -2023,13 +2682,26 @@ private struct ForYouWireSection: Decodable, Sendable {
 }
 
 private struct ForYouWireSource: Decodable, Sendable {
+    let kind: String?
     let source_id: String?
     let publisher: String?
     let thumbnail_url: String?
+    let image_url: String?
     let url: String?
     let title: String?
     let label: String?
     let chinese_guide: String?
+}
+
+// Optional timing hints may arrive as seconds, fractional seconds or decimal strings.
+private struct PushTimeHint: Decodable, Sendable {
+    let value: Int?
+    init(from decoder: Decoder) throws {
+        let box = try decoder.singleValueContainer()
+        let number = (try? box.decode(Double.self)) ?? (try? box.decode(String.self)).flatMap(Double.init)
+        if let number, number.isFinite, number >= 1, number <= 86400 { value = Int(number) }
+        else { value = nil }
+    }
 }
 
 private struct ForYouWireCard: Decodable, Sendable {
@@ -2038,6 +2710,8 @@ private struct ForYouWireCard: Decodable, Sendable {
     }
     struct Recall: Decodable, Sendable {
         let source_verified: Bool?
+        let isMock: Bool?
+        let is_mock: Bool?
         let official_notice_id, region, updated_at, review_status: String?
         let notice_url: String?
         let action_url: String?
@@ -2050,6 +2724,8 @@ private struct ForYouWireCard: Decodable, Sendable {
         let action_steps: [String]?
     }
     struct OriginalMedia: Decodable, Sendable {
+        let source_id: String?
+        let duration_seconds: PushTimeHint?
         let kind: String?
         let source_verified: Bool?
         let url: String?
@@ -2062,6 +2738,7 @@ private struct ForYouWireCard: Decodable, Sendable {
     let title: String?
     let headline: String?
     let display_title: String?
+    let reading_minutes: PushTimeHint?
     let delivery_title: String?
     let summary: String?
     let source_label: String?
@@ -2104,6 +2781,7 @@ private struct ForYouWireCard: Decodable, Sendable {
         let url: String?
         let title: String?
     }
+    let primary_source_id: String?
     let source_index: [ForYouWireSource]?
     let blocks: [Block]?
     let citations: [Citation]?
@@ -2112,6 +2790,7 @@ private struct ForYouWireCard: Decodable, Sendable {
     let event_source_verified: Bool?
     let starts_at: String?
     let ends_at: String?
+    let event_ended: Bool?
     let start_date: String?
     let end_date: String?
     let venue_name: String?
@@ -2122,6 +2801,11 @@ private struct ForYouWireCard: Decodable, Sendable {
     let description: String?
     let cost: String?
     let registration_url: String?
+    let registration_required: Bool?
+    let registration_notes: String?
+    let registration_closes_at: String?
+    let room: String?
+    let schedule: [LabEventInfo.Step]?
     let resource_status: String?
     let research_status: String?
     let body: String?
@@ -2132,6 +2816,7 @@ private struct ForYouWireCard: Decodable, Sendable {
     let long_form: LongForm?
     let recall: Recall?
     let original_media: OriginalMedia?
+    let duration_seconds: PushTimeHint?
     struct Asset: Decodable, Sendable {
         let asset_id, url, source_id, alt: String
     }
@@ -2144,313 +2829,1259 @@ private struct ForYouWireCard: Decodable, Sendable {
     let caution: String?
 }
 
+private struct LabEventInfo: Sendable {
+    struct Step: Decodable, Sendable {
+        let time: String
+        let title: String
+        var isValid: Bool {
+            time.range(of: #"^(?:[01]\d|2[0-3]):[0-5]\d$"#, options: .regularExpression) != nil &&
+            !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    let start, end: Date
+    let zone: TimeZone
+    let cost, age: String?
+    var details: String
+    var attendance: String?
+    let needsRegistration: Bool?
+    let cutoff: Date?
+    let schedule: [Step]
+
+    func label(_ date: Date, _ format: String, _ language: ForYouLanguage) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: language.code)
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = zone
+        formatter.dateFormat = format
+        return formatter.string(from: date)
+    }
+
+    var sameDay: Bool {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        return calendar.isDate(start, inSameDayAs: end)
+    }
+
+    func timeRange(_ language: ForYouLanguage) -> String {
+        label(start, "HH:mm", language) + "–" + label(end, sameDay ? "HH:mm" : "yyyy.MM.dd HH:mm", language)
+    }
+
+    func timeline(_ language: ForYouLanguage) -> [Step] {
+        if !schedule.isEmpty { return schedule }
+        return [
+            Step(time: label(start, "HH:mm", language), title: language.copy("Starts", "活动开始", "活動開始")),
+            Step(time: label(end, "HH:mm", language), title: [language.copy("Ends", "活动结束", "活動結束"),
+                                                              sameDay ? nil : label(end, "yyyy.MM.dd", language)].compactMap { $0 }.joined(separator: " · "))
+        ]
+    }
+
+    var registrationOpen: Bool { Date.now < min(cutoff ?? start, start) }
+}
+
+private struct LabRecallInfo: Sendable {
+    let region, noticeID, updated, product, manufacturer, model, status: String
+    let batches, steps: [String]
+
+    // Never infer safety from a mismatch. Compare full codes, not prefixes or numeric values.
+    func matches(_ enteredModel: String, _ enteredBatch: String) -> Bool {
+        func normalized(_ code: String) -> String {
+            code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        }
+        let productCode = normalized(enteredModel)
+        let batchCode = normalized(enteredBatch)
+        return !productCode.isEmpty && !batchCode.isEmpty && normalized(model) == productCode
+            && batches.contains { normalized($0) == batchCode }
+    }
+}
+
+private enum LabResourceStyle {
+    static let paper = Color(red: 0.988, green: 0.961, blue: 0.910)
+    static let warning = Color(red: 0.651, green: 0.200, blue: 0.169)
+    static let ink = Color(red: 0.220, green: 0.180, blue: 0.220)
+    static let secondary = Color(red: 0.478, green: 0.431, blue: 0.459)
+}
+
+private struct LabResourceContent: View {
+    let article: ForYouArticle
+    let language: ForYouLanguage
+    let showSources: ([ForYouArticle.Source]) -> Void
+    let openSource: (URL) -> Void
+    let showGallery: ([URL], String) -> Void
+    @State private var presenting = false
+
+    private var actionURL: URL? {
+        guard article.sourceAvailable else { return nil }
+        return article.links.dropFirst().first?.url ?? article.links.first?.url
+    }
+    private var c: (String, String, String) -> String { language.copy }
+
+    var body: some View {
+        VStack(spacing: 16) {
+            if let event = article.eventInfo { eventCards(event) }
+            else if let recall = article.recallInfo { recallCards(recall) }
+            else { Text(c("Details unavailable", "详情暂不可用", "詳情暫不可用")).modifier(CardSurface()) }
+        }
+        .sheet(isPresented: $presenting) {
+            NavigationView {
+                ScrollView {
+                    if let event = article.eventInfo {
+                        booking(event)
+                    } else if let recall = article.recallInfo {
+                        LabRecallCheck(recall: recall, language: language, action: actionURL, openSource: openSource)
+                    }
+                }
+                .background(NuriBackground()).foregroundColor(NuriTheme.ink)
+                .navigationTitle(article.eventInfo != nil ? c("Event registration", "活动预约", "活動預約") :
+                                    c("Recall registration", "召回登记", "召回登記"))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button(c("Close", "关闭", "關閉")) { presenting = false }
+                            .font(NuriTheme.font(14)).frame(minHeight: NuriMetrics.hitSize)
+                    }
+                }
+            }.navigationViewStyle(.stack).tint(NuriTheme.accent)
+        }
+    }
+
+    @State private var poster: UIImage?
+    @State private var zoomPoster = false
+
+    private func artwork(radius: CGFloat) -> some View {
+        Button { zoomPoster = poster != nil } label: {
+            PushArtwork(primary: article.item.image, page: article.item.previewPage, purpose: article.item.artworkPurpose,
+                        onImage: { poster = $0 })
+                .saturation(article.item.hasEnded() ? 0 : 1)
+                .clipShape(RoundedRectangle(cornerRadius: radius)).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(poster == nil)
+        .accessibilityLabel(c("View image", "查看配图", "查看配圖"))
+        .accessibilityIdentifier("push-poster")
+        .fullScreenCover(isPresented: $zoomPoster) {
+            VStack(spacing: 0) {
+                HStack {
+                    Spacer()
+                    Button { zoomPoster = false } label: {
+                        Text(c("Close", "关闭", "關閉")).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityIdentifier("closePoster")
+                }.padding(.horizontal, 16)
+                if let poster {
+                    Image(uiImage: poster).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .saturation(article.item.hasEnded() ? 0 : 1)
+                }
+            }.background(NuriBackground()).foregroundColor(NuriTheme.ink)
+                .accessibilityAction(.escape) { zoomPoster = false }
+        }
+    }
+
+    private func eventCards(_ event: LabEventInfo) -> some View {
+        VStack(spacing: 20) {
+            LabTicketCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    if article.item.hasEnded() {
+                        Text(language.activityEnded)
+                            .font(NuriTheme.font(16, bold: true)).foregroundColor(ForYouColor.accent)
+                            .accessibilityAddTraits(.isHeader)
+                            .accessibilityIdentifier("activity-ended")
+                    }
+                    artwork(radius: 20).aspectRatio(338.0 / 259, contentMode: .fit)
+                    HStack(alignment: .center) {
+                        Text(event.label(event.start, "MM.dd", language)).font(NuriTheme.font(48, bold: true)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+                        Spacer()
+                        Text(event.label(event.start, "yyyy · EEE", language) + "\n" + event.timeRange(language))
+                            .font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing).foregroundColor(NuriTheme.secondary)
+                            .frame(maxWidth: 150, alignment: .leading)
+                    }.padding(.vertical, -9)
+                    Text(article.item.title).font(NuriTheme.font(32, bold: true, serif: true)).foregroundColor(NuriTheme.title)
+                        .lineSpacing(0)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text([article.venue?.name, event.age].compactMap { $0 }.joined(separator: "\n"))
+                        .font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing).foregroundColor(NuriTheme.secondary)
+                }
+            } lower: {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        if let cost = event.cost { Text(cost).font(NuriTheme.font(30)).foregroundColor(NuriTheme.title) }
+                        Spacer(minLength: 0)
+                        if !article.item.hasEnded(), let required = event.needsRegistration {
+                            Text(required ? c("Registration required", "需提前报名", "需提前報名") :
+                                            c("No registration required", "无需报名", "無需報名"))
+                                .font(NuriTheme.font(12)).lineSpacing(NuriMetrics.bodyLineSpacing).foregroundColor(NuriTheme.secondary)
+                        }
+                    }
+                    if actionURL != nil {
+                        if !article.item.hasEnded() && event.needsRegistration != false && event.registrationOpen && article.links.count > 1 {
+                            LabResourceButton(title: c("Register", "预约参加", "預約參加")) { presenting = true }
+                        } else if let source = article.links.first {
+                            LabResourceButton(title: c("View organizer details", "查看主办方详情", "查看主辦方詳情")) { openSource(source.url) }
+                        }
+                    }
+                    if !article.item.hasEnded(), let cutoff = event.cutoff {
+                        Text(c("Registration closes ", "报名截止 ", "報名截止 ") + event.label(cutoff, "yyyy.MM.dd HH:mm z", language))
+                            .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+                    }
+                }
+            }
+            LabTicketCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    heading(c("Schedule", "活动安排", "活動安排"))
+                    LabEventScheduleTimeline(steps: event.timeline(language))
+                    Text(event.details).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    if let venue = article.venue {
+                        heading(c("Location", "地点", "地點"))
+                        PushMapCard(venue: venue, language: language.code).id(venue.id)
+                    }
+                    if let attendance = event.attendance {
+                        heading(c("Before you go", "参加须知", "參加須知"))
+                        Text(attendance).textSelection(.enabled)
+                    }
+                }
+                .font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing).foregroundColor(LabResourceStyle.ink)
+            } lower: {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let source = article.item.source {
+                        Text(c("Source  ", "来源  ", "來源  ") + source)
+                            .font(NuriTheme.font(12)).lineSpacing(NuriMetrics.bodyLineSpacing).foregroundColor(NuriTheme.secondary)
+                    }
+                    sourceLink(c("Event page", "活动原文", "活動原文"))
+                }
+            }
+        }
+    }
+
+    private func booking(_ event: LabEventInfo) -> some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Text(article.item.title.replacingOccurrences(of: "\n", with: c(" ", "", "")))
+                .font(NuriTheme.font(24, bold: true, serif: true))
+            Text(event.label(event.start, "yyyy.MM.dd · ", language) + event.timeRange(language) + " · " +
+                 event.zone.identifier + "\n" + (article.venue?.name ?? ""))
+                .font(NuriTheme.font(16)).lineSpacing(NuriMetrics.bodyLineSpacing)
+            Text(c("Plan here, then book on the organizer’s website. Nuri sends no details and reserves no places.",
+                   "仅做计划 · 名额与预约以主办方为准",
+                   "僅做計畫 · 名額與預約以主辦方為準"))
+                .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+            LabEventPlan(event: event, language: language, action: actionURL, openSource: openSource)
+        }.padding(20)
+    }
+
+    private func recallCards(_ recall: LabRecallInfo) -> some View {
+        VStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text(recall.status).font(NuriTheme.font(12)).foregroundColor(LabResourceStyle.warning)
+                        .padding(.horizontal, 14).padding(.vertical, 6)
+                        .frame(minWidth: 112, minHeight: 28, alignment: .leading)
+                        .background(LabResourceStyle.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                    Spacer()
+                    Text(recall.updated).font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+                }
+                Text(article.item.title).font(NuriTheme.font(28, bold: true)).fixedSize(horizontal: false, vertical: true)
+                if let risk = article.item.summary {
+                    Text(risk).font(NuriTheme.font(16)).lineSpacing(NuriMetrics.bodyLineSpacing).textSelection(.enabled)
+                }
+                HStack(spacing: 16) {
+                    artwork(radius: 12).frame(width: 106, height: 106)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(recall.manufacturer).font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+                        Text(recall.product).font(NuriTheme.font(18, bold: true))
+                        Text(recall.region).font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing).foregroundColor(NuriTheme.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }.modifier(CardSurface(radius: 24))
+            VStack(alignment: .leading, spacing: 12) {
+                sectionTitle(c("Check your product", "核对你的产品", "核對你的產品"))
+                identityRow(c("Model", "产品型号", "產品型號"), value: recall.model)
+                identityRow(c("Batches", "召回批次", "召回批次"), value: recall.batches.joined(separator: "\n"))
+                identityRow(c("Region", "适用地区", "適用地區"), value: recall.region)
+                LabResourceButton(title: c("Check model and batch", "核对型号和批次", "核對型號與批次"),
+                                  color: LabResourceStyle.warning) { presenting = true }
+                    .disabled(!article.sourceAvailable)
+            }.modifier(CardSurface(radius: 24))
+            VStack(alignment: .leading, spacing: 16) {
+                sectionTitle(c("Next steps", "接下来怎么做", "接下來怎麼做"))
+                ForEach(Array(recall.steps.enumerated()), id: \.offset) { index, step in
+                    HStack(alignment: .top, spacing: 14) {
+                        Text(String(format: "%02d", index + 1)).font(NuriTheme.font(18))
+                            .foregroundColor(LabResourceStyle.warning).frame(width: 28)
+                        Text(step).font(NuriTheme.font(16)).lineSpacing(NuriMetrics.bodyLineSpacing)
+                            .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                    }
+                }
+            }.modifier(CardSurface(radius: 24))
+            VStack(alignment: .leading, spacing: 12) {
+                sectionTitle(c("Latest notice", "最新进展", "最新進展"))
+                Text(recall.updated + "   " + recall.status).font(NuriTheme.font(16, bold: true)).lineSpacing(NuriMetrics.bodyLineSpacing)
+                Text(c("Notice ID  ", "通知编号  ", "通知編號  ") + recall.noticeID).font(NuriTheme.font(12))
+                    .lineSpacing(NuriMetrics.bodyLineSpacing).foregroundColor(NuriTheme.secondary).textSelection(.enabled)
+                sourceLink(c("Official notice", "召回原文", "召回原文"))
+            }.modifier(CardSurface(radius: 24))
+        }
+    }
+
+    private func heading(_ text: String) -> some View {
+        Text(text).font(NuriTheme.font(24, bold: true, serif: true))
+            .frame(minHeight: 32, alignment: .leading).accessibilityAddTraits(.isHeader)
+    }
+
+    private func sectionTitle(_ title: String) -> some View { Text(title).font(NuriTheme.font(20, bold: true)) }
+
+    private func identityRow(_ title: String, value: String) -> some View {
+        HStack(alignment: .top, spacing: 16) {
+            Text(title).font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing)
+                .foregroundColor(NuriTheme.secondary).frame(width: 72, alignment: .leading)
+            Text(value).font(NuriTheme.font(18, bold: true)).lineSpacing(NuriMetrics.captionLineSpacing)
+                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder private func sourceLink(_ title: String) -> some View {
+        if let source = article.links.first, article.sourceAvailable {
+            HStack(spacing: 8) {
+                CitationPill(count: 1, primary: source.thumbnail, page: source.url) { showSources([source]) }
+                Button(title) { showSources([source]) }.font(NuriTheme.font(12)).frame(minHeight: NuriMetrics.hitSize)
+            }.foregroundColor(NuriTheme.secondary).buttonStyle(StableButtonStyle())
+        }
+    }
+}
+
+// Booking plans exist only for the lifetime of the presentation. Cost is free-form
+// in the current feed. Accept a single, explicit per-group price and ISO currency
+// only; neither the venue's country nor a currency symbol identifies a unit price.
+private struct LabEventPlan: View {
+    let event: LabEventInfo
+    let language: ForYouLanguage
+    let action: URL?
+    let openSource: (URL) -> Void
+
+    @State private var groups = 1
+    @State private var acknowledged = false
+    @State private var expired = false
+    private var c: (String, String, String) -> String { language.copy }
+
+    static func estimate(_ cost: String, groups: Int) -> String? {
+        guard groups > 0, cost.count < 64 else { return nil }
+        let unit = cost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let price: String
+        if unit.hasPrefix("每组") || unit.hasPrefix("每組") {
+            price = String(unit.dropFirst(2))
+        } else if let suffix = ["/组", "/組", "/group", " per group"].first(where: { unit.hasSuffix($0) }) {
+            price = String(unit.dropLast(suffix.count))
+        } else { return nil }
+        let fields = price.split(separator: " ")
+        guard fields.count == 2 else { return nil }
+        let code = String(fields[0])
+        let digits = String(fields[1])
+        guard NSLocale.commonISOCurrencyCodes.contains(code),
+              digits.range(of: #"^[0-9]{1,9}(?:\.[0-9]{1,2})?$"#, options: .regularExpression) != nil,
+              let amount = Decimal(string: digits, locale: Locale(identifier: "en_US_POSIX")) else { return nil }
+        return code + " " + NSDecimalNumber(decimal: amount * Decimal(groups)).stringValue
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Stepper(value: $groups, in: 1...Int.max) {
+                Text(c(groups == 1 ? "1 group" : "\(groups) groups", "计划参加 \(groups) 组", "計畫參加 \(groups) 組"))
+                    .font(NuriTheme.font(16)).lineSpacing(NuriMetrics.bodyLineSpacing)
+            }.accessibilityIdentifier("eventGroupCount")
+            if let age = event.age { Text(age).font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary) }
+            if let cost = event.cost {
+                let total = Self.estimate(cost, groups: groups)
+                if total != nil { Text(cost).font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary) }
+                HStack(alignment: .firstTextBaseline) {
+                    Text(total == nil ? c("Cost", "费用", "費用") : c("Estimated total", "预计合计", "預計合計"))
+                    Spacer()
+                    Text(total ?? cost).bold().monospacedDigit().multilineTextAlignment(.trailing)
+                }.font(NuriTheme.font(20))
+            }
+            Text(event.attendance ?? c("Check the group size, availability and final cost with the organizer.",
+                                       "每组人数、名额和实际费用，请向主办方确认。",
+                                       "每組人數、名額和實際費用，請向主辦方確認。"))
+                .font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing).foregroundColor(NuriTheme.secondary)
+            Toggle(c("I’ve read the participation notes", "我已阅读参加须知", "我已閱讀參加須知"), isOn: $acknowledged)
+                .font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing)
+                .accessibilityIdentifier("eventNotesRead")
+            if let action, event.registrationOpen && !expired {
+                LabResourceButton(title: c("Open registration", "前往主办方预约", "前往主辦方預約")) {
+                    if event.registrationOpen { openSource(action) } else { expired = true }
+                }.disabled(!acknowledged).accessibilityIdentifier("confirmEventBooking")
+            } else {
+                Text(c("Registration is unavailable.", "当前无法预约。", "目前無法預約。"))
+                    .font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary)
+            }
+        }.modifier(CardSurface())
+    }
+}
+
+private struct LabRecallCheck: View {
+    let recall: LabRecallInfo
+    let language: ForYouLanguage
+    let action: URL?
+    let openSource: (URL) -> Void
+
+    @State private var model = ""
+    @State private var batch = ""
+    @State private var checked = false
+    @FocusState private var editing: Bool
+
+    private var c: (String, String, String) -> String { language.copy }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Text(recall.product).font(NuriTheme.font(24, bold: true))
+            Text(c("The issuer handles registration. Your entries stay on this device.",
+                   "型号和批次仅在本机核对。请在官方页面办理登记。", "型號和批次僅在本機核對。請在官方頁面辦理登記。"))
+                .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+            VStack(alignment: .leading, spacing: 12) {
+                Text(c("Check model and batch", "核对型号和批次", "核對型號與批次")).font(NuriTheme.font(20, bold: true))
+                Text(c("Region  ", "适用地区  ", "適用地區  ") + recall.region)
+                    .font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing)
+                input(c("Model", "产品型号", "產品型號"), value: $model)
+                input(c("Batch", "生产批次", "生產批次"), value: $batch)
+                LabResourceButton(title: c("Check model and batch", "核对型号和批次", "核對型號與批次"),
+                                  color: LabResourceStyle.warning) { editing = false; checked = true }
+                    .disabled(model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                              batch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("checkRecallBatch")
+                if checked {
+                    Text(recall.matches(model, batch)
+                         ? c("The model and batch match. Check the region and full official notice.",
+                             "型号和批次匹配，请核对适用地区和完整官方通知。", "型號和批次匹配，請核對適用地區和完整官方通知。")
+                         : c("These codes do not match. Recheck the label. This does not establish that the product is safe.",
+                             "未匹配本通知列出的型号与批次。请再次核对标签，不能据此判断产品是否安全。",
+                             "未匹配本通知列出的型號與批次。請再次核對標籤，不能據此判斷產品是否安全。"))
+                        .font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing).foregroundColor(LabResourceStyle.warning)
+                }
+            }.modifier(CardSurface())
+            if checked && recall.matches(model, batch) {
+                LabRecallMaterials(language: language, action: action, openSource: openSource) {
+                    editing = false
+                    checked = false
+                    model = ""
+                    batch = ""
+                }
+            }
+        }.padding(20).toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button(c("Done", "完成", "完成")) { editing = false }
+            }
+        }
+    }
+
+    private func input(_ title: String, value: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing).foregroundColor(NuriTheme.secondary)
+            TextField(title, text: value).font(NuriTheme.font(18)).textInputAutocapitalization(.characters).disableAutocorrection(true)
+                .padding(12).frame(minHeight: 48).background(.white.opacity(0.8), in: RoundedRectangle(cornerRadius: 12))
+                .focused($editing).onChange(of: value.wrappedValue) { _ in checked = false }
+        }
+    }
+}
+
+// Only this matched, on-screen form owns the thumbnails. Leaving the form,
+// changing the checked codes or clearing it discards its local state.
+private struct LabRecallMaterials: View {
+    private enum Photo: String, Identifiable {
+        case product, label
+        var id: String { rawValue }
+    }
+    let language: ForYouLanguage
+    let action: URL?
+    let openSource: (URL) -> Void
+    let clearForm: () -> Void
+
+    @State private var picker: Photo?
+    @State private var previews = [Photo: UIImage]()
+    @State private var stoppedUsing = false
+    @State private var loading: Progress?
+    @State private var requestID: UUID?
+    @State private var photoError = false
+    private var c: (String, String, String) -> String { language.copy }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(c("Registration materials", "登记资料", "登記資料")).font(NuriTheme.font(20, bold: true))
+            Text(c("Optional previews only. Nuri won’t upload or save photos. Enter your details on the official site.",
+                   "照片仅供本次预览，可不选。Nuri 不上传、不保存，请在官方页面办理登记。",
+                   "照片僅供本次預覽，可不選。Nuri 不上傳、不儲存，請在官方頁面辦理登記。"))
+                .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+            photo(.product, c("Product", "产品全貌", "產品全貌"))
+            photo(.label, c("Model and batch label", "型号与批次标签", "型號與批次標籤"))
+            if loading != nil { ProgressView() }
+            if photoError {
+                Text(c("Couldn’t load this photo. Choose another one.", "无法读取，请换一张照片。", "無法讀取，請換一張照片。"))
+                    .font(NuriTheme.font(14)).foregroundColor(LabResourceStyle.warning)
+            }
+            Toggle(c("I’ve stopped using this product and put it out of children’s reach.",
+                     "已停止使用，并将产品放到儿童无法接触处", "已停止使用，並將產品放到兒童無法接觸處"), isOn: $stoppedUsing)
+                .font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing)
+            if let action {
+                LabResourceButton(title: c("Open official instructions", "前往官方页面办理", "前往官方頁面辦理"),
+                                  color: LabResourceStyle.warning) { openSource(action) }
+                    .accessibilityIdentifier("submitRecall")
+            }
+            Button(c("Clear form and previews", "清空资料和预览", "清空資料和預覽")) {
+                discardPreviews()
+                clearForm()
+            }.font(NuriTheme.font(14)).frame(maxWidth: .infinity, minHeight: NuriMetrics.hitSize)
+                .accessibilityIdentifier("clearRecallMaterials")
+        }
+        .modifier(CardSurface())
+        .sheet(item: $picker) { slot in
+            LabRecallPicker { provider in
+                picker = nil
+                if let provider { load(provider, into: slot) }
+            }
+        }
+        .onDisappear { if picker == nil { discardPreviews() } }
+    }
+
+    private func photo(_ slot: Photo, _ label: String) -> some View {
+        Button { picker = slot } label: {
+            HStack(spacing: 12) {
+                if let image = previews[slot] {
+                    Image(uiImage: image).resizable().scaledToFill().frame(width: 64, height: 64)
+                        .clipShape(RoundedRectangle(cornerRadius: 12)).accessibilityHidden(true)
+                } else {
+                    MediaPlaceholder(cornerRadius: 12).frame(width: 64, height: 64).accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(label).font(NuriTheme.font(16)).lineSpacing(NuriMetrics.bodyLineSpacing)
+                    Text(previews[slot] == nil ? c("Add photo", "添加照片", "新增照片") : c("Replace photo", "更换照片", "更換照片"))
+                        .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+                }
+                Spacer()
+                NuriIcon(name: "plus", size: 16)
+            }.frame(minHeight: 72).contentShape(Rectangle())
+        }.buttonStyle(StableButtonStyle()).disabled(loading != nil)
+            .accessibilityIdentifier("recallPhoto-" + slot.rawValue)
+    }
+
+    private func discardPreviews() {
+        requestID = nil
+        loading?.cancel()
+        loading = nil
+        previews.removeAll()
+        stoppedUsing = false
+        photoError = false
+    }
+
+    private func load(_ provider: NSItemProvider, into slot: Photo) {
+        let id = UUID()
+        requestID = id
+        photoError = false
+        loading = provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+            let thumbnail = data.flatMap(LabRecallPicker.thumbnail)
+            DispatchQueue.main.async {
+                guard requestID == id else { return }
+                requestID = nil
+                loading = nil
+                if let thumbnail { previews[slot] = UIImage(cgImage: thumbnail) }
+                else { photoError = true }
+            }
+        }
+    }
+}
+
+private struct LabRecallPicker: UIViewControllerRepresentable {
+    let selected: (NSItemProvider?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(selected) }
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var configuration = PHPickerConfiguration()
+        configuration.selectionLimit = 1
+        configuration.filter = .images
+        let controller = PHPickerViewController(configuration: configuration)
+        controller.delegate = context.coordinator
+        return controller
+    }
+    func updateUIViewController(_ controller: PHPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let selected: (NSItemProvider?) -> Void
+        init(_ selected: @escaping (NSItemProvider?) -> Void) { self.selected = selected }
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            selected(results.first?.itemProvider)
+        }
+    }
+
+    nonisolated static func thumbnail(_ data: Data) -> CGImage? {
+        guard data.count <= 32 * 1024 * 1024,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 320
+        ] as CFDictionary)
+    }
+}
+
+private struct LabEventTimelineBounds: PreferenceKey {
+    static var defaultValue: [Int: Anchor<CGRect>] = [:]
+    static func reduce(value: inout [Int: Anchor<CGRect>], nextValue: () -> [Int: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// These are loose bundle files, not asset-catalog names. Resolve the full filename
+/// so a 2x simulator also loads our 3x exports. Cache decoding across scroll updates.
+private enum LabEventArtwork {
+    static let timelineDot = load("u6-timeline-dot", fallback: "circle.fill")
+    static let timelineRail = load("u6-timeline-rail", fallback: "line.diagonal")
+
+    private static func load(_ name: String, fallback: String) -> UIImage {
+        if let url = Bundle.main.url(forResource: name + "@3x", withExtension: "png"),
+           let data = try? Data(contentsOf: url),
+           let image = UIImage(data: data, scale: 3) {
+            return image.withRenderingMode(.alwaysOriginal)
+        }
+        // Keep a visible indicator if a future build accidentally omits an asset.
+        NSLog("Nuri U6: unable to decode bundled asset %@ at 3x", name)
+        return UIImage(systemName: fallback) ?? UIImage()
+    }
+}
+
+private struct LabEventScheduleTimeline: View {
+    let steps: [LabEventInfo.Step]
+    @ScaledMetric(relativeTo: .body) private var timeWidth = 48.0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(steps.enumerated()), id: \.offset) { index, item in
+                HStack(alignment: .center, spacing: 12) {
+                    Text(item.time).monospacedDigit().foregroundColor(LabResourceStyle.secondary)
+                        .frame(width: timeWidth, alignment: .leading)
+                    Text(item.title).fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(minHeight: 44)
+                .anchorPreference(key: LabEventTimelineBounds.self, value: .bounds) { [index: $0] }
+                .overlay(alignment: .leading) {
+                    Image(uiImage: LabEventArtwork.timelineDot).resizable().frame(width: 12, height: 12)
+                        .offset(x: -26).accessibilityHidden(true)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(.leading, 32).padding(.top, 8)
+        .backgroundPreferenceValue(LabEventTimelineBounds.self) { bounds in
+            GeometryReader { geometry in
+                if let last = bounds[steps.count - 1] {
+                    // Extend the Figma rail to the final node when Dynamic Type wraps a row.
+                    Image(uiImage: LabEventArtwork.timelineRail).resizable()
+                        .frame(width: 13, height: geometry[last].midY + 1)
+                        .offset(x: -0.5, y: -0.5).accessibilityHidden(true)
+                }
+            }
+        }
+        .accessibilityIdentifier("u6.schedule")
+    }
+}
+
+/// Both the upper ticket and the detail ticket use the same transparent side notches.
+private struct LabTicketCard<Upper: View, Lower: View>: View {
+    let upper: Upper
+    let lower: Lower
+    init(@ViewBuilder upper: () -> Upper, @ViewBuilder lower: () -> Lower) { self.upper = upper(); self.lower = lower() }
+    var body: some View {
+        VStack(spacing: 0) {
+            upper.padding([.horizontal, .top], 20).padding(.bottom, 12).frame(maxWidth: .infinity, alignment: .leading).background(LabResourceStyle.paper)
+            LabTicketTear().fill(LabResourceStyle.paper).frame(height: 32)
+                .overlay {
+                    GeometryReader { g in
+                        Path { p in p.move(to: CGPoint(x: 28, y: 16)); p.addLine(to: CGPoint(x: g.size.width - 28, y: 16)) }
+                            .stroke(NuriTheme.secondary.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [5, 6]))
+                    }
+                }.accessibilityHidden(true)
+            lower.padding([.horizontal, .bottom], 20).padding(.top, 12).frame(maxWidth: .infinity, alignment: .leading).background(LabResourceStyle.paper)
+        }.clipShape(RoundedRectangle(cornerRadius: 24)).shadow(color: NuriTheme.ink.opacity(0.06), radius: 10, y: 3)
+    }
+}
+
+private struct LabTicketTear: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path { p in
+            p.move(to: .zero); p.addLine(to: CGPoint(x: rect.maxX, y: 0))
+            p.addLine(to: CGPoint(x: rect.maxX - 16, y: rect.midY)); p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+            p.addLine(to: CGPoint(x: 0, y: rect.maxY)); p.addLine(to: CGPoint(x: 16, y: rect.midY)); p.closeSubpath()
+        }
+    }
+}
+
+private struct LabResourceButton: View {
+    @Environment(\.isEnabled) private var enabled
+    let title: String
+    var color: Color = NuriTheme.accent
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Text(title).font(NuriTheme.font(16)).lineSpacing(NuriMetrics.bodyLineSpacing).foregroundColor(.white).multilineTextAlignment(.center)
+                .padding(.horizontal, 16).padding(.vertical, 12).frame(maxWidth: .infinity, minHeight: NuriMetrics.primaryButtonHeight)
+                .background(color.opacity(enabled ? 1 : 0.35), in: RoundedRectangle(cornerRadius: NuriMetrics.primaryButtonRadius))
+        }.buttonStyle(StableButtonStyle())
+    }
+}
+
+private enum ForYouRepeatMode {
+    case once, playlist, single
+
+    var symbol: String {
+        switch self {
+        case .once: return "arrow.right.to.line"
+        case .playlist: return "repeat"
+        case .single: return "repeat.1"
+        }
+    }
+
+    func cycled(inAlbum: Bool) -> Self {
+        switch self {
+        case .once: return .playlist
+        case .playlist: return .single
+        case .single: return inAlbum ? .playlist : .once
+        }
+    }
+
+    enum Selection: Equatable { case keep, wait(String), close }
+
+    static func afterEdit(current: String, trackIDs: [String]) -> Selection {
+        guard let first = trackIDs.first else { return .close }
+        return trackIDs.contains(current) ? .keep : .wait(first)
+    }
+
+    func nextIndex(after index: Int, count: Int) -> Int? {
+        guard (0..<count).contains(index) else { return nil }
+        switch self {
+        case .single: return index
+        case .playlist: return (index + 1) % count
+        case .once: return index + 1 < count ? index + 1 : nil
+        }
+    }
+}
+
+#if !NURI_PUBLIC
+// One short-lived part, held only by this presentation. Revalidate the freshly
+// fetched content, locale and voice before handing it to the audio assembler.
+private struct ForYouNarrationLead {
+    let id: String
+    let voice: AlphaVoice
+    let locale: String
+    let digest: SHA256.Digest
+    let part: AlphaNarrationPart
+    let obtained: Date
+
+    func matches(_ target: ForYouItem, text: String, locale: String, voice: AlphaVoice) -> Bool {
+        id == target.id && self.voice == voice && self.locale == locale &&
+            (0..<300).contains(Date().timeIntervalSince(obtained)) && digest == SHA256.hash(data: Data(text.utf8))
+    }
+}
+#endif
+
 private struct ForYouNarrationPlayer: View {
     let initial: ForYouArticle
     let today: [ForYouItem]
     let userID: String
     let service: ForYouService
+    let albumID: String?
+    let albumOldestFirst: Bool
+    let onUnauthorized: () -> Void
     let onClose: () -> Void
+
+    @Environment(\.scenePhase) private var phase
+    @State private var picking: ForYouItem?
+    @State private var albumTracks: [ForYouItem] = []
+    @State private var currentOldest: Bool?
+    @State private var saved: Set<String> = []
+    @State private var modeOverride: ForYouRepeatMode?
+    @State private var awaitingPlay = false
+    @State private var closed = false
+#if !NURI_PUBLIC
+    @State private var lead: ForYouNarrationLead?
+    // Only actual selections enter this cache. The detail and video summary
+    // endpoints may record a delivery or generate text, even on GET.
+    @State private var opened: [String: (article: ForYouArticle, date: Date)] = [:]
+#endif
+
+    private var mode: ForYouRepeatMode { modeOverride ?? (albumID == nil ? .once : .playlist) }
+    private var isSaved: Bool { saved.contains(item.reference.link().key) }
+    private var repeatLabel: String {
+        switch mode {
+        case .once: return language.copy("Play once", "顺序播放一次", "順序播放一次")
+        case .playlist: return language.copy("Repeat playlist", "列表循环", "列表循環")
+        case .single: return language.copy("Repeat one", "单集循环", "單集循環")
+        }
+    }
 
     @Environment(\.alphaVoice) private var preferredVoice
     @StateObject private var playback = ForYouNarrationPlayback()
     @State private var discovered: [ForYouItem] = []
     @State private var selectionID: String?
-    @State private var repeatOne = false
     @State private var advanced = false
     @State private var retry = 0
 
     private var language: ForYouLanguage { service.language }
     private var entries: [ForYouItem] {
+        if albumID != nil { return albumTracks }
         var keys = Set<String>()
-        return ([initial.item] + today + discovered).filter { $0.canListen && keys.insert($0.id).inserted }
+        // Keep the feed order even when playback starts on the second or later item.
+        let queue = today + discovered
+        let ordered = queue.contains { $0.id == initial.item.id } ? queue : [initial.item] + queue
+        return ordered.map { $0.id == initial.item.id ? initial.item : $0 }
+            .filter { $0.canListen && $0.reference.template != "U6" && $0.reference.template != "U7" && keys.insert($0.id).inserted }
     }
-    private var item: ForYouItem { entries.first { $0.id == selectionID } ?? initial.item }
-    private var timelineRatio: CGFloat {
-        guard playback.duration > 0 else { return 0 }
-        return CGFloat(min(1, max(0, playback.position / playback.duration)))
+    private var item: ForYouItem {
+        let selected = selectionID ?? initial.item.id
+        return entries.first { $0.id == selected } ?? entries.first ?? initial.item
+    }
+
+    private var requestID: String {
+        if closed || awaitingPlay || entries.isEmpty { return "idle" }
+        return item.id + ":" + preferredVoice.rawValue + ":" + String(retry)
+    }
+
+    private var following: ForYouItem? {
+        let queue = entries
+        guard let i = queue.firstIndex(where: { $0.id == item.id }),
+              let j = mode.nextIndex(after: i, count: queue.count), j != i else { return nil }
+        return queue[j]
     }
     private var playLabel: String {
         if playback.failed { return language.copy("Try again", "重试", "重試") }
+        if playback.finished { return language.copy("Replay", "重新播放", "重新播放") }
         return playback.playing ? language.copy("Pause", "暂停", "暫停") : language.copy("Play", "播放", "播放")
     }
 
     private var narrationLabel: String {
         switch playback.neural {
-        case true?: return language.copy("AI narration", "AI 朗读", "AI 朗讀")
+        case true?: return language.copy("Nuri narration", "Nuri 朗读", "Nuri 朗讀")
         case false?: return language.copy("On-device narration", "设备朗读", "裝置朗讀")
         case nil: return language.copy("Nuri narration", "Nuri 朗读", "Nuri 朗讀")
         }
     }
 
+    @State private var scrubbing = false
+    @State private var scrubTime: Double = 0
+    @State private var durations: [String: Double] = [:]
+    @State private var showFailure = false
+
+    private var elapsed: Double { scrubbing ? scrubTime : playback.position }
+
     var body: some View {
         GeometryReader { geometry in
-            ScrollView(showsIndicators: false) {
-                VStack(spacing: 0) {
-                    ForYouCover(url: item.image)
+            ScrollView {
+                VStack(spacing: 24) {
+                    artwork(item, radius: 0)
                         .frame(height: min(geometry.size.width * 1.15, 460))
-                        .overlay(alignment: .bottom) {
-                            GeometryReader { cover in
-                                LinearGradient(colors: [.clear, ForYouColor.player], startPoint: .top, endPoint: .bottom)
-                                    .frame(height: cover.size.height * 0.4)
-                                    .frame(maxHeight: .infinity, alignment: .bottom)
-                            }
+                        .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.65),
+                                                    .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
+                    VStack(spacing: 24) {
+                        VStack(spacing: 8) {
+                            ZStack {
+                                ForEach(entries) { entry in
+                                    playerTitle(entry).hidden().accessibilityHidden(true)
+                                }
+                                playerTitle(item).accessibilityAddTraits(.isHeader)
+                            }.frame(maxWidth: .infinity)
+                            Text(item.reference.label(language) + " · " + narrationLabel)
+                                .font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing)
+                                .foregroundColor(NuriTheme.secondary)
                         }
-                    information
-                        .padding(.horizontal, 24)
-                        .padding(.top, 18)
-                        .padding(.bottom, max(28, geometry.safeAreaInsets.bottom))
-                }
+                        progress
+                        controls
+                        playlist
+                    }.padding(.horizontal, 24).padding(.bottom, 40)
+                }.frame(width: geometry.size.width)
             }
             .ignoresSafeArea(.container, edges: .top)
+            .background(NuriBackground()).foregroundColor(NuriTheme.ink)
             .overlay(alignment: .topTrailing) {
-                button(label: language.copy("Close listening mode", "关闭听力模式", "關閉聽力模式"), action: {
-                    playback.stop()
-                    onClose()
-                }) {
-                    ForYouIcon(name: "AlphaPushClose")
-                }
-                .background(.white.opacity(0.40), in: Circle())
-                .padding(.trailing, 12)
-                .padding(.top, 8)
-                .accessibilityIdentifier("push-player-close")
+                Button(action: close) {
+                    NuriIcon(name: "xmark", size: 16).frame(width: 44, height: 44).background(GlassLens())
+                }.buttonStyle(StableButtonStyle()).padding(.trailing, NuriMetrics.pageInset).padding(.top, 8)
+                    .accessibilityLabel(language.copy("Close and return to article", "关闭听力模式，返回推文", "關閉聽力模式，返回推文"))
+                    .accessibilityIdentifier("push-player-close")
             }
+#if !NURI_PUBLIC
+            .overlay(alignment: .topLeading) {
+                Button { picking = item } label: {
+                    NuriIcon(name: isSaved ? "bookmark.fill" : "bookmark")
+                        .frame(width: 44, height: 44).background(GlassLens())
+                }.buttonStyle(StableButtonStyle()).padding(.leading, NuriMetrics.pageInset).padding(.top, 8)
+                    .disabled(entries.isEmpty)
+                    .accessibilityLabel(isSaved ? language.copy("Manage saved post", "管理当前推文收藏", "管理目前推文收藏") :
+                                        language.copy("Save current post", "收藏当前推文", "收藏目前推文"))
+                    .accessibilityIdentifier("savePlaying")
+            }
+            .sheet(item: $picking, onDismiss: syncShelf) { captured in
+                PushShelfPicker(userID: userID, item: captured, service: service,
+                                onUnauthorized: unauthorized, onChanged: { syncShelf() })
+            }
+#endif
+            .alert(language.copy("Narration unavailable", "朗读暂不可用", "朗讀暫不可用"), isPresented: $showFailure) {
+                Button(language.copy("Try again", "重试", "重試")) { retry += 1 }
+                Button(language.copy("Close", "关闭", "關閉"), role: .cancel, action: close)
+            }
+            .accessibilityAction(.escape, close)
         }
-        .background(ForYouColor.player.ignoresSafeArea())
-        .foregroundStyle(ForYouColor.ink)
         .accessibilityIdentifier("alpha-push-player")
-        .task(id: item.id + ":" + preferredVoice.rawValue + ":" + String(retry)) {
+        .onAppear(perform: syncShelf)
+        .onChange(of: albumOldestFirst) { order in
+            currentOldest = order
+            syncShelf()
+        }
+        .onChange(of: albumID) { _ in close() }
+        .onChange(of: userID) { _ in close() }
+        .onChange(of: service.token) { _ in close() }
+        .onChange(of: service.aiAllowed) { _ in close() }
+        .onChange(of: phase) { state in if state == .active { syncShelf() } }
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification).receive(on: RunLoop.main)) { _ in
+            syncShelf()
+        }
+        .task(id: requestID) {
+            guard !Task.isCancelled, !closed, !awaitingPlay, !entries.isEmpty else { return }
             await loadSelected()
         }
         .task {
-            if today.isEmpty { discovered = await service.availableNarrationItems(userID) }
+            if albumID == nil && today.isEmpty {
+                let found = await service.availableNarrationItems(userID)
+                if !Task.isCancelled && !closed { discovered = found }
+            }
         }
-        .onChange(of: repeatOne) { _ in applyRepeatMode() }
-        .onChange(of: entries.count) { _ in applyRepeatMode() }
-        .onDisappear { playback.stop() }
+#if !NURI_PUBLIC
+        .task(id: prefetchID) { await prefetchNext() }
+#endif
+        .onChange(of: playback.failed) { failed in showFailure = failed }
+        .onChange(of: playback.duration) { duration in
+            if duration > 0 && !playback.partial { durations[item.id] = duration }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
+            guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  raw == AVAudioSession.InterruptionType.began.rawValue else { return }
+            playback.interrupt()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { notification in
+            guard let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  raw == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
+            playback.interrupt()
+        }
+        .onDisappear { tearDown() }
     }
 
-    private var information: some View {
-        VStack(spacing: 0) {
-            ZStack {
-                ForEach(entries) { track in
-                    ForYouFont.text(track.title, size: 24, lineHeight: 34, weight: .bold)
-                        .hidden().accessibilityHidden(true)
-                }
-                ForYouFont.text(item.title, size: 24, lineHeight: 34, weight: .bold)
-                    .multilineTextAlignment(.center)
-                    .accessibilityAddTraits(.isHeader)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.bottom, 8)
-            ForYouFont.text(item.reference.label(language) + " · " + narrationLabel,
-                            size: 12, lineHeight: 20)
-                .foregroundStyle(ForYouColor.quiet)
-            progress
-                .padding(.top, 7)
-            HStack {
-                timeLabel(clockLabel(playback.position))
-                Spacer()
-                timeLabel(clockLabel(playback.duration))
-            }
-            .padding(.top, -4)
-            controls.padding(.top, 16)
-            if playback.failed {
-                Text(language.copy("Narration could not start. Tap to try again.", "暂时无法朗读，点按钮重试。", "暫時無法朗讀，點按鈕重試。"))
-                    .font(.system(size: 14))
-                    .foregroundStyle(ForYouColor.plum)
-                    .multilineTextAlignment(.center)
-                    .padding(.top, 12)
-            }
-            playlist
+    private func tearDown() {
+        closed = true
+        playback.stop()
+#if !NURI_PUBLIC
+        lead = nil
+        opened.removeAll()
+#endif
+    }
+
+    private func close() {
+        guard !closed else { return }
+        tearDown()
+        onClose()
+    }
+
+    private func unauthorized() {
+        guard !closed else { return }
+        close()
+        onUnauthorized()
+    }
+
+    private func syncShelf() {
+        guard !closed else { return }
+        let keys = Set(ForYouHistory.read(userID: userID).saved.map { $0.reference.link().key })
+        if saved != keys { saved = keys }
+#if !NURI_PUBLIC
+        guard let albumID else { return }
+        let tracks = ShelfStore.tracks(userID: userID, albumID: albumID, oldestFirst: currentOldest ?? albumOldestFirst)
+        let selected = selectionID ?? initial.item.id
+        let ids = tracks.map(\.id)
+        if albumTracks.map(\.id) != ids {
+            albumTracks = tracks
+            let retained = Set(ids)
+            opened = opened.filter { retained.contains($0.key) }
         }
+        switch ForYouRepeatMode.afterEdit(current: selected, trackIDs: ids) {
+        case .keep: break
+        case .close: close()
+        case .wait(let first):
+            // Removing the current item must not start unrelated audio.
+            awaitingPlay = true
+            advanced = false
+            playback.stop()
+            lead = nil
+            showFailure = false
+            selectionID = first
+        }
+#endif
+    }
+
+    private func artwork(_ track: ForYouItem, radius: CGFloat) -> some View {
+        PushArtwork(primary: track.image, page: track.previewPage, purpose: track.artworkPurpose)
+            .clipShape(RoundedRectangle(cornerRadius: radius))
+    }
+
+    private func playerTitle(_ entry: ForYouItem) -> some View {
+        Text(entry.title.replacingOccurrences(of: "\n", with: ""))
+            .font(NuriTheme.font(24, bold: true)).multilineTextAlignment(.center)
+            .lineLimit(2).minimumScaleFactor(0.74)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var progress: some View {
-        GeometryReader { geometry in
-            ZStack(alignment: .leading) {
-                Capsule().fill(ForYouColor.ink.opacity(36 / 255)).frame(height: 3)
-                Capsule().fill(ForYouColor.plum).frame(width: geometry.size.width * timelineRatio, height: 3)
-                Circle().fill(ForYouColor.plum).frame(width: 12, height: 12)
-                    .offset(x: geometry.size.width * timelineRatio - 6)
-            }
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0).onEnded {
-                guard playback.duration > 0, geometry.size.width > 0 else { return }
-                playback.seek(Double($0.location.x / geometry.size.width) * playback.duration)
+        VStack(spacing: 0) {
+            Slider(value: Binding(get: { elapsed }, set: { scrubTime = $0 }),
+                   in: 0...max(playback.duration, 1), onEditingChanged: { editing in
+                if editing { scrubTime = playback.position }
+                else { playback.seek(scrubTime) }
+                scrubbing = editing
             })
-        }
-        .frame(height: 30)
-        .accessibilityLabel(language.copy("Playback progress", "播放进度", "播放進度"))
-        .accessibilityValue(clockLabel(playback.position))
-        .accessibilityAdjustableAction { direction in
-            switch direction {
-            case .increment: playback.seek(playback.position + 15)
-            case .decrement: playback.seek(playback.position - 15)
-            @unknown default: break
+            .tint(NuriTheme.title)
+            .onChange(of: playback.duration == 0) { if $0 { scrubbing = false } }
+            .accessibilityLabel(language.copy("Playback progress", "朗读进度", "朗讀進度"))
+            .accessibilityValue(clockLabel(elapsed))
+            .accessibilityAdjustableAction { direction in
+                playback.seek(elapsed + (direction == .increment ? 15 : -15))
             }
+            .accessibilityIdentifier("push-player-progress")
+            .disabled(playback.duration == 0)
+            HStack {
+                Text(clockLabel(elapsed))
+                Spacer()
+                Text(playback.partial ? "–:––" : clockLabel(playback.duration))
+            }.font(NuriTheme.font(12)).monospacedDigit().foregroundColor(NuriTheme.secondary)
         }
-        .accessibilityIdentifier("push-player-progress")
     }
 
     private var controls: some View {
         HStack(spacing: 0) {
-            button(label: language.copy("Playback speed", "播放速度", "播放速度"), width: 52, action: playback.changeSpeed) {
-                let rate = playback.rate
-                Text((rate == 1 || rate == 2 ? String(format: "%.1f", rate) : rate.formatted()) + "×")
-                    .font(.system(size: 16, weight: .medium))
+            Button(action: playback.changeSpeed) {
+                Text(String(format: "%g×", playback.rate)).font(NuriTheme.font(16))
+                    .lineSpacing(NuriMetrics.bodyLineSpacing).monospacedDigit().frame(width: 52, height: 44)
             }
+            .accessibilityLabel(language.copy("Playback speed", "播放速度", "播放速度"))
+            .accessibilityValue(String(format: "%g×", playback.rate))
             .accessibilityIdentifier("push-player-speed")
-            Spacer(minLength: 4)
-            button(label: language.copy("Back 15 seconds", "后退 15 秒", "倒退 15 秒")) {
-                playback.seek(playback.position - 15)
-            } content: { ForYouIcon(name: "AlphaPushJumpBack", size: 24) }
-            .disabled(playback.duration == 0)
-            .opacity(playback.duration == 0 ? 0.45 : 1)
-            Spacer(minLength: 4)
-            button(label: playLabel, width: 72, height: 72, action: togglePlayback) {
-                if playback.loading {
-                    ProgressView().tint(.white)
-                } else if playback.playing {
-                    ForYouIcon(name: "AlphaPushPause", size: 24)
-                } else {
-                    Image(systemName: playback.failed ? "arrow.clockwise" : "play.fill")
-                        .font(.system(size: 25)).foregroundStyle(.white)
-                }
-            }
-            .background(ForYouColor.plum, in: Circle())
-            .disabled(playback.loading)
-            .accessibilityIdentifier("push-player-play")
-            Spacer(minLength: 4)
-            button(label: language.copy("Forward 15 seconds", "快进 15 秒", "快轉 15 秒")) {
-                playback.seek(playback.position + 15)
-            } content: { ForYouIcon(name: "AlphaPushJumpAhead", size: 24) }
-            .disabled(playback.duration == 0)
-            .opacity(playback.duration == 0 ? 0.45 : 1)
-            Spacer(minLength: 4)
-            button(label: repeatOne ? language.copy("Repeat one", "单篇循环", "單篇循環")
-                                    : language.copy("Repeat playlist", "列表循环", "清單循環")) {
-                repeatOne.toggle()
-            } content: {
+            Spacer(minLength: 0)
+            Button { playback.seek(playback.position - 15) } label: {
+                NuriIcon(name: "gobackward.15", size: 24).frame(width: NuriMetrics.hitSize, height: NuriMetrics.hitSize)
+            }.disabled(playback.duration == 0).accessibilityLabel(language.copy("Back 15 seconds", "后退 15 秒", "倒退 15 秒"))
+            Spacer(minLength: 0)
+            Button(action: togglePlayback) {
                 ZStack {
-                    ForYouIcon(name: "AlphaPushRepeat", size: 24)
-                    if repeatOne {
-                        Text("1").font(.system(size: 9)).foregroundStyle(ForYouColor.ink)
-                            .padding(.horizontal, 2).background(ForYouColor.player)
+                    Circle().fill(NuriTheme.title)
+                    if playback.loading { ProgressView().tint(.white) }
+                    else {
+                        NuriIcon(name: playback.failed ? "arrow.clockwise" : (playback.playing ? "pause.fill" : "play.fill"), size: 24, tint: .white)
                     }
-                }
-            }
-            .accessibilityAddTraits(repeatOne ? .isSelected : [])
-            .accessibilityIdentifier("push-player-repeat")
-        }
+                }.frame(width: 72, height: 72)
+            }.disabled(playback.loading).accessibilityLabel(playLabel).accessibilityIdentifier("push-player-play")
+            Spacer(minLength: 0)
+            Button { playback.seek(playback.position + 15) } label: {
+                NuriIcon(name: "goforward.15", size: 24).frame(width: NuriMetrics.hitSize, height: NuriMetrics.hitSize)
+            }.disabled(playback.duration == 0).accessibilityLabel(language.copy("Forward 15 seconds", "前进 15 秒", "前進 15 秒"))
+            Spacer(minLength: 0)
+            Button { modeOverride = mode.cycled(inAlbum: albumID != nil) } label: {
+                NuriIcon(name: mode.symbol, size: 24).frame(width: NuriMetrics.hitSize, height: NuriMetrics.hitSize)
+            }.accessibilityLabel(repeatLabel)
+                .accessibilityHint(language.copy("Tap to change", "点按切换", "點按切換"))
+                .accessibilityIdentifier("push-player-repeat")
+        }.buttonStyle(StableButtonStyle())
     }
 
     private var playlist: some View {
         VStack(spacing: 6) {
             HStack {
-                Text(language.copy("Playlist", "播放列表", "播放清單"))
-                    .font(.system(size: 14, weight: .bold))
+                Text(language.copy("Playlist", "播放列表", "播放清單")).font(NuriTheme.font(14, bold: true))
+                    .lineSpacing(NuriMetrics.captionLineSpacing)
                 Spacer()
-                timeLabel(language.code == "en" ? String(entries.count) : "\(entries.count) 篇")
-            }
-            .padding(.top, 24)
-            .padding(.bottom, 6)
+                Button { step(-1) } label: {
+                    Image(systemName: "backward.end.fill").frame(width: 44, height: 44)
+                }.accessibilityLabel(language.copy("Previous track", "上一篇", "上一篇"))
+                    .accessibilityIdentifier("push-player-previous").disabled(entries.count < 2)
+                Button { step(1) } label: {
+                    Image(systemName: "forward.end.fill").frame(width: 44, height: 44)
+                }.accessibilityLabel(language.copy("Next track", "下一篇", "下一篇"))
+                    .accessibilityIdentifier("push-player-next").disabled(entries.count < 2)
+                Text(language.code == "en" ? String(entries.count) : "\(entries.count) 篇").font(NuriTheme.font(12))
+            }.padding(.vertical, 8)
             ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
                 Button {
-                    if item.id == entry.id {
-                        togglePlayback()
-                    } else {
-                        changeTrack(entry.id, automatic: false)
-                    }
-                } label: {
-                    HStack(spacing: 12) {
-                        ForYouCover(url: entry.image).frame(width: 52, height: 52)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                        VStack(alignment: .leading, spacing: 5) {
-                            ForYouFont.text(entry.title, size: 14, lineHeight: 20, weight: .bold, limit: 2)
-                            timeLabel(entry.reference.label(language))
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        if item.id == entry.id { timeLabel(playbackStatus) }
-                    }
-                    .padding(12)
-                    .frame(minHeight: 76)
-                    .background(item.id == entry.id ? ForYouColor.playlistSelection : .clear,
-                                in: RoundedRectangle(cornerRadius: 18))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                    if item.id != entry.id { changeTrack(entry.id, automatic: false) }
+                    else if !playback.playing && !playback.loading { togglePlayback() }
+                } label: { row(entry) }
+                .buttonStyle(StableButtonStyle())
                 .accessibilityAddTraits(item.id == entry.id ? .isSelected : [])
                 .accessibilityIdentifier("push-player-track-\(index)")
             }
         }
     }
 
-    private var playbackStatus: String {
-        if playback.loading { return language.copy("Preparing", "准备中", "準備中") }
-        return playback.playing ? language.copy("Playing", "正在播放", "正在播放") : language.copy("Paused", "已暂停", "已暫停")
+    private func row(_ entry: ForYouItem) -> some View {
+        let selected = item.id == entry.id
+        let playing = language.copy("Playing", "正在播放", "正在播放")
+        let status = playback.loading ? language.copy("Preparing", "准备中", "準備中") :
+            playback.finished ? language.copy("Finished", "已播完", "已播完") :
+            (playback.playing ? playing : language.copy("Paused", "已暂停", "已暫停"))
+        return HStack(spacing: 10) {
+            artwork(entry, radius: 10).frame(width: NuriMetrics.hitSize, height: NuriMetrics.hitSize)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(entry.title.replacingOccurrences(of: "\n", with: "")).font(NuriTheme.font(14, bold: true))
+                    .lineSpacing(NuriMetrics.captionLineSpacing).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    Text(entry.reference.label(language))
+                    HStack(spacing: 6) {
+                        Image(systemName: playback.finished ? "checkmark" : (playback.playing ? "waveform" : "pause.fill")).font(.system(size: 10))
+                            .frame(width: 12, height: 12)
+                        ZStack(alignment: .leading) {
+                            Text(playing).hidden().accessibilityHidden(true)
+                            Text(language.copy("Preparing", "准备中", "準備中")).hidden().accessibilityHidden(true)
+                            Text(status)
+                        }
+                    }.opacity(selected ? 1 : 0).accessibilityHidden(!selected)
+                }.font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            // A generated duration only exists after this item has been prepared.
+            // Reserve its width without guessing a time or preparing extra audio.
+            ZStack(alignment: .trailing) {
+                Text("00:00").hidden().accessibilityHidden(true)
+                Text(durations[entry.id].map(clockLabel) ?? "–:––")
+            }.font(NuriTheme.font(12)).monospacedDigit().fixedSize()
+        }
+        .padding(12).frame(minHeight: 76)
+        .background(selected ? NuriTheme.title.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 18))
+        .contentShape(Rectangle()).multilineTextAlignment(.leading)
     }
 
-    private func timeLabel(_ title: String) -> some View {
-        ForYouFont.text(title, size: 12, lineHeight: 20).foregroundStyle(ForYouColor.quiet)
-    }
-
-    private func button<Content: View>(label: String, width: CGFloat = 44, height: CGFloat = 44,
-                                       action: @escaping () -> Void, @ViewBuilder content: () -> Content) -> some View {
-        Button(action: action) { content().frame(width: width, height: height).contentShape(Rectangle()) }
-            .buttonStyle(.plain)
-            .accessibilityLabel(label)
+    private func step(_ offset: Int) {
+        let queue = entries
+        guard let i = queue.firstIndex(where: { $0.id == item.id }), queue.count > 1 else { return }
+        changeTrack(queue[(i + queue.count + offset) % queue.count].id, automatic: false)
     }
 
     private func changeTrack(_ id: String, automatic: Bool) {
+        guard !closed, entries.contains(where: { $0.id == id }) else { return }
         playback.stop()
         advanced = automatic
+        awaitingPlay = false
         selectionID = id
     }
 
     private func togglePlayback() {
-        if playback.failed { retry += 1 } else { playback.toggle() }
+        if awaitingPlay || playback.failed {
+            awaitingPlay = false
+            advanced = false
+            retry += 1
+        } else { playback.toggle() }
     }
 
-    private func applyRepeatMode() {
-        playback.setRepeating(repeatOne || entries.count <= 1)
+    private func advance(from target: ForYouItem) {
+        guard !closed, target.id == item.id else { return }
+        syncShelf()
+        guard !closed, !awaitingPlay else { return }
+        let queue = entries
+        guard let i = queue.firstIndex(where: { $0.id == target.id }),
+              let next = mode.nextIndex(after: i, count: queue.count) else { return }
+        if next == i { playback.restart() }
+        else { changeTrack(queue[next].id, automatic: true) }
     }
+
+    private func articleForPlayback(_ target: ForYouItem) async throws -> ForYouArticle? {
+        if target.id == initial.item.id { return initial }
+        return try await service.detail(target.reference)
+    }
+
+#if !NURI_PUBLIC
+    private var prefetchID: String {
+        guard service.aiAllowed, !closed, phase == .active, playback.playing, playback.neural == true,
+              !playback.partial, let next = following, opened[next.id] != nil else { return "idle" }
+        return requestID + ">" + next.id
+    }
+
+    @MainActor private func prefetchNext() async {
+        guard !Task.isCancelled else { return }
+        let identity = prefetchID
+        guard identity != "idle", let next = following else {
+            if lead?.id != item.id { lead = nil }
+            return
+        }
+        if lead?.id == next.id && lead?.voice == preferredVoice { return }
+        lead = nil
+        let voice = preferredVoice
+        do {
+            // Rapid track changes should not trigger speculative synthesis.
+            try await Task.sleep(nanoseconds: 650_000_000)
+            guard identity == prefetchID, let cached = opened[next.id],
+                  (0..<300).contains(Date().timeIntervalSince(cached.date)),
+                  let text = cached.article.narrationText else { return }
+            try Task.checkCancellation()
+            let locale = cached.article.item.contentLanguage ?? language.code
+            let part = try await AlphaAPI().downloadNarrationPart(text: text, locale: locale, voice: voice, part: 0, token: service.token)
+            try Task.checkCancellation()
+            guard identity == prefetchID else { return }
+            lead = ForYouNarrationLead(id: next.id, voice: voice, locale: locale,
+                                       digest: SHA256.hash(data: Data(text.utf8)), part: part, obtained: .now)
+        } catch AlphaAPIError.unauthorized {
+            if !Task.isCancelled && !closed && identity == prefetchID { unauthorized() }
+        } catch {
+            // An optional prefetch must never interrupt the current track.
+        }
+    }
+#endif
 
     @MainActor private func loadSelected() async {
         let target = item
         let allowBackground = advanced
         let selectedVoice = preferredVoice
         let preparation = playback.beginPreparing()
+        let title = target.title.replacingOccurrences(of: "\n", with: "")
+        @MainActor func valid() -> Bool {
+            !Task.isCancelled && !closed && !awaitingPlay && target.id == item.id &&
+                playback.isPreparing(preparation) && preferredVoice == selectedVoice
+        }
         do {
-            let article: ForYouArticle?
-            if target.id == initial.item.id {
-                article = initial
-            } else {
-                article = try await service.detail(target.reference)
-            }
-            guard !Task.isCancelled, target.id == item.id, playback.isPreparing(preparation) else { return }
-            guard let text = article?.narrationText else {
-                playback.fail()
+            guard let article = try await articleForPlayback(target), let text = article.narrationText else {
+                if valid() { playback.fail() }
                 return
             }
-            let locale = article?.item.contentLanguage ?? language.code
-            let generated = service.aiAllowed
-                ? try? await service.narrationFile(text, locale: locale, voice: selectedVoice) : nil
-            guard !Task.isCancelled, target.id == item.id, playback.isPreparing(preparation) else {
+            guard valid() else { return }
+            let locale = article.item.contentLanguage ?? language.code
+            var generated: URL?
+#if !NURI_PUBLIC
+            if service.aiAllowed {
+                // Bounded in-memory records from this presentation, never a saved
+                // reading log. Revalidate on actual selection before using audio.
+                opened[target.id] = (article, .now)
+                if opened.count > 8, let oldest = opened.min(by: { $0.value.date < $1.value.date })?.key {
+                    opened.removeValue(forKey: oldest)
+                }
+                let cached = lead?.matches(target, text: text, locale: locale, voice: selectedVoice) == true ? lead?.part : nil
+                lead = nil
+                do {
+                    generated = try await service.narrationFile(text, locale: locale, voice: selectedVoice, cached: cached) { part in
+                        guard valid() else { return }
+                        playback.preview(part, title: title, allowBackground: allowBackground)
+                    }
+                } catch AlphaAPIError.unauthorized {
+                    if valid() { unauthorized() }
+                    return
+                } catch {
+                    // Keep the existing on-device renderer for generation failures and timeouts.
+                    guard valid() else { return }
+                }
+            }
+#endif
+            guard valid() else {
                 if let generated { try? FileManager.default.removeItem(at: generated) }
                 return
             }
             playback.prepare(text, language: locale == "en" ? "en-US" : locale, voice: selectedVoice, generated: generated,
-                             title: language.copy("Read aloud", "内容朗读", "內容朗讀"),
-                             allowBackground: allowBackground, onEnd: {
-                let list = entries
-                guard !repeatOne, list.count > 1, let index = list.firstIndex(where: { $0.id == target.id }) else { return }
-                changeTrack(list[(index + 1) % list.count].id, automatic: true)
-            })
-            applyRepeatMode()
+                             title: title, allowBackground: allowBackground, onEnd: { advance(from: target) })
+        } catch AlphaAPIError.unauthorized {
+            if valid() { unauthorized() }
         } catch {
-            guard !Task.isCancelled, target.id == item.id, playback.isPreparing(preparation) else { return }
-            playback.fail()
+            if valid() { playback.fail() }
         }
     }
 
@@ -2459,6 +4090,7 @@ private struct ForYouNarrationPlayer: View {
         return String(format: "%02d:%02d", seconds / 60, seconds % 60)
     }
 }
+
 
 @MainActor
 private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudioPlayerDelegate {
@@ -2470,6 +4102,12 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
     @Published private(set) var rate: Float = 1
     @Published private(set) var neural: Bool?
 
+    @Published private(set) var partial = false
+    private var previewPart: AlphaNarrationPart?
+    private var pausedByUser = false
+    private var atPartBoundary = false
+    private var resumePosition: TimeInterval = 0
+
     private var player: AVAudioPlayer?
     private var job: ForYouNarrationRender?
     private var audioFile: URL?
@@ -2480,7 +4118,7 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
     private var previousSkipIntervals: (forward: [NSNumber], backward: [NSNumber])?
     private var didFinish: (() -> Void)?
     private var preparationID: UUID?
-    private var repeats = false
+    var finished: Bool { !partial && !loading && duration > 0 && position >= duration && !playing }
     private let speeds: [Float] = [1, 1.25, 1.5, 2, 0.75]
 
     func beginPreparing() -> UUID {
@@ -2499,15 +4137,55 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
         failed = true
     }
 
+    func interrupt() {
+        pausedByUser = true
+        if playing { setPlaying(false) }
+    }
+
+    func preview(_ part: AlphaNarrationPart, title: String, allowBackground: Bool) {
+        guard preparationID != nil, loading, player == nil, part.count > 1 else { return }
+        previewPart = part
+        partial = true
+        neural = true
+        loading = false
+        install(part.file, title: title, allowBackground: allowBackground)
+    }
+
     func prepare(_ content: String, language: String, voice: AlphaVoice, generated: URL?, title: String, allowBackground: Bool,
                  onEnd: @escaping () -> Void) {
         didFinish = onEnd
+        if partial {
+            // The finished file starts with the exact samples already played.
+            // Preserve pause, seek and speed across the handoff.
+            let ended = atPartBoundary || (!pausedByUser && player?.isPlaying == false && position > 0)
+            let wasPlaying = playing || ended
+            resumePosition = ended ? duration : (player?.currentTime ?? position)
+            if !wasPlaying { pausedByUser = true }
+            stopTimer()
+            player?.delegate = nil
+            player?.stop()
+            player = nil
+            previewPart = nil
+            partial = false
+            atPartBoundary = false
+            playing = false
+            loading = true
+        }
         if let generated {
             loading = false
             neural = true
             install(generated, title: title, allowBackground: allowBackground)
             return
         }
+#if NURI_PUBLIC
+        guard let utterance = try? AlphaLocalSpeech.utterance(content, locale: language, voice: voice) else {
+            fail()
+            return
+        }
+        let job = ForYouNarrationRender()
+        self.job = job
+        neural = false
+#else
         guard let installedVoice = Self.onDeviceVoice(language, choice: voice) else {
             fail()
             return
@@ -2518,6 +4196,7 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
         let utterance = AVSpeechUtterance(string: content)
         utterance.voice = installedVoice
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.93
+#endif
         job.synthesizer.write(utterance) { [weak self, weak job] buffer in
             guard let job, let result = job.append(buffer) else { return }
             Task { @MainActor [weak self, weak job] in
@@ -2551,35 +4230,52 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
     }
 
     private func install(_ url: URL, title: String, allowBackground: Bool) {
-        audioFile = url
+        if !partial { audioFile = url }
         do {
             let audio = AVAudioSession.sharedInstance()
-            audioBeforeListening = (audio.category, audio.mode, audio.categoryOptions)
-            try audio.setCategory(.playback, mode: .spokenAudio)
-            try audio.setActive(true)
+            if audioBeforeListening == nil {
+                audioBeforeListening = (audio.category, audio.mode, audio.categoryOptions)
+                try audio.setCategory(.playback, mode: .spokenAudio)
+                try audio.setActive(true)
+            }
             let audioPlayer = try AVAudioPlayer(contentsOf: url)
             audioPlayer.delegate = self
             audioPlayer.enableRate = true
             audioPlayer.rate = rate
-            audioPlayer.numberOfLoops = repeats ? -1 : 0
+            audioPlayer.numberOfLoops = 0
             player = audioPlayer
             duration = audioPlayer.duration
-            installRemoteCommands(title)
-            if allowBackground || UIApplication.shared.applicationState == .active {
+            let continued = resumePosition > 0
+            if continued && resumePosition < duration { audioPlayer.currentTime = resumePosition }
+            resumePosition = 0
+            position = audioPlayer.currentTime
+            if commands.isEmpty { installRemoteCommands(title) }
+            else { updateNowPlaying() }
+            if !pausedByUser && (continued || allowBackground || UIApplication.shared.applicationState == .active) {
                 if !audioPlayer.play() { fail(); return }
             }
             tick()
-            timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.tick() }
-            }
+            if playing { startTimer() }
         } catch {
             fail()
         }
     }
 
-    func setRepeating(_ value: Bool) {
-        repeats = value
-        player?.numberOfLoops = value ? -1 : 0
+    private func startTimer() {
+        guard timer == nil else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func restart() {
+        seek(0)
+        setPlaying(true)
     }
 
     func toggle() {
@@ -2587,19 +4283,32 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
     }
 
     private func setPlaying(_ value: Bool) {
-        guard let player else { return }
+        pausedByUser = !value
+        guard !atPartBoundary, let player else { return }
         if value, !player.isPlaying {
             if position >= duration { player.currentTime = 0 }
             if !player.play() { fail(); return }
+            startTimer()
         } else if !value {
             player.pause()
+            stopTimer()
         }
         tick()
     }
 
     func seek(_ seconds: TimeInterval) {
         guard let player else { return }
-        player.currentTime = min(duration, max(0, seconds))
+        let target = min(duration, max(0, seconds))
+        if atPartBoundary && target < duration {
+            atPartBoundary = false
+            loading = false
+            player.currentTime = target
+            position = target
+            setPlaying(!pausedByUser)
+            return
+        }
+        player.currentTime = target
+        position = target
         tick()
         updateNowPlaying()
     }
@@ -2616,10 +4325,16 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
         let old = job
         job = nil
         old?.cancel()
-        timer?.invalidate()
-        timer = nil
+        stopTimer()
+        player?.delegate = nil
         player?.stop()
         player = nil
+        previewPart = nil
+        partial = false
+        atPartBoundary = false
+        pausedByUser = false
+        resumePosition = 0
+        failed = false
         didFinish = nil
         if let audioFile { try? FileManager.default.removeItem(at: audioFile) }
         audioFile = nil
@@ -2656,10 +4371,17 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
         Task { @MainActor [weak self] in
             guard let self, self.player.map(ObjectIdentifier.init) == playerID else { return }
             if flag {
+                guard self.player?.isPlaying == false else { return }
+                self.stopTimer()
                 self.position = self.duration
                 self.playing = false
                 self.updateNowPlaying()
-                self.didFinish?()
+                if self.partial {
+                    self.atPartBoundary = true
+                    self.loading = true
+                } else if !self.pausedByUser {
+                    self.didFinish?()
+                }
             } else {
                 self.fail()
             }
@@ -2711,6 +4433,7 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
         guard !commands.isEmpty else { return }
         let center = MPNowPlayingInfoCenter.default()
         var info = center.nowPlayingInfo ?? [:]
+        info[MPMediaItemPropertyPlaybackDuration] = duration
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = position
         info[MPNowPlayingInfoPropertyPlaybackRate] = playing ? rate : 0
         info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = rate
@@ -2762,3 +4485,1976 @@ private final class ForYouNarrationRender: @unchecked Sendable {
         try? FileManager.default.removeItem(at: url)
     }
 }
+
+private func readerSourceThumbnail(_ source: ForYouArticle.Source, side: CGFloat) -> some View {
+    PushArtwork(primary: source.thumbnail, page: source.url, purpose: .citation)
+        .frame(width: side, height: side)
+        .clipShape(RoundedRectangle(cornerRadius: side <= 26 ? side / 2 : 12))
+}
+
+private func readerSheetTitle(_ language: ForYouLanguage, _ title: String, close: @escaping () -> Void) -> some View {
+    HStack {
+        Text(title).font(NuriTheme.font(18, bold: true)).accessibilityAddTraits(.isHeader)
+        Spacer(minLength: 8)
+        Button(action: close) {
+            Text(language.copy("Done", "完成", "完成"))
+                .font(NuriTheme.font(14)).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+            .accessibilityIdentifier("push-sheet-done")
+    }
+}
+
+private struct ReaderSourcesSheet: View {
+    let links: [ForYouArticle.Source]
+    let reference: ForYouReference
+    let service: ForYouService
+    let close: () -> Void
+    @Environment(\.openURL) private var openURL
+    private var language: ForYouLanguage { service.language }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            readerSheetTitle(language, language.copy("Sources", "参考来源", "參考來源") + " · \(links.count)") {
+                close()
+            }
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 8) {
+                    ForEach(links, id: \.url) { link in
+                        Button {
+                            openURL(link.url)
+                            Task { await service.record(reference, event: "external_resource_click") }
+                        } label: {
+                            HStack(alignment: .top, spacing: 12) {
+                                readerSourceThumbnail(link, side: 68)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(link.title ?? link.url.host ?? language.copy("View source", "查看原文", "查看原文"))
+                                        .font(NuriTheme.font(14)).lineSpacing(4)
+                                    if let publisher = link.publisher ?? link.url.host {
+                                        Text(publisher + (link.kind == "article" ? language.copy(" · Article", " · 文章", " · 文章") : "")).font(NuriTheme.font(12)).foregroundStyle(ForYouColor.quiet)
+                                    }
+                                }
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                Image(systemName: "chevron.right").font(.system(size: 16))
+                                    .foregroundStyle(ForYouColor.action)
+                            }
+                            .padding(.vertical, 12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(StableButtonStyle())
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 24).padding(.top, 12)
+        .background(ForYouColor.sourcePaper.ignoresSafeArea())
+        .foregroundStyle(ForYouColor.ink).tint(ForYouColor.action)
+        .accessibilityIdentifier("push-source-sheet")
+    }
+}
+
+// Restored branches have a server-provided origin link, not a mounted reader.
+// Fetch its current sources once per branch. Never infer evidence from reply text.
+struct RestoredBranchSources: Identifiable {
+    let id: String
+    private let links: [ForYouArticle.Source]
+    private let reference: ForYouReference
+    private let service: ForYouService
+    var count: Int { links.count }
+    var firstURL: URL? { links.first?.url }
+    var firstThumbnail: URL? { links.first?.thumbnail }
+
+    static func load(_ link: PushContentLink, token: String, locale: String) async throws -> Self? {
+        guard let reference = link.reference, reference.kind != .dailyVideo, reference.kind != .localActivity,
+              reference.template != "U3", reference.template != "U7" else { return nil }
+        let service = ForYouService(token: token, language: ForYouLanguage(locale), aiAllowed: false)
+        guard let article = try await service.detail(reference), article.sourceAvailable,
+              article.isReading, article.item.reference.template != "U3", !article.links.isEmpty else { return nil }
+        return Self(id: link.key, links: article.links, reference: reference, service: service)
+    }
+
+    func sheet(close: @escaping () -> Void) -> some View {
+        ReaderSourcesSheet(links: links, reference: reference, service: service, close: close)
+            .modifier(PushSheetSize(height: 399))
+    }
+}
+
+// MARK: - Public source previews
+import Foundation
+import ImageIO
+import UIKit
+import Darwin
+
+enum PushMediaPurpose: String, Sendable { case citation, cover, event }
+
+/// Display-only previews. Callers supply an approved asset or the exact, available
+/// public source. Never use a private API session, cookies, authentication or an
+/// account-specific URL to resolve a preview. No bytes are persisted or relayed.
+actor PushMediaLoader {
+    static let shared = PushMediaLoader()
+    private struct Request: Hashable, Sendable {
+        let primary: URL?
+        let page: URL?
+        let purpose: PushMediaPurpose
+    }
+    private final class Cached: NSObject {
+        let image: UIImage
+        let until = ProcessInfo.processInfo.systemUptime + 900
+        init(_ image: UIImage) { self.image = image }
+    }
+    private let images = NSCache<NSString, Cached>()
+    private var pending = [Request: Task<UIImage?, Never>]()
+    private var failures = [Request: TimeInterval]()
+
+    init() {
+        images.countLimit = 96
+        images.totalCostLimit = 24 * 1024 * 1024
+    }
+
+    func image(primary: URL?, page: URL?, purpose: PushMediaPurpose) async -> UIImage? {
+        guard !Task.isCancelled else { return nil }
+        let asset = PushMediaPolicy.checked(primary)
+        let source = PushMediaPolicy.publicPage(page, purpose: purpose)
+        guard asset != nil || source != nil else { return nil }
+        let request = Request(primary: asset, page: source, purpose: purpose)
+        let key = [purpose.rawValue, asset?.absoluteString ?? "", source?.absoluteString ?? ""]
+            .joined(separator: "\n") as NSString
+        let now = ProcessInfo.processInfo.systemUptime
+        if let hit = images.object(forKey: key), hit.until > now { return hit.image }
+        if let until = failures[request], until > now { return nil }
+        if let task = pending[request] { return await task.value }
+        let task = Task.detached(priority: .utility) { await Self.resolve(request) }
+        pending[request] = task
+        let result = await task.value
+        pending[request] = nil
+        if let image = result {
+            failures[request] = nil
+            let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
+            images.setObject(Cached(image), forKey: key, cost: cost)
+        } else {
+            if failures.count >= 128 { failures.removeAll(keepingCapacity: true) }
+            failures[request] = ProcessInfo.processInfo.systemUptime + 8
+        }
+        return result
+    }
+
+    private static func resolve(_ request: Request) async -> UIImage? {
+        let end = ProcessInfo.processInfo.systemUptime + 20
+        var tried = Set<URL>()
+        func preview(_ address: URL) async -> UIImage? {
+            guard tried.insert(address).inserted,
+                  let bytes = await PushMediaNetwork.shared.load(address, kind: .picture, end: end)
+            else { return nil }
+            return decode(bytes, purpose: request.purpose)
+        }
+        if let direct = request.primary, let image = await preview(direct) { return image }
+        guard let page = request.page else { return nil }
+        var pages = [page]
+        let home = URL(string: "/", relativeTo: page)?.absoluteURL
+        if request.purpose == .citation, let home, home != page { pages.append(home) }
+        for origin in pages {
+            guard let data = await PushMediaNetwork.shared.load(origin, kind: .document, end: end) else { continue }
+            let options = PushMediaHTML.candidates(data, page: origin, purpose: request.purpose)
+            for url in options.prefix(3) {
+                if let image = await preview(url) { return image }
+            }
+        }
+        // A site identity is suitable for the publisher only, never an event poster or cover.
+        if request.purpose == .citation, let fallback = URL(string: "/favicon.ico", relativeTo: page) {
+            return await preview(fallback.absoluteURL)
+        }
+        return nil
+    }
+
+    static func decode(_ data: Data, purpose: PushMediaPurpose) -> UIImage? {
+        guard data.count <= PushMediaNetwork.Kind.picture.limit,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let type = CGImageSourceGetType(source) as String?,
+              ["public.jpeg", "public.png", "public.heic", "public.heif", "public.avif",
+               "org.webmproject.webp", "com.compuserve.gif", "com.microsoft.ico"].contains(type),
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = info[kCGImagePropertyPixelWidth] as? Int,
+              let h = info[kCGImagePropertyPixelHeight] as? Int,
+              (16...12000).contains(w), (16...12000).contains(h), w * h <= 48_000_000,
+              purpose == .citation || min(w,h) >= 80 else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: purpose == .citation ? 256 : 1600,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+}
+
+enum PushMediaPolicy {
+    static func checked(_ url: URL?) -> URL? {
+        guard let url, url.absoluteString.utf8.count <= 4096,
+              var c = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              c.scheme?.lowercased() == "https", c.user == nil, c.password == nil,
+              c.port == nil || c.port == 443, let host = c.host?.lowercased(), host.count <= 253,
+              c.percentEncodedHost?.lowercased() == host,
+              host.range(of: #"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"#, options: .regularExpression) != nil,
+              !["localhost","home","internal","local","lan","test","invalid","example","arpa","onion",
+                "example.org","example.net","example.com"].contains(where: { host == $0 || host.hasSuffix("." + $0) }),
+              !c.path.contains("\\"), !c.path.contains("@"),
+              !c.path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              c.path.range(of: #"(?:^|/)(?:login|logout|oauth|authorize|password|reset|verify|token|userinfo|unsubscribe|redirect|track|pixel)(?:/|$)"#, options: [.regularExpression,.caseInsensitive]) == nil
+        else { return nil }
+        if let items = c.queryItems {
+            let excluded = ["token","password","bearer","authorization","apikey","accesskey","secret",
+                            "jwt","signature","credential","session","cookie","email","userid","authcode"]
+            for item in items {
+                let name = item.name.lowercased().filter { $0.isLetter || $0.isNumber }
+                guard !["key","auth","code","sig","uid","sid","pwd","access","jwt","accessid"].contains(name),
+                      !excluded.contains(where: { name.contains($0) }) else { return nil }
+            }
+        }
+        c.fragment = nil
+        return c.url
+    }
+
+    static func publicPage(_ url: URL?, purpose: PushMediaPurpose) -> URL? {
+        guard let url = checked(url), let host = url.host?.lowercased(),
+              var c = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        // Do not follow search parameters, share tokens, deep links, sign-in URLs or analytics.
+        if let items = c.queryItems {
+            let ids = ["id","v","p","page","eid","event_id","eventid","story_fbid","fbid","article_id"]
+            let kept = items.filter { !$0.name.lowercased().hasPrefix("utm_") && !["gclid","fbclid"].contains($0.name.lowercased()) }
+            guard kept.allSatisfy({ item in
+                ids.contains(item.name.lowercased()) &&
+                item.value?.range(of: #"^[a-zA-Z0-9_-]{1,72}$"#, options: .regularExpression) != nil
+            }) else { return nil }
+            if kept.count != items.count { c.queryItems = kept.isEmpty ? nil : kept }
+        }
+        if purpose == .event {
+            // As in backend/feed/local_activities.py, detail pages only.
+            if host == "www.fortbendlibraries.gov" {
+                guard c.query == nil, c.path.range(of: #"^/event/[a-z0-9][a-z0-9-]{0,150}-[1-9][0-9]{0,9}/?$"#,
+                         options: [.regularExpression,.caseInsensitive]) != nil else { return nil }
+            } else {
+                let towns = ["www.montereypark.ca.gov","www.flagstaff.az.gov","smithfieldutah.gov",
+                             "www.cityoflagunaniguel.org","www.dalycity.org"]
+                guard towns.contains(host),
+                      (c.path.lowercased() == "/calendar.aspx" && c.queryItems?.count == 1 &&
+                       c.queryItems?.first?.name.lowercased() == "eid" &&
+                       c.queryItems?.first?.value?.range(of: #"^[1-9][0-9]{0,8}$"#, options: .regularExpression) != nil)
+                       || (c.query == nil && c.path.lowercased().range(of: #"^/m/calendar/event/detail/[1-9][0-9]{0,8}/?$"#, options:.regularExpression) != nil)
+                else { return nil }
+            }
+        }
+        return c.url
+    }
+
+    static func linkedImage(_ raw: String, on page: URL, purpose: PushMediaPurpose) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "&amp;", with: "&")
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 4096, !trimmed.hasPrefix("#"),
+              let linked = URL(string: trimmed, relativeTo: page)?.absoluteURL, let url = checked(linked),
+              url.host?.lowercased() == page.host?.lowercased(), url != page, !url.path.isEmpty,
+              !["svg","html","htm","js","php","xml","pdf"].contains(url.pathExtension.lowercased())
+        else { return nil }
+        if purpose != .citation {
+            let path = (url.path.removingPercentEncoding ?? url.path).lowercased()
+            if path.range(of: #"logo|favicon|(?:^|[/_. -])(?:brand|avatar|pixel|badge|defaultimage|placeholder|icon|sprite|banner|no[-_]?image)(?:[/_. -]|$)"#, options: .regularExpression) != nil { return nil }
+        }
+        return url
+    }
+}
+
+/// Parse bounded head metadata only. No scripts, styles, inline content or unrelated
+/// body images are loaded. Fort Bend's generic og:image is the system logo; the
+/// poster belongs to its single Event object or the explicit image_src link.
+enum PushMediaHTML {
+    private static let tags = try! NSRegularExpression(
+        pattern: #"<(link|meta|script)\b([^<>]{0,4096})>"#, options: .caseInsensitive)
+    private static let attrs = try! NSRegularExpression(
+        pattern: #"\s([a-zA-Z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+))"#)
+    private static func fields(_ source: String) -> [String: String] {
+        let text = source as NSString
+        var result = [String: String]()
+        for m in attrs.matches(in: source, range: NSRange(location: 0, length: text.length)) {
+            let key = text.substring(with: m.range(at: 1)).lowercased()
+            for i in 2...4 where m.range(at: i).location != NSNotFound {
+                result[key] = text.substring(with: m.range(at: i))
+            }
+        }
+        return result
+    }
+
+    static func candidates(_ data: Data, page: URL, purpose: PushMediaPurpose) -> [URL] {
+        let raw = String(decoding: data.prefix(PushMediaNetwork.Kind.document.limit), as: UTF8.self)
+        let head = String(raw[..<(raw.range(of: "</head", options: .caseInsensitive)?.lowerBound ?? raw.endIndex)])
+            .replacingOccurrences(of: #"(?s)<!--.*?-->"#, with: "", options: .regularExpression)
+        let text = head as NSString
+        var explicit = [String](), metadata = [String](), icons = [String](), events = [[String: Any]]()
+        var skipTo = 0
+        for tag in tags.matches(in: head, range: NSRange(location: 0, length: text.length)).prefix(200) {
+            if tag.range.location < skipTo { continue }
+            let name = text.substring(with: tag.range(at: 1)).lowercased()
+            let values = fields(text.substring(with: tag.range(at: 2)))
+            if name == "script" {
+                let start = NSMaxRange(tag.range)
+                let closing = text.range(of: "</script", options: .caseInsensitive,
+                                         range: NSRange(location: start, length: text.length - start))
+                guard closing.location != NSNotFound else { break }
+                skipTo = NSMaxRange(closing)
+                guard purpose == .event, values["type"]?.lowercased() == "application/ld+json",
+                      closing.location - start <= 65536 else { continue }
+                let script = text.substring(with: NSRange(location: start, length: closing.location - start))
+                guard let payload = try? JSONSerialization.jsonObject(with: Data(script.utf8)) else { continue }
+                let object = payload as? [String:Any] ?? [:]
+                let nodes = (object["@graph"] as? [[String:Any]]) ?? (payload as? [[String:Any]]) ?? [object]
+                for node in nodes where node["@type"] as? String == "Event" {
+                    events.append(node)
+                }
+            } else if name == "link", let href = values["href"] {
+                let rel = (values["rel"] ?? "").lowercased().split(whereSeparator: { $0.isWhitespace })
+                if rel.contains("image_src") { explicit.append(href) }
+                if rel.contains("apple-touch-icon") { icons.insert(href, at: 0) }
+                else if rel.contains("icon") { icons.append(href) }
+            } else if name == "meta", let content = values["content"] {
+                let field = (values["property"] ?? values["name"] ?? "").lowercased()
+                if ["og:image","og:image:url","og:image:secure_url","twitter:image","twitter:image:src"].contains(field) {
+                    metadata.append(content)
+                }
+            }
+        }
+        var posters = [String]()
+        if purpose == .event {
+            guard events.count <= 1 else { return [] }
+            if let event = events.first {
+                if let status = event["eventStatus"] as? String, !status.hasSuffix("/EventScheduled") { return [] }
+                if let address = event["url"] as? String,
+                   URL(string: address, relativeTo: page)?.absoluteURL != page { return [] }
+                let rawImages: [Any] = event["image"] as? [Any] ?? [event["image"] ?? ""]
+                for item in rawImages.prefix(4) {
+                    let fields = item as? [String:Any]
+                    if let url = (item as? String) ?? (fields?["url"] as? String) ?? (fields?["contentUrl"] as? String) {
+                        posters.append(url)
+                    }
+                }
+            }
+        }
+        let choices = posters + explicit + metadata + (purpose == .citation ? icons : [])
+        var seen = Set<URL>()
+        return choices.compactMap { item in
+            guard let url = PushMediaPolicy.linkedImage(item, on: page, purpose: purpose),
+                  seen.insert(url).inserted else { return nil }
+            return url
+        }
+    }
+}
+
+private actor PushMediaNetwork {
+    enum Kind: Sendable {
+        case picture, document
+        var limit: Int { self == .picture ? 6 * 1024 * 1024 : 384 * 1024 }
+        var accept: String { self == .picture ? "image/*" : "text/html,application/xhtml+xml" }
+        func allows(_ mime: String?) -> Bool {
+            let types = self == .picture
+                ? ["image/jpeg","image/png","image/webp","image/gif","image/heic","image/avif",
+                   "image/heif","image/x-icon","image/vnd.microsoft.icon","image/ico","image/jpg"]
+                : ["text/html","application/xhtml+xml"]
+            return types.contains(mime?.lowercased() ?? "")
+        }
+    }
+    static let shared = PushMediaNetwork()
+    private struct Key: Hashable {
+        let url: URL
+        let kind: Kind
+    }
+    private var loading = [Key: Task<Data?, Never>]()
+    private var active = 0
+    private var waiting: [CheckedContinuation<Void,Never>] = []
+
+    func load(_ url: URL, kind: Kind, end: TimeInterval) async -> Data? {
+        guard let checked = PushMediaPolicy.checked(url), end > ProcessInfo.processInfo.systemUptime else { return nil }
+        let key = Key(url: checked, kind: kind)
+        if let task = loading[key] { return await task.value }
+        guard loading.count < 64 else { return nil }
+        let task = Task { await fetch(checked, kind: kind, end: end) }
+        loading[key] = task
+        let bytes = await task.value
+        loading[key] = nil
+        return bytes
+    }
+
+    private func fetch(_ url: URL, kind: Kind, end: TimeInterval) async -> Data? {
+        if active >= 4 {
+            await withCheckedContinuation { waiting.append($0) }
+        } else { active += 1 }
+        defer {
+            if waiting.isEmpty { active -= 1 } else { waiting.removeFirst().resume() }
+        }
+        guard end > ProcessInfo.processInfo.systemUptime, let host = url.host,
+              await PushMediaDNS.allowed(host) else { return nil }
+        for pass in 0...1 {
+            let remaining = min(5, end - ProcessInfo.processInfo.systemUptime)
+            guard remaining > 0.15 else { return nil }
+            let response = await PushMediaDownload.get(url, kind: kind, timeout: remaining)
+            if response.data != nil || !response.retry || pass != 0 { return response.data }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        return nil
+    }
+}
+
+private final class PushMediaDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    struct Result: Sendable {
+        let data: Data?
+        let retry: Bool
+    }
+    private let kind: PushMediaNetwork.Kind
+    private let completion: CheckedContinuation<Result, Never>
+    private var received = Data()
+    private var accepted = false
+    private var rejected = false
+
+    private init(kind: PushMediaNetwork.Kind, completion: CheckedContinuation<Result, Never>) {
+        self.kind = kind
+        self.completion = completion
+    }
+
+    static func get(_ url: URL, kind: PushMediaNetwork.Kind, timeout: TimeInterval) async -> Result {
+        await withCheckedContinuation { callback in
+            let settings = URLSessionConfiguration.ephemeral
+            settings.httpCookieStorage = nil
+            settings.httpShouldSetCookies = false
+            settings.httpCookieAcceptPolicy = .never
+            settings.urlCache = nil
+            settings.urlCredentialStorage = nil
+            settings.requestCachePolicy = .reloadIgnoringLocalCacheData
+            settings.timeoutIntervalForRequest = timeout
+            settings.timeoutIntervalForResource = timeout
+            let bridge = PushMediaDownload(kind: kind, completion: callback)
+            let session = URLSession(configuration: settings, delegate: bridge, delegateQueue: nil)
+            var request = URLRequest(url: url, timeoutInterval: timeout)
+            request.setValue(kind.accept, forHTTPHeaderField: "Accept")
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            session.dataTask(with: request).resume()
+            session.finishTasksAndInvalidate()
+        }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        let trust = challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust
+        completionHandler(trust ? .performDefaultHandling : .cancelAuthenticationChallenge, nil)
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        accepted = (response as? HTTPURLResponse)?.statusCode == 200 && kind.allows(response.mimeType)
+            && (kind == .document || response.expectedContentLength <= Int64(kind.limit))
+        rejected = !accepted
+        completionHandler(accepted ? .allow : .cancel)
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard accepted, !rejected else { return }
+        let count = kind.limit - received.count
+        if kind == .document {
+            let start = max(0, received.count - 7)
+            received.append(data.prefix(count))
+            if received.count == kind.limit || received.range(of: Data("</head>".utf8), in: start..<received.count) != nil {
+                dataTask.cancel()
+            }
+        } else if data.count <= count {
+            received.append(data)
+        } else {
+            rejected = true
+            dataTask.cancel()
+        }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let code = (error as? URLError)?.code
+        let valid = accepted && !rejected && !received.isEmpty && (error == nil || (kind == .document && code == .cancelled))
+        let retry = code == .networkConnectionLost || code == .cannotConnectToHost || code == .timedOut
+        completion.resume(returning: Result(data: valid ? received : nil, retry: !rejected && retry))
+    }
+}
+
+/// Fail closed for hostnames resolving to any local, private, link-local, multicast
+/// or reserved destination. Resolver work is off the cooperative actor pool.
+enum PushMediaDNS {
+    private final class Gate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: CheckedContinuation<Bool, Never>?
+        init(_ result: CheckedContinuation<Bool, Never>) { self.result = result }
+        func complete(_ allowed: Bool) {
+            lock.lock()
+            let receiver = result
+            result = nil
+            lock.unlock()
+            receiver?.resume(returning: allowed)
+        }
+    }
+    static func allowed(_ host: String) async -> Bool {
+        await withCheckedContinuation { continuation in
+            let gate = Gate(continuation)
+            let queue = DispatchQueue.global(qos: .utility)
+            // Cold iOS resolvers can exceed 2.5 s. Keep the same address
+            // checks and bound this lookup within the overall request deadline.
+            queue.asyncAfter(deadline: .now() + 6) { gate.complete(false) }
+            queue.async { gate.complete(check(host)) }
+        }
+    }
+    private static func check(_ host: String) -> Bool {
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &result) == 0, let addresses = result else { return false }
+        defer { freeaddrinfo(addresses) }
+        while let node = result {
+            defer { result = node.pointee.ai_next }
+            guard let raw = node.pointee.ai_addr else { return false }
+            switch node.pointee.ai_family {
+            case AF_INET:
+                let ip = raw.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+                guard publicIPv4(UInt32(bigEndian: ip)) else { return false }
+            case AF_INET6:
+                var ip = raw.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                let bytes = withUnsafeBytes(of: &ip) { Array($0) }
+                if bytes.prefix(12).elementsEqual([0,100,255,155,0,0,0,0,0,0,0,0]) {
+                    guard publicIPv4(bytes.suffix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }) else { return false }
+                } else {
+                    guard (0x20...0x3f).contains(bytes[0]), !bytes.starts(with: [0x20,0x01,0x0d,0xb8]),
+                          !bytes.starts(with: [0x20,0x02]) else { return false }
+                }
+            default: return false
+            }
+        }
+        return true
+    }
+    static func publicIPv4(_ ip: UInt32) -> Bool {
+        let a = ip >> 24, b = (ip >> 16) & 255, c = (ip >> 8) & 255
+        if a == 0 || a == 10 || a == 127 || a >= 224 { return false }
+        if a == 100 && (64...127).contains(b) { return false }
+        if a == 169 && b == 254 || a == 172 && (16...31).contains(b) { return false }
+        if a == 192 && (b == 168 || b == 0 || (b == 88 && c == 99)) { return false }
+        if a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)) { return false }
+        return !(a == 203 && b == 0 && c == 113)
+    }
+}
+
+struct PushArtwork: View {
+    let primary: URL?
+    let page: URL?
+    let purpose: PushMediaPurpose
+    var fit = false
+    var onImage: ((UIImage?) -> Void)?
+    var podcastName: String? = nil
+    var podcastHost: String? = nil
+    @State private var content: UIImage?
+    @State private var displayed: [String]?
+    @Environment(\.scenePhase) private var phase
+    @State private var retry = 0
+
+    private var identity: [String] { [primary?.absoluteString ?? "", page?.absoluteString ?? "", purpose.rawValue] }
+
+    var body: some View {
+        let id = identity
+        let current = displayed == id ? content : nil
+        return GeometryReader { geometry in
+            ZStack {
+                if let current {
+                    Image(uiImage: current).resizable().aspectRatio(contentMode: fit ? .fit : .fill)
+                } else if purpose == .citation {
+                    Color(red: 0.96, green: 0.93, blue: 0.94)
+                        .overlay { Image(systemName: "link").resizable().scaledToFit()
+                            .foregroundColor(NuriTheme.accent).padding(geometry.size.width * 0.24) }
+                } else if let name = podcastName {
+                    Color(red: 118/255, green: 60/255, blue: 83/255)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(name.count == 4 && name.unicodeScalars.allSatisfy({ $0.properties.isIdeographic })
+                             ? String(name.prefix(2)) + "\n" + String(name.suffix(2)) : name)
+                            .font(NuriTheme.font(26, bold: true, serif: true))
+                            .lineLimit(2).minimumScaleFactor(0.57)
+                        if let host = podcastHost {
+                            Text(host).font(NuriTheme.font(9)).lineLimit(2)
+                        }
+                    }
+                    .foregroundColor(Color(red: 1, green: 0.95, blue: 0.9))
+                    .padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                } else {
+                    Image("AlphaPushPlaceholder").resizable().scaledToFill()
+                }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height).clipped()
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityIdentifier(current == nil ? "push-artwork-fallback" : "push-artwork-loaded")
+        .accessibilityLabel(page?.host ?? primary?.host ?? "Nuri")
+        .task(id: id + [String(retry)]) {
+            if displayed == id && content != nil { return }
+            displayed = nil
+            content = nil
+            onImage?(nil)
+            guard primary != nil || page != nil else { return }
+            var loaded = await PushMediaLoader.shared.image(primary: primary, page: page, purpose: purpose)
+            if loaded == nil {
+                // A cold connection or a queue of thumbnails can exhaust the first
+                // deadline. Retry once after the shared negative cache expires.
+                do { try await Task.sleep(nanoseconds: 8_250_000_000) } catch { return }
+                guard !Task.isCancelled, phase == .active, identity == id else { return }
+                loaded = await PushMediaLoader.shared.image(primary: primary, page: page, purpose: purpose)
+            }
+            guard !Task.isCancelled, identity == id else { return }
+            displayed = id
+            content = loaded
+            onImage?(loaded)
+        }
+        .onChange(of: phase) { if $0 == .active && content == nil { retry += 1 } }
+    }
+}
+
+
+#if !NURI_PUBLIC
+// MARK: - Saved pushes and delivery history
+private extension ForYouItem {
+    // Keep album membership tied to the server feedback identity.
+    var shelfKey: String { reference.link().key }
+    var shelfAudio: Bool {
+        // A feedback-only row can lack a synopsis. Resolve its text on demand.
+        reference.kind != .localActivity && reference.template != "U7" &&
+            reference.template != "U6" && (hasNarration != false || canListen)
+    }
+    var hasArt: Bool { image != nil || previewPage != nil }
+}
+
+private enum ShelfCover: Equatable, Codable {
+    case preset(Int)
+    case thumbnail(String)
+}
+
+private struct ShelfAlbum: Codable, Identifiable, Equatable {
+    static let inbox = ShelfAlbum(id: "inbox", name: "未分类")
+    let id: String
+    var name: String
+    var art: ShelfCover?
+}
+
+// Only per-account local fields live here. Saved/disliked/revisions stay in
+// the original history, avoiding an independent second bookmark database.
+private struct ShelfMetadata: Codable {
+    var albums = [ShelfAlbum]()
+    var membership = [String: String]()
+    var savedAt = [String: Date]()
+
+    mutating func clear(_ key: String) {
+        membership[key] = nil
+        savedAt[key] = nil
+        for i in albums.indices where albums[i].art == .thumbnail(key) {
+            albums[i].art = nil
+        }
+    }
+
+    mutating func delete(_ id: String) {
+        guard id != ShelfAlbum.inbox.id else { return }
+        albums.removeAll { $0.id == id }
+        membership = membership.filter { $0.value != id }
+    }
+
+    func contains(_ id: String) -> Bool {
+        id == ShelfAlbum.inbox.id || albums.contains { $0.id == id }
+    }
+
+    func valid(_ name: String, editing: String?) -> Bool {
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !title.isEmpty && title.count <= 24 &&
+            !["未分类", "未分類", "Unsorted"].contains { $0.localizedCaseInsensitiveCompare(title) == .orderedSame } &&
+            !albums.contains { $0.id != editing && $0.name.localizedCaseInsensitiveCompare(title) == .orderedSame }
+    }
+}
+
+private extension ForYouHistory {
+    @discardableResult
+    mutating func pruneDeliveries(now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        guard let previous = deliveries,
+              let start = calendar.date(byAdding: .day, value: -14, to: calendar.startOfDay(for: now)) else { return false }
+        let kept = previous.filter { $0.seenAt >= start }
+        guard previous.count != kept.count else { return false }
+        deliveries = kept
+        return true
+    }
+
+    mutating func rememberDeliveries(_ items: [ForYouItem], now: Date = Date(), calendar: Calendar = .current) {
+        // In this collection seenAt always comes from sent_at. Never use the
+        // separate feed's first-seen timestamps for delivery ordering or expiry.
+        let combined = ((deliveries ?? []) + items).filter { $0.deliveryID != nil }.sorted {
+            $0.seenAt == $1.seenAt ? ($0.deliveryID ?? "") < ($1.deliveryID ?? "") : $0.seenAt > $1.seenAt
+        }
+        var ids = Set<String>(), keys = Set<String>()
+        deliveries = combined.filter { item in
+            guard let id = item.deliveryID, ids.insert(id).inserted else { return false }
+            return keys.insert(item.shelfKey).inserted
+        }
+        pruneDeliveries(now: now, calendar: calendar)
+    }
+}
+
+private struct ShelfEntry: Identifiable {
+    let content: ForYouItem
+    let date: Date?
+    let album: String
+    var id: String { content.shelfKey }
+}
+
+private struct ShelfState {
+    let albums: [ShelfAlbum]
+    let entries: [ShelfEntry]
+    let history: [ForYouItem]
+
+    init(_ source: ForYouHistory) {
+        let metadata = source.shelf ?? ShelfMetadata()
+        albums = metadata.albums
+        history = source.deliveries ?? []
+        var keys = Set<String>()
+        let known = Dictionary((source.recent + (source.deliveries ?? [])).map { ($0.shelfKey, $0) },
+                               uniquingKeysWith: { current, _ in current })
+        entries = source.saved.compactMap { saved in
+            let key = saved.shelfKey
+            guard keys.insert(key).inserted else { return nil }
+            var item = saved
+            if let other = known[key] {
+                item.image = item.image ?? other.image
+                item.previewPage = item.previewPage ?? other.previewPage
+                item.summary = item.summary ?? other.summary
+                item.hasNarration = item.hasNarration ?? other.hasNarration
+            }
+            let id = metadata.membership[key].flatMap { metadata.contains($0) ? $0 : nil } ?? ShelfAlbum.inbox.id
+            return ShelfEntry(content: item, date: metadata.savedAt[key], album: id)
+        }
+    }
+
+    func items(in id: String, oldestFirst: Bool = false) -> [ForYouItem] {
+        let list = entries.filter { $0.album == id }.map(\.content)
+        return oldestFirst ? Array(list.reversed()) : list
+    }
+    func tracks(in id: String, oldestFirst: Bool = false) -> [ForYouItem] {
+        items(in: id, oldestFirst: oldestFirst).filter(\.shelfAudio)
+    }
+}
+
+@MainActor private final class ShelfStore: ObservableObject {
+    let userID: String
+    let service: ForYouService
+    let onUnauthorized: () -> Void
+    @Published private(set) var state: ShelfState
+    @Published private(set) var busy = false
+    @Published var failure: String?
+    @Published var reader: ShelfReader?
+    @Published var showingPicker = false
+    var dates: ShelfDate { ShelfDate(language: language) }
+    @Published var staleFeedback = false
+    @Published var staleHistory = false
+    private var submitTask: Task<Void, Never>?
+    private var previousRequest: PushFeedbackRequest?
+    private var feedbackID = UUID()
+    private var historyID = UUID()
+    var language: ForYouLanguage { service.language }
+
+    init(userID: String, service: ForYouService, onUnauthorized: @escaping () -> Void) {
+        self.userID = userID
+        self.service = service
+        self.onUnauthorized = onUnauthorized
+        state = ShelfState(ForYouHistory.read(userID: userID))
+    }
+    static func isSaved(userID: String, item: ForYouItem) -> Bool {
+        ForYouHistory.read(userID: userID).saved.contains { $0.shelfKey == item.shelfKey }
+    }
+    static func tracks(userID: String, albumID: String, oldestFirst: Bool) -> [ForYouItem] {
+        ShelfState(ForYouHistory.read(userID: userID)).tracks(in: albumID, oldestFirst: oldestFirst)
+    }
+    func reload() { state = ShelfState(ForYouHistory.read(userID: userID)) }
+    func cancel() {
+        feedbackID = UUID()
+        historyID = UUID()
+        submitTask?.cancel()
+        submitTask = nil
+        busy = false
+    }
+    func refreshFeedback() async {
+        let id = UUID()
+        feedbackID = id
+        do {
+            let records = try await PushFeedbackClient(token: service.token).all()
+            guard !Task.isCancelled, id == feedbackID else { return }
+            var history = ForYouHistory.read(userID: userID)
+            for record in records.reversed() { history.apply(record) }
+            history.persist(userID: userID)
+            staleFeedback = false
+            reload()
+        } catch AlphaAPIError.unauthorized {
+            if !Task.isCancelled, id == feedbackID { onUnauthorized() }
+        } catch {
+            if !Task.isCancelled, id == feedbackID { staleFeedback = true }
+        }
+    }
+    func refreshHistory() async {
+        let request = UUID()
+        historyID = request
+        reload()
+        let known = Set(state.history.compactMap(\.deliveryID))
+        let response = await service.delivered(excluding: known)
+        guard request == historyID, !Task.isCancelled else { return }
+        switch response {
+        case .history(let rows):
+            var history = ForYouHistory.read(userID: userID)
+            history.rememberDeliveries(rows)
+            history.persist(userID: userID)
+            staleHistory = false
+            reload()
+        case .unauthorized: onUnauthorized()
+        default: staleHistory = true
+        }
+    }
+
+    var albums: [ShelfAlbum] { [.inbox] + state.albums }
+    func album(_ id: String) -> ShelfAlbum? { albums.first { $0.id == id } }
+    func entry(_ item: ForYouItem) -> ShelfEntry? { state.entries.first { $0.id == item.shelfKey } }
+    func isSaved(_ item: ForYouItem) -> Bool { entry(item) != nil }
+    func title(_ album: ShelfAlbum) -> String { album == .inbox ? label("未分类", "Unsorted") : album.name }
+    func matches(_ album: ShelfAlbum, query: String) -> Bool {
+        query.isEmpty || title(album).localizedCaseInsensitiveContains(query)
+    }
+    func label(_ chinese: String, _ english: String) -> String {
+        if language.code == "en" { return english }
+        if language.code == "zh-TW" { return chinese.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? chinese }
+        return chinese
+    }
+    func count(_ n: Int) -> String { label("\(n) 篇", n == 1 ? "1 item" : "\(n) items") }
+    var conflict: String { label("状态已变化，请核对后重新选择。", "Changes detected. Review the latest list and choose again.") }
+
+    private func edit(_ action: (inout ShelfMetadata) -> Bool) -> Bool {
+        guard !busy, ForYouReference.validID(userID) else { return false }
+        var history = ForYouHistory.read(userID: userID)
+        var metadata = history.shelf ?? ShelfMetadata()
+        guard action(&metadata) else { failure = conflict; reload(); return false }
+        history.shelf = metadata
+        history.persist(userID: userID)
+        reload()
+        return true
+    }
+
+    func valid(_ name: String, editing: String? = nil) -> Bool {
+        ShelfMetadata(albums: state.albums).valid(name, editing: editing)
+    }
+    @discardableResult func putAlbum(name: String, art: ShelfCover?, editing: String? = nil) -> String? {
+        let value = ShelfAlbum(id: editing ?? UUID().uuidString,
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines), art: art)
+        let applied = edit { metadata in
+            guard metadata.valid(name, editing: editing) else { return false }
+            if let editing {
+                guard let index = metadata.albums.firstIndex(where: { $0.id == editing }) else { return false }
+                metadata.albums[index] = value
+            } else { metadata.albums.insert(value, at: 0) }
+            return true
+        }
+        return applied ? value.id : nil
+    }
+    func reorder(_ from: IndexSet, to: Int) {
+        _ = edit { metadata in
+            guard metadata.albums == state.albums else { return false }
+            metadata.albums.move(fromOffsets: from, toOffset: to)
+            return true
+        }
+    }
+    func delete(_ id: String) {
+        _ = edit { metadata in
+            guard id != ShelfAlbum.inbox.id, metadata.contains(id) else { return false }
+            metadata.delete(id)
+            return true
+        }
+    }
+
+    // An existing bookmark moves locally. Only transitions between saved
+    // and unsaved submit feedback, never a second save for an album edit.
+    func save(_ items: [ForYouItem], to target: String, done: @escaping () -> Void) {
+        guard !busy, !items.isEmpty else { return }
+        let history = ForYouHistory.read(userID: userID)
+        let keys = Set(items.map(\.shelfKey))
+        let saved = Set(history.saved.map(\.shelfKey))
+        if saved.isSuperset(of: keys) {
+            if edit({ metadata in
+                guard metadata.contains(target) else { return false }
+                for key in keys { metadata.membership[key] = target }
+                return true
+            }) { done() }
+        } else if items.count == 1 && !isSaved(items[0]) && album(target) != nil {
+            submit(items, target: target, done: done)
+        } else { reload(); failure = conflict }
+    }
+    func remove(_ items: [ForYouItem], done: @escaping () -> Void = {}) {
+        submit(items, target: nil, done: done)
+    }
+
+    private func submit(_ items: [ForYouItem], target: String?, done: @escaping () -> Void) {
+        guard !busy, !items.isEmpty, ForYouReference.validID(userID) else { return }
+        busy = true
+        failure = nil
+        let saving = target != nil
+        submitTask = Task { @MainActor in
+            defer { if !Task.isCancelled { busy = false; submitTask = nil } }
+            for item in items {
+                guard !Task.isCancelled else { return }
+                let link = item.reference.link(language.code)
+                let current = ForYouHistory.read(userID: userID)
+                let revision = current.revisions?[link.key] ?? 0
+                let saved = current.saved.contains { $0.shelfKey == link.key }
+                guard saved != saving else {
+                    if !saving { continue }
+                    reload(); failure = conflict; return
+                }
+                if let target {
+                    guard !item.hasEnded(), (current.shelf ?? ShelfMetadata()).contains(target) else {
+                        reload()
+                        failure = item.hasEnded() ? language.activityEnded : conflict
+                        return
+                    }
+                }
+                let action = saving ? "save" : "unsave"
+                let request: PushFeedbackRequest
+                if let prior = previousRequest, prior.action == action, prior.link.key == link.key, prior.revision == revision {
+                    request = prior // Preserve the idempotency key after an ambiguous transport failure.
+                } else { request = PushFeedbackRequest(link: link, action: action, revision: revision, reasons: nil) }
+                previousRequest = request
+                do {
+                    let record = try await PushFeedbackClient(token: service.token).submit(request)
+                    guard !Task.isCancelled else { return }
+                    previousRequest = nil
+                    var latest = ForYouHistory.read(userID: userID)
+                    guard (latest.revisions?[link.key] ?? 0) <= record.revision else { reload(); failure = conflict; return }
+                    latest.apply(record, known: item)
+                    var moved = true
+                    if let target, record.saved {
+                        var metadata = latest.shelf ?? ShelfMetadata()
+                        if metadata.savedAt[link.key] == nil { metadata.savedAt[link.key] = Date() }
+                        if metadata.contains(target) { metadata.membership[link.key] = target }
+                        else { moved = false }
+                        latest.shelf = metadata
+                    }
+                    latest.persist(userID: userID)
+                    reload()
+                    guard moved, record.saved == saving else { failure = conflict; return }
+                } catch AlphaAPIError.unauthorized {
+                    if !Task.isCancelled { onUnauthorized() }
+                    return
+                } catch AlphaAPIError.http(409, let code) {
+                    guard !Task.isCancelled else { return }
+                    previousRequest = nil
+                    await refreshFeedback()
+                    if !Task.isCancelled {
+                        failure = code == "PUSH_CONTENT_UNAVAILABLE"
+                            ? label("来源暂不可用，本次操作未保存。", "This source is unavailable. The change was rejected.")
+                            : conflict
+                    }
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    reload()
+                    failure = label("部分更改未确认。请检查网络并重试。", "Some changes could not be confirmed. Check your connection and retry.")
+                    return
+                }
+            }
+            reload()
+            done()
+        }
+    }
+}
+
+private enum ShelfRoute {
+    case all, history, albums, album(String)
+}
+
+private struct ShelfReader: Identifiable {
+    let item: ForYouItem
+    var album: String?
+    var ascending = false
+    var id: String { item.shelfKey }
+}
+
+private struct PushShelf: View {
+    @StateObject private var shelf: ShelfStore
+    @Environment(\.dismiss) private var dismiss
+
+    init(userID: String, service: ForYouService, onUnauthorized: @escaping () -> Void) {
+        _shelf = StateObject(wrappedValue: ShelfStore(userID: userID, service: service, onUnauthorized: onUnauthorized))
+    }
+
+    var body: some View {
+        Group {
+            if #available(iOS 16.0, *) {
+                NavigationStack { ShelfHome(close: { dismiss() }) }
+            } else {
+                NavigationView { ShelfHome(close: { dismiss() }) }.navigationViewStyle(.stack)
+            }
+        }
+        .environmentObject(shelf)
+        .tint(NuriTheme.accent)
+        .fullScreenCover(item: $shelf.reader, onDismiss: { shelf.reload() }) { route in
+            let queue = route.album.map { shelf.state.tracks(in: $0, oldestFirst: route.ascending) } ?? []
+            ForYouDetail(userID: shelf.userID, item: route.item, service: shelf.service, today: queue,
+                         albumID: route.album, albumOldestFirst: route.ascending,
+                         onHistoryChanged: { shelf.reload() }, onExit: { shelf.reader = nil },
+                         onUnauthorized: shelf.onUnauthorized)
+        }
+        .task { await shelf.refreshFeedback() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in shelf.reload() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in shelf.reload() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in shelf.reload() }
+        .onDisappear { shelf.cancel() }
+    }
+}
+
+private struct PushShelfPicker: View {
+    @StateObject private var shelf: ShelfStore
+    let item: ForYouItem
+    let onChanged: () -> Void
+
+    init(userID: String, item: ForYouItem, service: ForYouService, onUnauthorized: @escaping () -> Void,
+         onChanged: @escaping () -> Void) {
+        _shelf = StateObject(wrappedValue: ShelfStore(userID: userID, service: service, onUnauthorized: onUnauthorized))
+        self.item = item
+        self.onChanged = onChanged
+    }
+    var body: some View {
+        ShelfPicker(items: [item], done: onChanged)
+            .environmentObject(shelf)
+            .onDisappear { shelf.cancel(); onChanged() }
+    }
+}
+
+private struct ShelfDestination: View {
+    let route: ShelfRoute
+    var body: some View {
+        switch route {
+        case .all: ShelfAll()
+        case .history: ShelfHistory()
+        case .albums: ShelfManagement()
+        case .album(let id): ShelfDetail(id: id)
+        }
+    }
+}
+
+private struct ShelfScreen: ViewModifier {
+    @EnvironmentObject private var shelf: ShelfStore
+    func body(content: Content) -> some View {
+        content.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(NuriBackground()).foregroundColor(NuriTheme.ink)
+            .navigationBarBackButtonHidden(true).navigationBarHidden(true)
+            .disabled(shelf.busy)
+            .overlay { if shelf.busy { ProgressView().padding(18).shelfSurface(18) } }
+            .alert(shelf.label("请检查收藏", "Check your bookmarks"), isPresented: Binding(
+                get: { shelf.failure != nil && !shelf.showingPicker },
+                set: { if !$0 { shelf.failure = nil } }
+            )) { Button(shelf.label("好", "OK"), role: .cancel) {} } message: { Text(shelf.failure ?? "") }
+    }
+}
+
+private struct ShelfDate {
+    let language: ForYouLanguage
+    func string(_ date: Date, _ format: String) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: language.code)
+        f.dateFormat = format
+        return f.string(from: date)
+    }
+    func label(_ date: Date) -> String { string(date, language.code == "en" ? "MMM d" : "M月d日") }
+    func day(_ date: Date) -> String {
+        if Calendar.current.isDateInToday(date) { return language.copy("Today", "今天", "今天") }
+        if Calendar.current.isDateInYesterday(date) { return language.copy("Yesterday", "昨天", "昨天") }
+        return label(date)
+    }
+}
+
+private struct ShelfArt: View {
+    let item: ForYouItem
+    var radius: CGFloat = 14
+    var body: some View {
+        ForYouCover(item: item)
+            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
+private struct ShelfCoverArt: View {
+    @EnvironmentObject private var shelf: ShelfStore
+    let art: ShelfCover
+    var radius: CGFloat = 14
+    var body: some View {
+        Group {
+            if case .thumbnail(let key) = art, let item = shelf.state.entries.first(where: { $0.id == key })?.content {
+                ShelfArt(item: item, radius: radius)
+            } else if case .preset(let index) = art, (0..<9).contains(index) {
+                Image("PushShelfCover\(index)").resizable().scaledToFill().accessibilityHidden(true)
+            } else {
+                Color.white.opacity(0.54).overlay(NuriIcon(name: "folder"))
+            }
+        }.clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous)).accessibilityHidden(true)
+    }
+}
+
+private extension View {
+    @ViewBuilder func shelfList() -> some View {
+        if #available(iOS 16, *) { scrollContentBackground(.hidden) }
+        else { self }
+    }
+    func shelfScreen() -> some View { modifier(ShelfScreen()) }
+    func shelfSurface(_ radius: CGFloat = 28) -> some View {
+        background {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(Color(red: 1, green: 0.99, blue: 0.98).opacity(0.78))
+                .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(.white.opacity(0.56)))
+                .shadow(color: NuriTheme.title.opacity(0.055), radius: 9, y: 4)
+        }
+    }
+}
+
+private struct ShelfIcon: View {
+    let icon: String
+    let label: String
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            NuriIcon(name: icon, size: 18).frame(width: 32, height: 32)
+                .background(GlassLens()).frame(width: 44, height: 44).contentShape(Rectangle())
+        }.buttonStyle(StableButtonStyle()).accessibilityLabel(label)
+    }
+}
+
+private struct ShelfHeader<Trailing: View>: View {
+    @EnvironmentObject private var shelf: ShelfStore
+    let title: String
+    var close = false
+    var back: (() -> Void)?
+    @ViewBuilder let trailing: () -> Trailing
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        HStack(spacing: 6) {
+            ShelfIcon(icon: close ? "xmark" : "chevron.left", label: close ? shelf.label("关闭", "Close") : shelf.label("返回", "Back")) { if let back { back() } else { dismiss() } }
+            Text(title).font(NuriTheme.font(32, bold: true, serif: true)).foregroundColor(NuriTheme.title)
+                .lineLimit(1).minimumScaleFactor(0.65)
+            Spacer(minLength: 0)
+            HStack(spacing: 0) { trailing() }.font(NuriTheme.font(16)).foregroundColor(NuriTheme.accent)
+        }.padding(.horizontal, 12).padding(.vertical, 5)
+    }
+}
+
+private struct ShelfSearch: View {
+    @Binding var query: String
+    let prompt: String
+    var body: some View {
+        HStack {
+            NuriIcon(name: "magnifyingglass", size: 18)
+            TextField(prompt, text: $query).submitLabel(.search)
+            if !query.isEmpty { Button { query = "" } label: { NuriIcon(name: "xmark.circle.fill", size: 16) } }
+        }.font(NuriTheme.font(16)).padding(.horizontal, 14).frame(height: 44)
+            .background(NuriTheme.accent.opacity(0.08), in: Capsule())
+    }
+}
+
+private struct ShelfHome: View {
+    let close: () -> Void
+    @EnvironmentObject private var shelf: ShelfStore
+    @State private var search = false
+    @State private var query = ""
+    @State private var creating = false
+    private var results: [ShelfEntry] {
+        let posts = shelf.state.entries
+        return query.isEmpty ? Array(posts.prefix(4)) : posts.filter { $0.content.title.localizedCaseInsensitiveContains(query) }
+    }
+    var body: some View {
+        VStack(spacing: 0) {
+            ShelfHeader(title: shelf.label("我的收藏", "My bookmarks"), back: close) {
+                ShelfIcon(icon: search ? "xmark" : "magnifyingglass", label: shelf.label("搜索", "Search")) { search.toggle(); query = "" }
+                ShelfIcon(icon: "plus", label: shelf.label("新建合集", "New collection")) { creating = true }
+            }
+            ScrollView {
+                VStack(spacing: 16) {
+                    if shelf.staleFeedback {
+                        Button(shelf.label("无法同步收藏，轻点重试", "Couldn’t sync bookmarks. Tap to retry.")) { Task { await shelf.refreshFeedback() } }
+                            .font(NuriTheme.font(14)).foregroundColor(NuriTheme.accent)
+                    }
+                    if search { ShelfSearch(query: $query, prompt: shelf.label("搜索收藏和合集", "Search bookmarks and collections")).padding(.horizontal, 20) }
+                    heading("folder", shelf.label("合集", "Collections"), shelf.label("编辑", "Edit"), .albums)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(alignment: .top, spacing: 10) {
+                            ForEach(shelf.albums.filter { shelf.matches($0, query: query) }) { album in
+                                let items = shelf.state.items(in: album.id)
+                                NavigationLink(destination: ShelfDestination(route: .album(album.id))) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        ShelfAlbumCover(album: album, items: items).frame(width: 114, height: 88)
+                                        Text(shelf.title(album)).font(NuriTheme.font(14, bold: true)).lineLimit(1)
+                                        Text(shelf.count(items.count)).font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+                                    }.frame(width: 114, alignment: .leading)
+                                }.buttonStyle(StableButtonStyle()).accessibilityIdentifier("album-" + album.id)
+                            }
+                        }.padding(.horizontal, 12)
+                    }
+                    heading("bookmark", query.isEmpty ? shelf.label("最近收藏", "Recently saved") : shelf.label("搜索结果", "Results"), shelf.label("查看全部", "See all"), .all)
+                    ShelfGrid(entries: results).padding(.horizontal, 12)
+                    NavigationLink(destination: ShelfDestination(route: .history)) {
+                        HStack(spacing: 10) {
+                            NuriIcon(name: "clock.arrow.circlepath", size: 22)
+                            Text(shelf.label("历史记录", "History")).font(NuriTheme.font(18, bold: true)).foregroundColor(NuriTheme.title)
+                            Text(shelf.label("近 15 天", "Last 15 days")).font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary)
+                            Spacer()
+                            NuriIcon(name: "chevron.right", size: 16)
+                        }.padding(.horizontal, 16).frame(minHeight: 58).shelfSurface(24)
+                    }.buttonStyle(StableButtonStyle()).padding(.horizontal, 12).accessibilityIdentifier("pushHistory")
+                }.padding(.top, 10).padding(.bottom, 22)
+            }.modifier(InteractivePushKeyboard()).refreshable { await shelf.refreshFeedback() }
+        }.shelfScreen().sheet(isPresented: $creating) { ShelfEditor() }
+    }
+    private func heading(_ symbol: String, _ text: String, _ link: String, _ route: ShelfRoute) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol).font(.system(size: 18))
+            Text(text).font(NuriTheme.font(20, bold: true))
+            Spacer()
+            NavigationLink(destination: ShelfDestination(route: route)) {
+                HStack(spacing: 4) {
+                    Text(link).font(NuriTheme.font(14))
+                    if case .all = route { NuriIcon(name: "chevron.right", size: 14) }
+                }.foregroundColor(NuriTheme.accent).frame(minHeight: 32)
+            }
+        }.foregroundColor(NuriTheme.title).padding(.horizontal, 24)
+    }
+}
+
+private struct ShelfAlbumCover: View {
+    let album: ShelfAlbum
+    let items: [ForYouItem]
+    var body: some View {
+        HStack(spacing: 2) {
+            if let art = album.art { ShelfCoverArt(art: art, radius: 0) }
+            else if let first = items.first {
+                ShelfArt(item: first, radius: 0)
+                if items.count > 1 {
+                    VStack(spacing: 2) {
+                        ForEach(Array(items.dropFirst().prefix(2))) { post in
+                            ShelfArt(item: post, radius: 0)
+                        }
+                    }.frame(width: 37)
+                }
+            } else {
+                Color.white.opacity(0.48).overlay(NuriIcon(name: album == .inbox ? "bookmark" : "folder"))
+            }
+        }.clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+}
+
+private struct ShelfGrid: View {
+    let entries: [ShelfEntry]
+    @State private var picker: ForYouItem?
+    @EnvironmentObject private var shelf: ShelfStore
+    var body: some View {
+        if entries.isEmpty {
+            Text(shelf.label("暂无符合条件的收藏", "No matching bookmarks")).font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary)
+                .frame(maxWidth: .infinity, minHeight: 130)
+        } else {
+            HStack(alignment: .top, spacing: 12) {
+                column(0)
+                column(1)
+            }.sheet(item: $picker) { ShelfPicker(items: [$0]) }
+        }
+    }
+    private func column(_ parity: Int) -> some View {
+        LazyVStack(spacing: 12) {
+            ForEach(entries.enumerated().filter { $0.offset % 2 == parity }.map(\.element)) { item in
+                let full = item.content.hasArt && item.content.reference.kind == .dailyVideo
+                Button { shelf.reader = ShelfReader(item: item.content) } label: {
+                    card(item, full)
+                }.buttonStyle(StableButtonStyle())
+                .overlay(alignment: .topTrailing) {
+                    Menu {
+                        Button(shelf.label("移至合集", "Move to collection")) { picker = item.content }
+                        Button(shelf.label("取消收藏", "Remove bookmark"), role: .destructive) { shelf.remove([item.content]) }
+                    } label: {
+                        Image(systemName: "ellipsis").font(.system(size: 16)).foregroundColor(full ? .white : NuriTheme.secondary)
+                            .frame(width: 40, height: 40).contentShape(Rectangle())
+                    }.accessibilityLabel(shelf.label("收藏选项", "Bookmark options"))
+                }
+            }
+        }.frame(maxWidth: .infinity)
+    }
+    @ViewBuilder private func card(_ entry: ShelfEntry, _ full: Bool) -> some View {
+        let post = entry.content
+        let date = (entry.date.map { shelf.dates.day($0) + " · " } ?? "") + post.reference.label(shelf.language)
+        if full {
+            VStack(alignment: .leading, spacing: 4) {
+                Spacer(minLength: 68)
+                Text(date).font(NuriTheme.font(12))
+                Text(post.title).font(NuriTheme.font(18, bold: true))
+            }.padding(12).frame(maxWidth: .infinity, minHeight: 152, alignment: .bottomLeading)
+                .foregroundColor(.white)
+                .background(LinearGradient(colors: [.clear,.black.opacity(0.48)], startPoint: .center, endPoint: .bottom))
+                .background(ShelfArt(item: post)).clipShape(RoundedRectangle(cornerRadius: 22))
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(date).font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+                    .padding(.trailing, 24).padding(.top, 6).padding(.horizontal, 5)
+                Text(post.title).font(NuriTheme.font(18, bold: true))
+                    .lineSpacing(2).foregroundColor(NuriTheme.title).padding(.horizontal, 5)
+                if !post.hasArt, let summary = post.summary, !summary.isEmpty {
+                    Text(String(summary.prefix(76)))
+                        .font(NuriTheme.font(14)).lineSpacing(4).foregroundColor(NuriTheme.secondary).padding(5)
+                } else if post.hasArt {
+                    ShelfArt(item: post, radius: 16).frame(height: 126)
+                }
+            }.fixedSize(horizontal: false, vertical: true).padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading).shelfSurface(22).multilineTextAlignment(.leading)
+        }
+    }
+}
+
+private struct ShelfSort: View {
+    @EnvironmentObject private var shelf: ShelfStore
+    @Binding var ascending: Bool
+    var body: some View {
+        Menu {
+            Button(shelf.label("最近收藏", "Recently saved")) { ascending = false }
+            Button(shelf.label("最早收藏", "Oldest first")) { ascending = true }
+        } label: {
+            HStack { Text(ascending ? shelf.label("最早收藏", "Oldest first") : shelf.label("最近收藏", "Recently saved")); Image(systemName: "chevron.down") }
+                .font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary).frame(minHeight: 36)
+        }
+    }
+}
+
+private struct ShelfAll: View {
+    @EnvironmentObject var shelf: ShelfStore
+    @State private var query = ""
+    @State private var search = false
+    @State private var ascending = false
+    var body: some View {
+        let items = shelf.state.entries.filter { query.isEmpty || $0.content.title.localizedCaseInsensitiveContains(query) }
+        VStack {
+            ShelfHeader(title: shelf.label("全部收藏", "All bookmarks")) {
+                ShelfIcon(icon: search ? "xmark" : "magnifyingglass", label: shelf.label("搜索", "Search")) { search.toggle(); query = "" }
+            }
+            if search { ShelfSearch(query: $query, prompt: shelf.label("搜索收藏", "Search bookmarks")).padding(.horizontal, 20) }
+            HStack {
+                Text(shelf.count(items.count)).font(NuriTheme.font(14))
+                Spacer()
+                ShelfSort(ascending: $ascending)
+            }.padding(.horizontal, 24)
+            ScrollView {
+                ShelfGrid(entries: ascending ? Array(items.reversed()) : items).padding(12)
+            }.modifier(InteractivePushKeyboard())
+        }.shelfScreen()
+    }
+}
+
+private struct ShelfHistory: View {
+    @EnvironmentObject private var shelf: ShelfStore
+    @State private var query = ""
+    @State private var search = false
+    @State private var pick: ForYouItem?
+    @State private var fetching = true
+    var body: some View {
+        let rows = shelf.state.history.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) }
+        let groups = Dictionary(grouping: rows) { Calendar.current.startOfDay(for: $0.seenAt) }
+        VStack(alignment: .leading, spacing: 8) {
+            ShelfHeader(title: shelf.label("历史记录", "History")) {
+                ShelfIcon(icon: search ? "xmark" : "magnifyingglass", label: shelf.label("搜索历史", "Search history")) { search.toggle(); query = "" }
+            }
+            Text(shelf.label("仅保留近 15 天的推送", "Push notifications are kept for 15 days")).font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary).padding(.horizontal, 24)
+            if search { ShelfSearch(query: $query, prompt: shelf.label("搜索历史记录", "Search history")).padding(.horizontal, 20) }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    if shelf.staleHistory {
+                        Button(shelf.label("无法同步推送，轻点重试", "Couldn’t sync notifications. Tap to retry.")) { Task { await shelf.refreshHistory() } }.padding()
+                    } else if fetching && rows.isEmpty { ProgressView().padding() }
+                    else if rows.isEmpty { Text(shelf.label("暂无推送记录", "No notifications")).padding() }
+                    ForEach(groups.keys.sorted(by: >), id: \.self) { date in
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text(shelf.dates.day(date)).font(NuriTheme.font(20, bold: true)).foregroundColor(NuriTheme.title)
+                                if Calendar.current.isDateInToday(date) || Calendar.current.isDateInYesterday(date) {
+                                    Text(shelf.dates.label(date)).font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary)
+                                }
+                            }.padding(.leading, 12)
+                            VStack(spacing: 0) {
+                                ForEach(groups[date] ?? []) { record in
+                                    if record.id != groups[date]?.first?.id { Divider().padding(.leading, 84).padding(.trailing, 16) }
+                                    historyRow(record)
+                                }
+                            }.shelfSurface()
+                        }
+                    }
+                }.padding(12)
+            }.modifier(InteractivePushKeyboard())
+            .refreshable { await shelf.refreshHistory() }
+        }.shelfScreen().task { await shelf.refreshHistory(); fetching = false }
+            .sheet(item: $pick) { ShelfPicker(items: [$0]) }
+    }
+    private func historyRow(_ p: ForYouItem) -> some View {
+        return HStack(spacing: 4) {
+            Button { shelf.reader = ShelfReader(item: p) } label: {
+                HStack(spacing: 12) {
+                    ShelfArt(item: p).frame(width: 60, height: 60)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(p.title).font(NuriTheme.font(14, bold: true))
+                        Text(shelf.dates.string(p.seenAt, "HH:mm") + " · " + p.reference.label(shelf.language))
+                            .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.multilineTextAlignment(.leading).contentShape(Rectangle())
+            }.buttonStyle(StableButtonStyle())
+            CompactAction(icon: shelf.isSaved(p) ? "bookmark.fill" : "bookmark", label: shelf.label("管理收藏", "Manage bookmark")) { pick = p }
+        }.padding(.leading, 12).padding(.trailing, 6).padding(.vertical, 14)
+    }
+}
+
+private struct SelectionMark: View {
+    let selected: Bool
+    var body: some View {
+        Circle().strokeBorder(selected ? NuriTheme.accent : NuriTheme.secondary.opacity(0.6), lineWidth: 1.3)
+            .background(Circle().fill(selected ? NuriTheme.accent : Color.clear))
+            .overlay { if selected { Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundColor(.white) } }
+            .frame(width: 22, height: 22)
+    }
+}
+
+private struct AlbumMark: View {
+    @EnvironmentObject private var shelf: ShelfStore
+    let album: ShelfAlbum
+    var body: some View {
+        if album != .inbox, let art = album.art {
+            ShelfCoverArt(art: art, radius: 13)
+        } else if album != .inbox, let item = shelf.state.items(in: album.id).first {
+            ShelfArt(item: item, radius: 13)
+        } else {
+            RoundedRectangle(cornerRadius: 14).fill(NuriTheme.accent.opacity(0.10))
+                .overlay(NuriIcon(name: album == .inbox ? "bookmark" : "folder"))
+        }
+    }
+}
+
+private struct ShelfPicker: View {
+    @EnvironmentObject private var shelf: ShelfStore
+    @Environment(\.dismiss) private var dismiss
+    let items: [ForYouItem]
+    var done: () -> Void = {}
+    @State private var selection: String?
+    @State private var query = ""
+    @State private var creating = false
+    @State private var created: String?
+    private var saved: Bool { items.count == 1 && shelf.isSaved(items[0]) }
+    private var selected: String? { selection ?? (items.count == 1 ? shelf.entry(items[0])?.album ?? ShelfAlbum.inbox.id : nil) }
+    private func finish(_ id: String) {
+        shelf.save(items, to: id) {
+            done()
+            dismiss()
+        }
+    }
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text(items.count > 1 ? shelf.label("移至合集", "Move to collection") : shelf.label("收藏到", "Save to")).font(NuriTheme.font(24, bold: true, serif: true)).foregroundColor(NuriTheme.title)
+                Spacer()
+                Button(shelf.label("完成", "Done")) { if let id = selected { finish(id) } }
+                    .disabled(selected == nil).frame(minHeight: 44).accessibilityIdentifier("confirmSave")
+            }.padding(.horizontal, 8)
+            ShelfSearch(query: $query, prompt: shelf.label("搜索合集", "Search collections")).padding(.horizontal, 8)
+            ScrollView {
+                VStack(spacing: 2) {
+                    ForEach(shelf.albums.filter { shelf.matches($0, query: query) }) { album in
+                        let checked = selected == album.id
+                        Button { selection = album.id } label: {
+                            HStack(spacing: 12) {
+                                AlbumMark(album: album).frame(width: 46, height: 46)
+                                Text(shelf.title(album)).font(NuriTheme.font(16, bold: checked)).lineLimit(2)
+                                Spacer()
+                                SelectionMark(selected: checked)
+                            }.padding(.horizontal, 12).frame(minHeight: 60)
+                                .background(checked ? NuriTheme.accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 18))
+                                .contentShape(Rectangle())
+                        }.buttonStyle(StableButtonStyle()).accessibilityIdentifier("pick-" + album.id)
+                    }
+                }
+            }.modifier(InteractivePushKeyboard())
+            if let failure = shelf.failure {
+                Text(failure).font(NuriTheme.font(14)).foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
+            HStack {
+                Button { creating = true } label: { Label(shelf.label("新建合集", "New collection"), systemImage: "plus") }
+                    .accessibilityIdentifier("createAlbumFromPost")
+                Spacer()
+                if saved {
+                    Button(shelf.label("取消收藏", "Remove bookmark"), role: .destructive) { shelf.remove(items) { done(); dismiss() } }
+                }
+            }.frame(minHeight: 44).padding(.horizontal, 12)
+        }.font(NuriTheme.font(16)).foregroundColor(NuriTheme.ink)
+            .padding(.horizontal, 12).padding(.top, 24)
+            .background(Color(red: 1, green: 0.97, blue: 0.97).ignoresSafeArea())
+            .tint(NuriTheme.accent).modifier(PushSheetSize(height: saved ? 574 : 564))
+            .interactiveDismissDisabled(shelf.busy)
+            .disabled(shelf.busy)
+            .overlay { if shelf.busy { ProgressView().padding(18).shelfSurface(18) } }
+            .onAppear { shelf.showingPicker = true }
+            .onDisappear { shelf.showingPicker = false; shelf.failure = nil }
+            .sheet(isPresented: $creating, onDismiss: {
+                if let id = created { created = nil; selection = id; finish(id) }
+            }) {
+                ShelfEditor(post: items.first, initial: query) { created = $0 }
+            }
+    }
+}
+
+private struct ShelfEditor: View {
+    @EnvironmentObject private var shelf: ShelfStore
+    @Environment(\.dismiss) private var dismiss
+    let editing: ShelfAlbum?
+    let post: ForYouItem?
+    let commit: (String) -> Void
+    @State private var name: String
+    @State private var art: ShelfCover?
+    @State private var picking = false
+    @State private var deleting = false
+    init(editing: ShelfAlbum? = nil, post: ForYouItem? = nil, initial: String = "", commit: @escaping (String) -> Void = { _ in }) {
+        self.editing = editing
+        self.post = post
+        self.commit = commit
+        _name = State(initialValue: editing?.name ?? initial)
+        _art = State(initialValue: editing?.art)
+    }
+    private var valid: Bool { shelf.valid(name, editing: editing?.id) }
+    private var preview: ForYouItem? {
+        post ?? editing.flatMap { shelf.state.items(in: $0.id).first }
+    }
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack {
+                Text(editing == nil ? shelf.label("新建合集", "New collection") : shelf.label("编辑合集", "Edit collection")).font(NuriTheme.font(24, bold: true, serif: true)).foregroundColor(NuriTheme.title)
+                Spacer()
+                Button(editing == nil ? shelf.label("创建", "Create") : shelf.label("保存", "Save")) {
+                    if let id = shelf.putAlbum(name: name, art: art, editing: editing?.id) {
+                        commit(id)
+                        dismiss()
+                    }
+                }.disabled(!valid).foregroundColor(valid ? NuriTheme.accent : .secondary).frame(minHeight: 44)
+                    .accessibilityIdentifier("commitAlbum")
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    if let p = post {
+                        HStack(spacing: 12) {
+                            ShelfArt(item: p).frame(width: 64, height: 64)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(p.title).font(NuriTheme.font(16, bold: true))
+                                Text(p.reference.label(shelf.language)).font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary)
+                            }
+                            Spacer()
+                        }.padding(12).shelfSurface(22)
+                    }
+                    Text(shelf.label("合集名称", "Collection name")).font(NuriTheme.font(16, bold: true))
+                    HStack {
+                        TextField(shelf.label("输入合集名称", "Name your collection"), text: $name).submitLabel(.done).accessibilityIdentifier("albumName")
+                        if !name.isEmpty { Button { name = "" } label: { NuriIcon(name: "xmark", size: 16) } }
+                    }.padding(.horizontal, 16).frame(height: 54).shelfSurface(18)
+                    if !name.isEmpty && !valid {
+                        Text(name.count > 24 ? shelf.label("名称最多 24 个字", "Use 24 characters or fewer") : shelf.label("请输入有效且不重复的名称", "Choose a different, nonempty name"))
+                            .font(NuriTheme.font(14)).foregroundColor(NuriTheme.accent)
+                    }
+                    Button { picking = true } label: {
+                        HStack(spacing: 14) {
+                            if let art { ShelfCoverArt(art: art).frame(width: 68, height: 68) }
+                            else if let preview { ShelfArt(item: preview).frame(width: 68, height: 68) }
+                            else { NuriIcon(name: "folder").frame(width: 68, height: 68).shelfSurface(14) }
+                            Text(shelf.label("合集封面", "Collection cover"))
+                            Spacer()
+                            Text(shelf.label("更换", "Change")).font(NuriTheme.font(14)).foregroundColor(NuriTheme.accent)
+                            NuriIcon(name: "chevron.right", size: 14)
+                        }
+                    }.buttonStyle(StableButtonStyle())
+                    if editing != nil {
+                        Button(shelf.label("删除合集", "Delete collection"), role: .destructive) { deleting = true }.frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    Button(shelf.label("取消", "Cancel")) { dismiss() }.foregroundColor(NuriTheme.secondary).frame(maxWidth: .infinity, minHeight: 44)
+                }.padding(.vertical, 8)
+            }.modifier(InteractivePushKeyboard())
+        }.padding(.horizontal, 20).padding(.top, 22).font(NuriTheme.font(16)).foregroundColor(NuriTheme.ink)
+            .background(Color(red: 1, green: 0.97, blue: 0.97).ignoresSafeArea())
+            .tint(NuriTheme.accent).modifier(PushSheetSize(height: 480))
+            .sheet(isPresented: $picking) {
+                ScrollView {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 8) {
+                        ForEach(0..<9, id: \.self) { i in
+                            Button { art = .preset(i); picking = false } label: {
+                                ShelfCoverArt(art: .preset(i)).aspectRatio(1, contentMode: .fit)
+                            }.accessibilityLabel(shelf.label("封面 \(i+1)", "Cover \(i+1)"))
+                        }
+                        ForEach(shelf.state.entries.filter { $0.content.hasArt }) { entry in
+                            Button { art = .thumbnail(entry.id); picking = false } label: {
+                                ShelfArt(item: entry.content).aspectRatio(1, contentMode: .fit)
+                            }.accessibilityLabel(entry.content.title)
+                        }
+                    }
+                    Button(shelf.label("使用默认封面", "Use default cover")) { art = nil; picking = false }.padding()
+                }.padding(20).modifier(PushSheetSize(height: 410))
+            }
+            .alert(shelf.label("删除合集？", "Delete collection?"), isPresented: $deleting) {
+                Button(shelf.label("取消", "Cancel"), role: .cancel) {}
+                Button(shelf.label("删除合集", "Delete collection"), role: .destructive) {
+                    if let id = editing?.id { shelf.delete(id) }
+                    dismiss()
+                }
+            } message: { Text(shelf.label("里面的推文将保留在「未分类」中。", "Your bookmarks will move to Unsorted.")) }
+    }
+}
+
+private struct ShelfManagement: View {
+    @EnvironmentObject private var shelf: ShelfStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var edit: ShelfAlbum?
+    @State private var create = false
+    var body: some View {
+        VStack(spacing: 0) {
+            ShelfHeader(title: shelf.label("编辑合集", "Edit collection"), close: true) { Button(shelf.label("完成", "Done")) { dismiss() }.padding(.horizontal, 8) }
+            List {
+                Button { create = true } label: {
+                    Label(shelf.label("新建合集", "New collection"), systemImage: "plus").font(NuriTheme.font(16, bold: true)).foregroundColor(NuriTheme.accent)
+                        .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
+                }.listRowBackground(Color.white.opacity(0.76))
+                Section {
+                    HStack {
+                        NuriIcon(name: "bookmark")
+                        Text(shelf.label("未分类", "Unsorted"))
+                        Spacer()
+                        Text(shelf.count(shelf.state.items(in: ShelfAlbum.inbox.id).count)).font(NuriTheme.font(14))
+                        NuriIcon(name: "lock", size: 16)
+                    }.frame(minHeight: 52).foregroundColor(NuriTheme.secondary)
+                        .listRowBackground(Color.white.opacity(0.56))
+                }
+                Section {
+                    ForEach(shelf.state.albums) { album in
+                        HStack(spacing: 12) {
+                            AlbumMark(album: album).frame(width: 64, height: 64)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(shelf.title(album)).font(NuriTheme.font(18, bold: true)).lineLimit(2)
+                                Text(shelf.count(shelf.state.items(in: album.id).count)).font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary)
+                            }
+                            Spacer()
+                            Button { edit = album } label: { NuriIcon(name: "pencil").frame(width: 36, height: 44) }
+                                .buttonStyle(.borderless).accessibilityLabel(shelf.label("编辑", "Edit") + album.name)
+                        }.frame(minHeight: 78).listRowBackground(Color.white.opacity(0.77))
+                    }.onMove { from, to in shelf.reorder(from, to: to) }
+                }
+            }.listStyle(.insetGrouped).shelfList().environment(\.editMode, .constant(.active))
+        }.font(NuriTheme.font(16)).shelfScreen()
+            .sheet(item: $edit) { ShelfEditor(editing: $0) }
+            .sheet(isPresented: $create) { ShelfEditor() }
+    }
+}
+
+private struct ShelfDetail: View {
+    let id: String
+    @EnvironmentObject private var shelf: ShelfStore
+    @StateObject private var playback = ForYouNarrationPlayback()
+    @Environment(\.alphaVoice) private var voice
+    @State private var playingKey: String?
+    @State private var single = false
+    @State private var loadTask: Task<Void, Never>?
+    @State private var resumeAt: Double = 0
+    @Environment(\.dismiss) private var dismiss
+    @State private var organizing = false
+    @State private var selected: Set<String> = []
+    @State private var moving = false
+    @State private var removing = false
+    @State private var ascending = false
+    @State private var editor: ShelfAlbum?
+    private var items: [ForYouItem] { shelf.state.items(in: id, oldestFirst: ascending) }
+    private var tracks: [ForYouItem] { items.filter(\.shelfAudio) }
+    private var active: ForYouItem? { tracks.first { $0.shelfKey == playingKey } }
+    private var selection: [ForYouItem] { items.filter { selected.contains($0.shelfKey) } }
+    var body: some View {
+        VStack(spacing: 6) {
+            ShelfHeader(title: shelf.album(id).map { shelf.title($0) } ?? shelf.label("合集", "Collections")) {
+                if organizing {
+                    Button(shelf.label("完成", "Done")) { finish() }.padding(.trailing, 6)
+                } else if id != ShelfAlbum.inbox.id {
+                    ShelfIcon(icon: "ellipsis", label: shelf.label("编辑合集", "Edit collection")) { editor = shelf.album(id) }
+                }
+            }
+            HStack {
+                Text(organizing ? shelf.label("已选 \(selection.count) 篇", "\(selection.count) selected") : shelf.count(items.count)).font(NuriTheme.font(14))
+                Spacer()
+                if organizing {
+                    Button(selected.count == items.count ? shelf.label("取消全选", "Deselect all") : shelf.label("全选", "Select all")) {
+                        selected = selected.count == items.count ? [] : Set(items.map(\.shelfKey))
+                    }
+                } else if !items.isEmpty {
+                    Button { organizing = true } label: {
+                        Label(shelf.label("整理", "Organize"), systemImage: "slider.horizontal.3").font(NuriTheme.font(14))
+                            .padding(.horizontal, 12).frame(height: 32).shelfSurface(16)
+                    }.accessibilityIdentifier("organize")
+                }
+            }.padding(.horizontal, 24).frame(minHeight: 40).foregroundColor(NuriTheme.accent)
+            ScrollView {
+                VStack(spacing: 12) {
+                    if !organizing {
+                        if let current = active ?? tracks.first {
+                            ShelfPlayer(item: current, playback: playback, single: $single,
+                                        toggle: { play(current) }, skip: { skip($0) })
+
+                        }
+                        HStack {
+                            Text(shelf.label("合集内容", "Saved items")).font(NuriTheme.font(20, bold: true)).foregroundColor(NuriTheme.title)
+                            Spacer()
+                            ShelfSort(ascending: $ascending)
+                        }.padding(.horizontal, 12)
+                    }
+                    if items.isEmpty {
+                        Text(shelf.label("还没有收藏的推文", "No bookmarks yet")).font(NuriTheme.font(16)).frame(maxWidth: .infinity, minHeight: 160).shelfSurface()
+                    } else {
+                        LazyVStack(spacing: 6) {
+                            ForEach(items) { post in row(post) }
+                        }.padding(organizing ? 8 : 12)
+                            .background(Color.white.opacity(organizing ? 0.7 : 0), in: RoundedRectangle(cornerRadius: 28))
+                    }
+                }.padding(.horizontal, 12).padding(.vertical, 6)
+            }
+            if organizing { actions }
+        }.shelfScreen()
+            .sheet(item: $editor, onDismiss: { if shelf.album(id) == nil { dismiss() } }) { ShelfEditor(editing: $0) }
+            .sheet(isPresented: $moving) { ShelfPicker(items: selection, done: finish) }
+            .alert(shelf.label("取消收藏这 \(selection.count) 篇推文？", "Remove \(selection.count) bookmarks?"), isPresented: $removing) {
+                Button(shelf.label("取消", "Cancel"), role: .cancel) {}
+                Button(shelf.label("取消收藏", "Remove bookmark"), role: .destructive) { shelf.remove(selection, done: finish) }
+            }
+            .onChange(of: items.map(\.shelfKey)) { keys in
+                selected.formIntersection(keys)
+                if keys.isEmpty { finish() }
+            }
+            .onChange(of: tracks.map(\.shelfKey)) { keys in
+                if let playingKey, !keys.contains(playingKey) { stop(reset: true) }
+            }
+            .onChange(of: voice) { _ in stop(reset: false) }
+            .onChange(of: playback.duration) { duration in
+                guard duration > 0, resumeAt > 0 else { return }
+                if resumeAt < duration { playback.seek(resumeAt) }
+                resumeAt = 0
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
+                if note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue {
+                    playback.interrupt()
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { note in
+                if note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
+                    playback.interrupt()
+                }
+            }
+            .onDisappear { stop(reset: false) }
+    }
+    private func finish() { selected = []; organizing = false }
+    private var actions: some View {
+        HStack(spacing: 12) {
+            Button { removing = true } label: {
+                Text(shelf.label("取消收藏", "Remove bookmark")).frame(maxWidth: .infinity, minHeight: 48).shelfSurface(24).contentShape(Capsule())
+            }
+            Button { moving = true } label: {
+                Text(shelf.label("移至合集", "Move to collection")).foregroundColor(.white).frame(maxWidth: .infinity, minHeight: 48)
+                    .background(NuriTheme.accent, in: Capsule())
+            }
+        }.font(NuriTheme.font(16)).padding(.horizontal, 24).padding(.bottom, 10)
+            .disabled(selection.isEmpty).opacity(selection.isEmpty ? 0.5 : 1)
+    }
+    private func row(_ post: ForYouItem) -> some View {
+        let active = playingKey == post.shelfKey && post.shelfAudio
+        return HStack(spacing: 8) {
+            if organizing {
+                Button {
+                    if !selected.insert(post.shelfKey).inserted { selected.remove(post.shelfKey) }
+                } label: {
+                    HStack(spacing: 12) {
+                        SelectionMark(selected: selected.contains(post.shelfKey))
+                        rowTitle(post, size: 60)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(StableButtonStyle())
+            } else {
+                Button {
+                    stop(reset: false)
+                    shelf.reader = ShelfReader(item: post, album: id, ascending: ascending)
+                } label: {
+                    rowTitle(post, size: 52)
+                }.buttonStyle(StableButtonStyle())
+                if post.shelfAudio {
+                    Button {
+                        play(post)
+                    } label: {
+                        NuriIcon(name: active ? (playback.playing ? "waveform" : "pause.fill") : "headphones")
+                            .frame(width: 44, height: 44)
+                    }.accessibilityLabel((active && playback.playing ? shelf.label("暂停", "Pause ") : shelf.label("听", "Listen to ")) + post.title)
+                }
+            }
+        }.padding(12).frame(minHeight: 76)
+            .background(NuriTheme.accent.opacity((organizing ? selected.contains(post.shelfKey) : active) ? 0.15 : 0), in: RoundedRectangle(cornerRadius: 18))
+    }
+    private func rowTitle(_ post: ForYouItem, size: CGFloat) -> some View {
+        HStack(spacing: 12) {
+            ShelfArt(item: post).frame(width: size, height: size)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(post.title).font(NuriTheme.font(organizing ? 16 : 14, bold: true))
+                Text(post.source ?? post.reference.label(shelf.language)).font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.multilineTextAlignment(.leading).contentShape(Rectangle())
+    }
+
+    private func stop(reset: Bool) {
+        loadTask?.cancel()
+        loadTask = nil
+        if !reset && playback.duration > 0 { resumeAt = playback.finished ? 0 : playback.position }
+        playback.stop()
+        if reset { playingKey = nil; resumeAt = 0 }
+    }
+
+    private func skip(_ step: Int) {
+        let queue = tracks
+        guard !queue.isEmpty else { return }
+        let index = queue.firstIndex { $0.shelfKey == playingKey } ?? 0
+        let next = queue[(index + step + queue.count) % queue.count]
+        if next.shelfKey == playingKey && playback.duration > 0 { playback.restart() }
+        else { start(next, automatic: false) }
+    }
+
+    private func play(_ item: ForYouItem) {
+        if playingKey == item.shelfKey {
+            if playback.duration > 0 { playback.toggle(); return }
+            if playback.loading { return }
+        }
+        start(item, automatic: false)
+    }
+
+    private func advance(after item: ForYouItem) {
+        // Resolve against the current membership and sort order, including edits
+        // made while the just-finished track was playing.
+        let queue = shelf.state.tracks(in: id, oldestFirst: ascending)
+        guard let index = queue.firstIndex(where: { $0.shelfKey == item.shelfKey }) else {
+            stop(reset: true)
+            return
+        }
+        if single || queue.count == 1 { playback.restart() }
+        else { start(queue[(index + 1) % queue.count], automatic: true) }
+    }
+
+    private func start(_ item: ForYouItem, automatic: Bool) {
+        guard item.shelfAudio else { return }
+        loadTask?.cancel()
+        let preferred = voice
+        if playingKey != item.shelfKey { resumeAt = 0 }
+        playingKey = item.shelfKey
+        let preparation = playback.beginPreparing()
+        let title = item.title.replacingOccurrences(of: "\n", with: "")
+        loadTask = Task { @MainActor in
+            @MainActor func valid() -> Bool {
+                !Task.isCancelled && playback.isPreparing(preparation) && playingKey == item.shelfKey &&
+                    voice == preferred && tracks.contains { $0.shelfKey == item.shelfKey }
+            }
+            do {
+                guard let article = try await shelf.service.detail(item.reference),
+                      let text = article.narrationText else {
+                    if valid() { playback.fail() }
+                    return
+                }
+                guard valid() else { return }
+                let locale = article.item.contentLanguage ?? shelf.language.code
+                var generated: URL?
+                if shelf.service.aiAllowed {
+                    do {
+                        generated = try await shelf.service.narrationFile(text, locale: locale, voice: preferred, cached: nil) { part in
+                            guard valid(), resumeAt == 0 else { return }
+                            playback.preview(part, title: title, allowBackground: automatic)
+                        }
+                    } catch AlphaAPIError.unauthorized { throw AlphaAPIError.unauthorized }
+                    catch { /* The existing on-device renderer can read this article. */ }
+                }
+                guard valid() else {
+                    if let generated { try? FileManager.default.removeItem(at: generated) }
+                    return
+                }
+                playback.prepare(text, language: locale == "en" ? "en-US" : locale, voice: preferred,
+                                 generated: generated, title: title, allowBackground: automatic,
+                                 onEnd: { advance(after: item) })
+            } catch AlphaAPIError.unauthorized {
+                guard valid() else { return }
+                stop(reset: true)
+                shelf.onUnauthorized()
+            } catch { if valid() { playback.fail() } }
+        }
+    }
+}
+
+private struct ShelfPlayer: View {
+    let item: ForYouItem
+    @ObservedObject var playback: ForYouNarrationPlayback
+    @Binding var single: Bool
+    let toggle: () -> Void
+    let skip: (Int) -> Void
+    @EnvironmentObject private var shelf: ShelfStore
+    @State private var seek: Double?
+    private func time(_ value: Double) -> String {
+        guard value.isFinite else { return "–:––" }
+        return String(format: "%02d:%02d", Int(value) / 60, Int(value) % 60)
+    }
+    private var waiting: Bool { playback.loading && playback.duration <= 0 }
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 14) {
+                ShelfArt(item: item, radius: 18).frame(width: 100, height: 106)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(item.title).font(NuriTheme.font(20, bold: true)).lineLimit(2)
+                        .foregroundColor(NuriTheme.title).frame(minHeight: 56, alignment: .topLeading)
+                    Slider(value: Binding(get: { seek ?? playback.position }, set: { seek = $0 }),
+                           in: 0...max(playback.duration, 1), onEditingChanged: { editing in
+                        if !editing, let value = seek { playback.seek(value); seek = nil }
+                    }).tint(NuriTheme.accent).accessibilityLabel(shelf.label("合集朗读进度", "Collection playback progress"))
+                        .disabled(playback.duration <= 0)
+                    HStack {
+                        Text(time(seek ?? playback.position))
+                        Spacer()
+                        Text(playback.duration > 0 && !playback.partial ? time(playback.duration) : "–:––")
+                    }.font(NuriTheme.font(12)).monospacedDigit().foregroundColor(NuriTheme.secondary)
+                }
+            }
+            HStack(spacing: 0) {
+                Button(action: playback.changeSpeed) {
+                    Text(String(format: "%g×", playback.rate)).font(NuriTheme.font(16)).frame(width: 52, height: 44)
+                }.accessibilityLabel(shelf.label("切换倍速", "Playback speed"))
+                Spacer(minLength: 0)
+                Button { skip(-1) } label: {
+                    NuriIcon(name: "backward.end.fill", size: 22).frame(width: 44, height: 44)
+                }.accessibilityLabel(shelf.label("上一篇", "Previous"))
+                Spacer(minLength: 0)
+                Button(action: toggle) {
+                    ZStack {
+                        Circle().fill(NuriTheme.title)
+                        if waiting { ProgressView().tint(.white) }
+                        else {
+                            Image(systemName: playback.failed ? "arrow.clockwise" : playback.playing ? "pause.fill" : "play.fill")
+                                .font(.system(size: 24)).foregroundColor(.white)
+                        }
+                    }.frame(width: 72, height: 72)
+                }.disabled(waiting)
+                    .accessibilityLabel(playback.playing ? shelf.label("暂停", "Pause") : shelf.label("播放合集", "Play collection"))
+                Spacer(minLength: 0)
+                Button { skip(1) } label: {
+                    NuriIcon(name: "forward.end.fill", size: 22).frame(width: 44, height: 44)
+                }.accessibilityLabel(shelf.label("下一篇", "Next"))
+                Spacer(minLength: 0)
+                Button { single.toggle() } label: {
+                    NuriIcon(name: single ? "repeat.1" : "repeat", size: 24).frame(width: 44, height: 44)
+                }.accessibilityLabel(single ? shelf.label("单集循环", "Repeat one") : shelf.label("列表循环", "Repeat collection"))
+            }.buttonStyle(StableButtonStyle())
+            if playback.failed {
+                Text(shelf.label("无法播放，请重试。", "Unable to play. Try again.")).font(NuriTheme.font(14))
+            }
+        }.padding(18).shelfSurface().onChange(of: item.shelfKey) { _ in seek = nil }
+    }
+}
+#endif

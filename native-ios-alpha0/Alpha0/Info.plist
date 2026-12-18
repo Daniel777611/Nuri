@@ -2,6 +2,11 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>UIAppFonts</key>
+	<array>
+		<string>NotoSansSC.ttf</string>
+		<string>NotoSerifSC.ttf</string>
+	</array>
 	<key>GIDServerClientID</key>
 	<string>22059260132-e9njjaftvdn0farumni9b67p6l17nfgt.apps.googleusercontent.com</string>
 	<key>NuriAPNSEnvironment</key>

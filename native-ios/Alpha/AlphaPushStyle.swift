@@ -32,7 +32,11 @@ enum NuriMetrics {
 
 struct NuriBackground: View {
     var body: some View {
-        Image("PushGradient").resizable().ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+        LinearGradient(colors: [Color(red: 0.92, green: 0.85, blue: 0.94),
+                                Color(red: 1, green: 0.83, blue: 0.83),
+                                Color(red: 1, green: 0.98, blue: 0.94)],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
+            .ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
@@ -42,8 +46,9 @@ struct CardSurface: ViewModifier {
         content.padding(NuriMetrics.cardInset).frame(maxWidth: .infinity, alignment: .leading)
             .background {
                 RoundedRectangle(cornerRadius: radius).fill(.white.opacity(0.72))
-                    .shadow(color: Color(red: 92 / 255, green: 86 / 255, blue: 98 / 255).opacity(0.18), radius: 15, y: 1)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: radius))
             }
+            .shadow(color: NuriTheme.ink.opacity(0.08), radius: 10, y: 3)
     }
 }
 

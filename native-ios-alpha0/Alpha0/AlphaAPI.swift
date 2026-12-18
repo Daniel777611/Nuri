@@ -10,7 +10,7 @@ enum AlphaAPIError: LocalizedError {
     case timeout
     case http(status: Int, code: String?)
 
-    fileprivate var isTransient: Bool {
+    var isTransient: Bool {
         switch self {
         case .connection, .timeout, .http(408, _): return true
         case .http(let status, _): return (500...599).contains(status)
