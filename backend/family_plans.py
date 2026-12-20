@@ -19,6 +19,12 @@ from backend import family_plan_export, llm_usage, quota, runtime
 from backend.nuri_core import dialogue_reply
 
 MODEL = "gpt-5.4-mini"
+# Never log provider text or arbitrary error codes: they can include family content.
+_SAFE_FAILURE_CODES = frozenset({
+    "credit_balance_exhausted", "insufficient_quota", "rate_limit_exceeded",
+    "organization_spend_limit_exceeded", "project_spend_limit_exceeded",
+    "api_key_spend_limit_exceeded", "organization_usage_limit_exceeded",
+})
 TABLE = "alpha_family_plan_versions"
 LATEST = "alpha_family_plans"
 FIELDS = "id,version,plan,updated_at"
@@ -221,6 +227,13 @@ def _unsafe(text):
 
 
 async def _draft(body: Draft, reply: str, uid: str) -> list[Plan]:
+    # Older deployments stored temporary outages as regular assistant replies.
+    if reply.strip() in (
+        dialogue_reply.fallback_reply([])["text"],
+        dialogue_reply.NURI_FALLBACK["text"],
+        "AI 暂时不可用。",
+    ):
+        raise HTTPException(422, "Choose a reply containing an actual plan or recommendation.")
     if len(reply) > 18000:
         raise HTTPException(422, "Choose a shorter reply")
     data = {"answer": reply, **body.model_dump(exclude={"message_id", "session_id"})}
@@ -231,6 +244,7 @@ async def _draft(body: Draft, reply: str, uid: str) -> list[Plan]:
         raise HTTPException(503, "Plan generation unavailable")
     started = time.perf_counter()
     response = None
+    failure = None
     try:
         response = await runtime.aoai.chat.completions.create(
             model=MODEL, store=False, max_completion_tokens=6000, timeout=runtime.OPENAI_TIMEOUT_S,
@@ -246,13 +260,17 @@ async def _draft(body: Draft, reply: str, uid: str) -> list[Plan]:
     except HTTPException:
         raise
     except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+        failure = "invalid_plan_response"
         raise HTTPException(502, "Incomplete plan. Please retry.") from None
-    except Exception:
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        failure = code if isinstance(code, str) and code in _SAFE_FAILURE_CODES else "provider_error"
         raise HTTPException(503, "Plan generation unavailable") from None
     finally:
         await llm_usage.arecord("family_plan.draft", MODEL, usage=getattr(response, "usage", None),
                                 user_id=uid, duration_ms=runtime.elapsed_ms(started),
-                                status="ok" if response is not None else "error")
+                                status="ok" if response is not None and not failure else "error",
+                                error=failure)
 
 
 def build_router(req_uid, storage, load_session, load_reply):

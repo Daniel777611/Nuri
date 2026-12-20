@@ -162,3 +162,38 @@ def test_failure_does_not_show_fake_success(api, monkeypatch):
     monkeypatch.setattr(db, "table", lambda _: None)
     failed = client.post(PATH, json={"request_id": str(uuid4()), "plan": SAMPLE})
     assert failed.status_code == 503
+
+
+@pytest.mark.parametrize("code,expected", [
+    ("credit_balance_exhausted", "credit_balance_exhausted"),
+    ("rate_limit_exceeded", "rate_limit_exceeded"),
+    ("secret-value", "provider_error"),
+])
+def test_plan_failure_is_safe_and_diagnosable(api, monkeypatch, code, expected):
+    client, _, _, _ = api
+    logged = []
+
+    async def unavailable(**kwargs):
+        exc = RuntimeError("secret-value")
+        exc.code = code
+        raise exc
+
+    async def observe(*args, **kwargs):
+        logged.append(kwargs)
+
+    monkeypatch.setattr(plans.runtime.aoai.chat.completions, "create", unavailable)
+    monkeypatch.setattr(plans.llm_usage, "arecord", observe)
+    response = client.post(PATH + "/drafts", json=SOURCE)
+    assert response.status_code == 503
+    assert len(logged) == 1 and logged[0]["status"] == "error"
+    assert logged[0]["error"] == expected
+    assert "secret-value" not in response.text + str(logged)
+    assert client.get(PATH).json()["plans"] == []
+
+
+def test_do_not_build_plans_from_an_old_outage_message(api):
+    client, db, _, calls = api
+    db.tables["chat_messages"][1]["text"] = plans.dialogue_reply.fallback_reply([])["text"]
+    response = client.post(PATH + "/drafts", json=SOURCE)
+    assert response.status_code == 422
+    assert not calls

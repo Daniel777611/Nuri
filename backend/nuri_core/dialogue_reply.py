@@ -876,6 +876,41 @@ def parse_nuri_reply(raw: str) -> dict:
         "quick_replies": data.get("quick_replies", [])[:3],
     }
 
+
+class ReplyProviderUnavailable(Exception):
+    """A provider capacity failure that must not become a saved AI reply."""
+
+    def __init__(self, code: str):
+        self.code = code
+        self.retryable = code == "rate_limited"
+        super().__init__(code)
+
+
+_HARD_QUOTA_MARKERS = (
+    "credit_balance_exhausted", "no credits remaining", "insufficient_quota",
+    "exceeded your current quota", "billing_hard_limit", "billing hard limit",
+)
+
+
+def classify_provider_failure(exc: Exception) -> Optional[str]:
+    """Classify provider 429s without trusting a generic 429 as empty credit."""
+    if getattr(exc, "status_code", None) == 400:
+        # Keep the existing safety-refusal fallback even if its diagnostic
+        # happens to contain a quota-looking fragment.
+        return None
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        body = body.get("error", body)
+    parts = [str(exc), str(getattr(exc, "code", "") or "")]
+    if isinstance(body, dict):
+        parts.extend(str(body.get(key, "") or "") for key in ("code", "message", "type"))
+    detail = " ".join(parts).lower()
+    if any(marker in detail for marker in _HARD_QUOTA_MARKERS):
+        return "quota_exhausted"
+    if getattr(exc, "status_code", None) == 429:
+        return "rate_limited"
+    return None
+
 def nuri_reply_sync(
     history: list[dict], card_ctx: str = "", memory_ctx: str = "",
     profile_ctx: str = "", style_ctx: str = "", internal_ctx: str = "",
@@ -930,9 +965,11 @@ def nuri_reply_sync(
         if metrics:
             metrics.mark("model_ms", started)
             metrics.set(
-                status="declined" if declined else "fallback",
+                status="declined" if declined else "error" if classify_provider_failure(e) else "fallback",
                 error=f"{type(e).__name__}: {e}"[:500],
             )
+        if failure_code := classify_provider_failure(e):
+            raise ReplyProviderUnavailable(failure_code) from e
         return fallback_reply(history, declined=declined)
 
 _JSON_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
@@ -1081,7 +1118,12 @@ async def nuri_reply_stream(
         )
         if metrics:
             metrics.mark("model_ms", started)
-            metrics.set(status="fallback", error=f"{type(e).__name__}: {e}"[:500])
+            metrics.set(
+                status="error" if classify_provider_failure(e) else "fallback",
+                error=f"{type(e).__name__}: {e}"[:500],
+            )
+        if failure_code := classify_provider_failure(e):
+            raise ReplyProviderUnavailable(failure_code) from e
         # Anything already streamed stays on screen; only the tail is lost.
         salvaged = partial_json_string(buf, "text")
         if salvaged:

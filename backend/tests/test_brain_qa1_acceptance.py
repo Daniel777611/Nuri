@@ -2,7 +2,7 @@
 import pytest
 
 from backend import family_plans
-from backend.nuri_core import brain_v2, register
+from backend.nuri_core import brain_v2, dialogue, register
 
 KIDS = [{"id": "a", "nickname": "云松"}, {"id": "b", "nickname": "月影"}]
 
@@ -36,6 +36,19 @@ def test_clarification_seeks_identity_without_requesting_known_age():
 def test_decision_is_not_a_request_to_execute():
     text = register.render("persona")
     assert "是否要改变" in text and "不替家长选边" in text
+
+
+def test_operator_guidance_does_not_overrule_clarification_or_listening():
+    note = dialogue.STYLE_RULE_OVERRIDES["style-inquiry-01"]["rule"]
+    assert "给出最可能情况下的建议" not in note
+    assert "只问" in note and "倾诉" in note and "紧急" in note
+    assert "不推测" in brain_v2.ground_turn([], "他昨晚又醒了", KIDS).instruction()
+    assert "每个实质回答" not in register.render("persona")
+
+
+def test_explicit_current_language_wins_over_previous_turns():
+    rule = dialogue.STYLE_RULE_OVERRIDES["style-lang-01"]["rule"]
+    assert "本轮" in rule and "明确" in rule
 
 
 def test_reformatting_identical_cells_is_not_a_second_plan():

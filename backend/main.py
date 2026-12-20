@@ -4869,14 +4869,25 @@ async def _ensure_initial_greeting(
                     "再说一句真诚的、让父母感受到被理解和支持的话。"
                     "语气温暖但沉稳，不油腻，不问问题，控制在3句话以内。"
                 )
-            reply = await anyio.to_thread.run_sync(
-                lambda: core_dialogue_reply.nuri_reply_sync(
-                    [{"role": "user", "text": intro_prompt}], "", "",
-                    profile_ctx, style_ctx,
+            try:
+                reply = await anyio.to_thread.run_sync(
+                    lambda: core_dialogue_reply.nuri_reply_sync(
+                        [{"role": "user", "text": intro_prompt}], "", "",
+                        profile_ctx, style_ctx,
+                    )
                 )
-            )
-            first_text = reply["text"]
-            quick_replies = reply.get("quick_replies", [])
+                first_text = reply["text"]
+                quick_replies = reply.get("quick_replies", [])
+            except core_dialogue_reply.ReplyProviderUnavailable:
+                # A welcome message is navigation, not advice. Capacity loss
+                # must not strand a new account or save an AI failure as text.
+                privacy = await stores.get_privacy(uid, fail_closed=True)
+                locale = locales.normalize_preferred_locale(privacy.get("language"))
+                first_text = {
+                    "zh-CN": "你好，我是 NURI。你想聊什么育儿问题？",
+                    "zh-TW": "你好，我是 NURI。你想聊什麼育兒問題？",
+                    "en": "Hi, I'm NURI. What parenting topic would you like to discuss?",
+                }[locale]
         else:
             first_step = SCRIPTS["free"][0]
             first_text = first_step["text"]
@@ -6480,6 +6491,18 @@ def _resource_prompt(system_prompt: str | None, media: dict | None, shopping: bo
     return system_prompt + "\n" + note
 
 
+def _reply_provider_error(exc: core_dialogue_reply.ReplyProviderUnavailable) -> dict:
+    """Client-safe error envelope; provider diagnostics stay in server logs."""
+    return {
+        "code": exc.code,
+        "retryable": exc.retryable,
+        "message": (
+            "AI 服务暂时不可用，请稍后手动重试。"
+            if not exc.retryable else "AI 请求较多，请稍后重试。"
+        ),
+    }
+
+
 @api.post("/chat/sessions/{session_id}/messages")
 async def post_message(
     session_id: str, body: UserMessageIn, background_tasks: BackgroundTasks,
@@ -6555,6 +6578,17 @@ async def post_message(
             )
         claim_completed = True
         background_tasks.add_task(alpha_usage.record_attachment, uid, turn.user_msg["id"], transition)
+    except core_dialogue_reply.ReplyProviderUnavailable as exc:
+        # The user row is durable, but there is no answer to persist or learn
+        # from. The finally block releases the deterministic reply claim so
+        # the same client_message_id can be answered after capacity returns.
+        await metrics.flush(
+            session_id=session_id, user_id=turn.owner_uid, reply_text="",
+        )
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS if exc.retryable else status.HTTP_503_SERVICE_UNAVAILABLE,
+            _reply_provider_error(exc),
+        ) from None
     finally:
         if not claim_completed:
             await _release_generation_claim(
@@ -6707,22 +6741,28 @@ async def post_message_stream(
                 finished["memory_kwargs"] = {"temporal_context": turn.temporal}
         except Exception as e:
             print(f"[error] post_message_stream failed: {type(e).__name__}: {e}")
-            metrics.set(status="error", error=f"{type(e).__name__}: {e}"[:500])
+            if not isinstance(e, core_dialogue_reply.ReplyProviderUnavailable):
+                metrics.set(status="error", error=f"{type(e).__name__}: {e}"[:500])
             finished["metrics_reply"] = ""
+            provider_failure = isinstance(e, core_dialogue_reply.ReplyProviderUnavailable)
             persistence_failed = (
+                not provider_failure and
                 isinstance(e, HTTPException)
                 and e.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
             )
-            yield _sse({
-                "type": "error",
-                "code": "persistence_failed" if persistence_failed else "generation_failed",
-                "retryable": not persistence_failed,
-                "message": (
-                    "对话暂时无法安全保存，请稍后重试。"
-                    if persistence_failed
-                    else "AI 暂时无法回应，请稍后再试。"
-                ),
-            })
+            yield _sse(
+                {"type": "error", **_reply_provider_error(e)}
+                if provider_failure else {
+                    "type": "error",
+                    "code": "persistence_failed" if persistence_failed else "generation_failed",
+                    "retryable": not persistence_failed,
+                    "message": (
+                        "对话暂时无法安全保存，请稍后重试。"
+                        if persistence_failed
+                        else "AI 暂时无法回应，请稍后再试。"
+                    ),
+                }
+            )
         finally:
             if not claim_completed:
                 await _release_generation_claim(

@@ -199,10 +199,10 @@ REGISTER_RULES: tuple[RegisterRule, ...] = (
     # leaflet is why *this* is happening at *this* age.
     RegisterRule(
         "insight", "persona", weight=0.9,
-        zh="每个实质回答里给一个让他「原来如此」的东西：这个月龄、这种情况下最可能的原因"
+        zh="对象和情况明确且家长想听解释时，讲清楚这个月龄、这种情况下最可能的原因"
            "或机制，具体到他家孩子。不要用「每个孩子都不一样」「多陪伴」这种放之四海皆准的话充数。",
-        en="Every real answer carries one thing that makes them think \"oh, "
-           "that's why\": the most likely cause or mechanism at this age, in "
+        en="When the child and situation are clear and an explanation is wanted, "
+           "give the most likely cause or mechanism at this age, in "
            "this situation, specific to their child. Not \"every child is "
            "different\" or \"spend time together\".",
     ),
@@ -365,9 +365,9 @@ REGISTER_RULES: tuple[RegisterRule, ...] = (
     # the shape that answer_first and insight produce, said once.
     RegisterRule(
         "reply_shape", "output", weight=0.8,
-        zh="一条实质回复通常是：答案或判断 → 一个具体的为什么 → 一个今天就能做的具体做法"
+        zh="给建议时通常是：答案或判断 → 一个具体的为什么 → 一个今天就能做的具体做法"
            "（带例子、原话或数字）。打招呼、分享喜事、道谢时，一两句真诚的回应就是完整回复。",
-        en="A real answer usually runs: the answer or your read → one specific "
+        en="When giving advice, offer your answer or your read → one specific "
            "why → one concrete thing to do today, with an example, the words to "
            "say, or a number. A hello, good news or thanks gets a sentence or "
            "two back and nothing more.",

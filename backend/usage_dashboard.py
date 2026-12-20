@@ -610,7 +610,7 @@ def fetch_sources(sb, since: datetime) -> Sources:
 # account, and is deliberately not matched.
 
 _QUOTA_ERROR = re.compile(
-    r"insufficient_quota|exceeded your current quota|billing_hard_limit|billing hard limit",
+    r"credit_balance_exhausted|no credits remaining|insufficient_quota|exceeded your current quota|billing_hard_limit|billing hard limit",
     re.IGNORECASE,
 )
 

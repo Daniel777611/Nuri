@@ -49,20 +49,16 @@ DIRECTIVES_TABLE = "nuri_directives"
 STYLE_RULES_TABLE = "nuri_style_rules"
 
 #: Operator rows this build overrides by id, applied as they load. None retires
-#: the row; a dict replaces those fields. The same changes ship as
-#: supabase/migrations/20261217010000_nuri_style_rules_answer_first.sql — this
-#: exists so a branch build can be tested against a database that has not run
-#: it (previews share the production project, where running it would change
-#: every live reply at once). Once the migration is in, each entry here is a
-#: no-op and can go. It shadows admin edits to these six ids until then.
+#: the row; a dict replaces those fields. These started as the 20261217010000
+#: migration overrides. Alpha's inquiry and language now deliberately differ
+#: from that migration; don't remove them just because the migration ran.
 _INQUIRY = (
-    "资讯不足时，先按已知的情况（资料里的月龄、他说过的话）给出最可能情况下的建议，"
-    "再问那一个最能改变建议的问题，并让他知道答案会改变什么。默认一次只问一件；"
-    "只有几个问题彼此相关、缺一不可时，才一次问 2-3 个。问题要能真的分辨情况"
-    "（例如「他看到汤匙就闭嘴，还是愿意含一下但会吐出来？」），不要问空泛的「情况怎么样」。"
+    "紧急安全情况先处理。只想倾诉就听，不追问。需要区分哪个孩子却不确定时，只问是哪位；"
+    "考虑改变却没说缘由时，只问是什么让他开始考虑改变。不要先分析、列举猜测或提前建议。"
+    "明确要完成任务时直接交付；只有缺少会改变答案的关键信息时才问一件。"
 )
 _LANG = (
-    "先跟随家长：用他在这段对话里一直在用的语言和文字回复，沿用他已经用过的词"
+    "优先按家长明确指定的语言和格式回答，其次跟随本轮提问的语言和文字，沿用他已经用过的词"
     "（他说「辅食」就说「辅食」，说「副食品」就说「副食品」），也尊重他所在地区的说法，不要纠正他。"
     "一句话太短看不出简繁时，看他之前的消息和资料里的写法；都看不出来时，才用台湾习惯的繁体中文用词："
     "副食品、托婴、汤匙、试敏、月龄。"
