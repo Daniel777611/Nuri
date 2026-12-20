@@ -540,6 +540,32 @@ async def load_children(user_id: str, *, include_ids: bool = True) -> list[dict]
         raise ProfileStorageUnavailable("Child profile query failed") from exc
 
 
+async def chat_source_current(session_id: str, user_id: str, user_message_id: str) -> bool:
+    """Fail closed if a background extraction no longer owns the latest turn."""
+    if not session_id or not user_id or not user_message_id:
+        return False
+    sb = runtime.get_supabase()
+    if not sb:
+        return False
+    try:
+        session = await anyio.to_thread.run_sync(
+            lambda: sb.table("chat_sessions").select("id,user_id")
+            .eq("id", session_id).eq("user_id", user_id).limit(1).execute()
+        )
+        if not session.data:
+            return False
+        latest = await anyio.to_thread.run_sync(
+            lambda: sb.table("chat_messages").select("id")
+            .eq("session_id", session_id).eq("role", "user")
+            .order("created_at", desc=True).order("id", desc=True)
+            .limit(1).execute()
+        )
+        return bool(latest.data and str(latest.data[0].get("id") or "") == str(user_message_id))
+    except Exception as exc:
+        print(f"[warn] chat_source_current: {type(exc).__name__}")
+        return False
+
+
 async def load_parent_profile(user_id: str) -> dict:
     """Fetch the durable parent answers for callers that do not need child rows."""
     sb = runtime.get_supabase()

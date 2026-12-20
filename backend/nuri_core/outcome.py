@@ -26,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, Sequence
 
 from backend.nuri_core.contracts import Directive, LearnedPolicy
+from backend.nuri_core.inflight import ReadFence
 from backend.nuri_core.ports import CorePorts
 
 TABLE = "nuri_turn_outcomes"
@@ -70,14 +71,17 @@ _NEGATIVE_TEXT = (
 )
 
 _cache: dict[str, tuple[LearnedPolicy, float]] = {}
+_reads = ReadFence()
 
 
 def invalidate(uid: Optional[str]) -> None:
     if uid:
+        _reads.invalidate(uid)
         _cache.pop(uid, None)
 
 
 def clear_cache() -> None:
+    _reads.clear()
     _cache.clear()
 
 
@@ -105,6 +109,7 @@ async def policy(
     if cached and cached[1] > time.monotonic():
         return cached[0]
 
+    token = _reads.start(uid)
     try:
         rows = await ports.to_thread(
             lambda: sb.table(TABLE)
@@ -122,6 +127,8 @@ async def policy(
         print(f"[warn] outcome: policy read failed: {type(e).__name__}: {e}")
         return LearnedPolicy()
 
+    if not _reads.current(uid, token):
+        return LearnedPolicy()
     learned = summarize(rows)
     _cache[uid] = (learned, time.monotonic() + POLICY_TTL_S)
     return learned

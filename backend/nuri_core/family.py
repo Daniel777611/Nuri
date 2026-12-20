@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import time
 from dataclasses import replace
 from typing import Optional
@@ -31,6 +32,7 @@ import anyio
 
 from backend.nuri_core import brain_v2, family_store, temporal
 from backend.nuri_core.contracts import FamilyState
+from backend.nuri_core.inflight import ReadFence
 from backend.nuri_core.ports import CorePorts
 
 #: How long an enriched state may be served from cache. Short on purpose:
@@ -44,18 +46,29 @@ DEFAULT_TTL_S = 60.0
 #: serverless means per warm instance — a cache miss costs exactly what the old
 #: pipeline paid every time, so a cold start is never worse than the baseline.
 _cache: dict[tuple[str, str], tuple[str, FamilyState, float]] = {}
+_reads = ReadFence()
+_extractions = ReadFence()
 
 
 def invalidate(uid: Optional[str]) -> None:
     """Drop a family's cached state. Called after anything writes to
     user_memories, follow_ups, children or the profile row."""
     if uid:
-        for key in list(_cache):
-            if key[0] == uid:
-                _cache.pop(key, None)
+        _extractions.invalidate(uid)
+        _evict(uid)
+
+
+def _evict(uid: str) -> None:
+    # Finishing an older extraction must not cancel a newer parent correction.
+    _reads.invalidate(uid)
+    for key in list(_cache):
+        if key[0] == uid:
+            _cache.pop(key, None)
 
 
 def clear_cache() -> None:
+    _extractions.clear()
+    _reads.clear()
     _cache.clear()
 
 
@@ -179,12 +192,15 @@ async def enrich(
             cache_hit=True,
         )
 
+    token = _reads.start(uid)
     scope = {"target_child_id": target_child_id} if target_child_id else {}
     standing_block, memory_block, follow_up_block = await asyncio.gather(
         ports.standing_context(uid, **scope),
         ports.memory_context(uid, **scope),
         ports.follow_up_context(uid, **scope),
     )
+    if not _reads.current(uid, token):
+        return state
     standing_block = family_store.reconcile_context_with_child_profile(
         standing_block, list(state.child_profiles),
     )
@@ -247,6 +263,12 @@ def _scoped_retirements(
     return out
 
 
+def _child_snapshot(children: list[dict]) -> str:
+    """Compare the identity and profile facts seen before and after extraction."""
+    return json.dumps(sorted(children, key=lambda row: str(row.get("id") or "")),
+                      sort_keys=True, ensure_ascii=False, default=str)
+
+
 async def extract_and_upsert_memories(
     history: list[dict], user_id: str, source_id: str, source_type: str = "chat",
     *, temporal_context: Optional[temporal.TemporalContext] = None,
@@ -262,36 +284,71 @@ async def extract_and_upsert_memories(
     invalidation in the same function as the write is the only arrangement
     where that cannot be forgotten.
     """
-    parent_text = next(
-        (str(m.get("text") or "") for m in reversed(history)
+    parent_message = next(
+        (m for m in reversed(history)
          if m.get("role") == "user" and str(m.get("text") or "").strip()),
-        "",
+        {},
     )
+    parent_text = str(parent_message.get("text") or "")
+    source_message_id = str(parent_message.get("id") or "")
+    # The chat transport supplies stable message IDs. Legacy synthetic callers
+    # without them keep the pre-existing API behavior; the live path rechecks
+    # ownership and freshness before any side effect.
+    guarded = source_type == "chat" and bool(source_id and source_message_id)
+    token = _extractions.start(user_id)
+    try:
+        if guarded and not await family_store.chat_source_current(source_id, user_id, source_message_id):
+            return
+        original_children = _child_snapshot(await family_store.load_children(user_id)) if guarded else ""
+    except Exception as e:
+        print(f"[warn] family: source precheck: {type(e).__name__}")
+        return
+
+    async def still_current() -> bool:
+        if not _extractions.current(user_id, token):
+            return False
+        if guarded:
+            if not await family_store.chat_source_current(source_id, user_id, source_message_id):
+                return False
+            if _child_snapshot(await family_store.load_children(user_id)) != original_children:
+                return False
+        return _extractions.current(user_id, token)
+
     if family_store.is_explicit_resolution(parent_text):
         try:
             children = await family_store.load_children(user_id)
+            if not await still_current():
+                return
             if await family_store.close_resolved_follow_ups(
                 user_id, parent_text, children, history=history,
             ):
-                invalidate(user_id)
+                _evict(user_id)
         except Exception as e:
             print(f"[warn] family: resolve_follow_ups: {e}")
     if not family_store.worth_extracting(history):
         return
+    writing = False
     try:
         # What is already remembered goes in with the conversation, so the
         # extractor can update a fact under its old key and retire one the
         # parent has overturned ("不训睡了") instead of storing both.
         known = await family_store.load_known_memories(user_id)
+        if not _extractions.current(user_id, token):
+            return
         extracted = await anyio.to_thread.run_sync(
             lambda: family_store.extract_memories_sync(history, temporal_context, known)
         )
+        if not _extractions.current(user_id, token):
+            return
         memories = extracted if isinstance(extracted, list) else extracted.get("memories", [])
         retire = extracted.get("retire", []) if isinstance(extracted, dict) else []
         children = await family_store.load_children(user_id) if (memories or retire or isinstance(extracted, dict)) else []
         if memories or retire:
+            if not await still_current():
+                return
             # Before the upsert: a retired key written again in the same
             # extraction comes back active with its new value.
+            writing = True
             await family_store.retire_memories(
                 _scoped_retirements(retire, known, parent_text, children), user_id=user_id,
             )
@@ -305,6 +362,8 @@ async def extract_and_upsert_memories(
                     {k: v for k, v in item.items() if k != "child_evidence"}
                 )
             for child_id, rows in grouped.items():
+                if not await still_current():
+                    return
                 await family_store.upsert_memories(
                     rows, user_id=user_id, child_id=child_id,
                     source_type=source_type, source_id=source_id,
@@ -324,10 +383,15 @@ async def extract_and_upsert_memories(
                                      or (len(children) > 1 and item.get("scope") != "family")):
                     continue
                 follow_ups.append({**{k: v for k, v in item.items() if k not in ("child_evidence", "scope")}, "child_id": child_id})
+            if not await still_current():
+                return
+            writing = True
             await family_store.upsert_follow_ups(
                 follow_ups, user_id=user_id, source_id=source_id,
                 temporal_context=temporal_context, children=children,
             )
-        invalidate(user_id)
     except Exception as e:
         print(f"[warn] family: extract_and_upsert_memories: {e}")
+    finally:
+        if writing:
+            _evict(user_id)

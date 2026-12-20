@@ -2549,22 +2549,26 @@ async def _inbox_items(uid: str, page: list[dict]) -> list[dict]:
                 .in_("community_ai_consent_requests.epoch", epochs)
                 .in_("community_ai_consent_requests.state", ["pending", "effective"])
                 .order("created_at", desc=True, foreign_table="community_ai_consent_requests"),
-                fields="id,community_ai_consent_requests(epoch,state)"),
+                fields="id,ai_epoch,community_ai_consent_requests(id,epoch,state)"),
     )
     relationships = {row["user_high"]: row for row in relations_low}
     relationships.update({row["user_low"]: row for row in relations_high})
     blocked = {row["blocked_id"] for row in blocks_mine} | {row["blocker_id"] for row in blocks_other}
     last_messages = {(str(row["conversation_id"]), int(row["seq"])): row for row in messages}
-    consent_by_id = {str(row["id"]): row["community_ai_consent_requests"] for row in consent_rows}
+    consent_by_id = {
+        str(row["id"]): (int(row.get("ai_epoch") or 0), row["community_ai_consent_requests"])
+        for row in consent_rows
+    }
+    votes = await _grant_votes([req for _, rows in consent_by_id.values() for req in rows])
 
     items = []
     for conv in page:
         conversation_id = str(conv["id"])
         other = other_by_id[conversation_id]
-        epoch = int(conv.get("ai_epoch") or 0)
-        consent = next((row for row in consent_by_id.get(conversation_id, []) if int(row["epoch"]) == epoch), None)
+        epoch, rows = consent_by_id.get(conversation_id, (int(conv.get("ai_epoch") or 0), []))
+        consent = next((row for row in rows if int(row["epoch"]) == epoch), None)
         item = _conversation_summary(conv, profiles.get(other), relationships.get(other),
-                                     other in blocked, bool(consent and consent["state"] == "effective"), epoch)
+                                     other in blocked, bool(consent and _granted(conv, consent, votes)), epoch)
         last = last_messages.get((conversation_id, int(conv["last_message_seq"])))
         preview = None
         if last:
@@ -2646,14 +2650,42 @@ async def patch_preferences(uid: str, body: PreferencesPatch) -> dict:
 
 # ── P25–P28 Two-party AI consent ─────────────────────────────────────────────
 
+async def _grant_votes(requests: list[dict]) -> dict[str, list[dict]]:
+    """Batch across purposes and inbox conversations, never across grant IDs."""
+    ids = [str(r["id"]) for r in requests if r["state"] == "effective"]
+    votes: dict[str, list[dict]] = {}
+    if ids:
+        rows = await _select("community_ai_consent_decisions", lambda q: q.in_("request_id", ids),
+                             fields="request_id,user_id,decision,notice_version")
+        for row in rows:
+            votes.setdefault(str(row["request_id"]), []).append(row)
+    return votes
+
+
+def _granted(conv: dict, req: dict, votes: dict[str, list[dict]]) -> bool:
+    decisions = votes.get(str(req["id"]), [])
+    return (req["state"] == "effective" and len(decisions) == 2
+            and {d["user_id"] for d in decisions} == {conv["user_low"], conv["user_high"]}
+            and all(d["decision"] == "allow" and d["notice_version"] == AI_NOTICE_VERSION for d in decisions))
+
+
 async def _ai_state(conv: dict, *, connected: bool = True) -> dict:
     epoch = int(conv.get("ai_epoch") or 0)
     requests = await _select("community_ai_consent_requests", lambda q: q.eq("conversation_id", conv["id"])
                              .eq("epoch", epoch).eq("notice_version", AI_NOTICE_VERSION)) if connected else []
+    votes = await _grant_votes(requests)
+    if requests:
+        latest = await _one("community_conversations", lambda q: q.eq("id", conv["id"]))
+        if not latest or int(latest.get("ai_epoch") or 0) != epoch:
+            raise CommunityError("CONSENT_REVOKED_OR_CHANGED", "The conversation consent changed")
     purposes = {}
     for purpose in AI_PURPOSES:
         req = next((r for r in sorted(requests, key=lambda r: str(r.get("created_at") or ""), reverse=True)
                     if r["purpose"] == purpose and r["state"] in ("pending", "effective")), None)
+        # A stale effective flag alone must never turn another parent's
+        # message into provider input, or display a grant without both votes.
+        if req and req["state"] == "effective" and not _granted(conv, req, votes):
+            req = None
         purposes[purpose] = {"effective": bool(req and req["state"] == "effective"),
                              "request_id": str(req["id"]) if req else None,
                              "state": req["state"] if req else "off",
@@ -2662,7 +2694,16 @@ async def _ai_state(conv: dict, *, connected: bool = True) -> dict:
 
 
 async def _consent_dto(uid: str, req: dict) -> dict:
+    if not req:
+        raise CommunityError("CONSENT_REVOKED_OR_CHANGED", "This consent request is no longer current")
     decisions = await _select("community_ai_consent_decisions", lambda q: q.eq("request_id", req["id"]))
+    if req["state"] in ("pending", "effective"):
+        conv, other = await _member_conversation(uid, str(req["conversation_id"]))
+        if (int(req["epoch"]) != int(conv.get("ai_epoch") or 0)
+                or req["notice_version"] != AI_NOTICE_VERSION
+                or (req["state"] == "effective" and not _granted(conv, req, {str(req["id"]): decisions}))):
+            raise CommunityError("CONSENT_REVOKED_OR_CHANGED", "This consent request is no longer current")
+        await _may_message(uid, other)
     mine = next((d for d in decisions if d["user_id"] == uid), None)
     theirs = next((d for d in decisions if d["user_id"] != uid), None)
     return {"request_id": str(req["id"]), "conversation_id": str(req["conversation_id"]),
@@ -2784,6 +2825,8 @@ async def ai_activity(uid: str, conversation_id: str) -> dict:
     for purpose, info in state["purposes"].items():
         if info["request_id"]:
             req = await _one("community_ai_consent_requests", lambda q, i=info: q.eq("id", i["request_id"]))
+            if not req or req["state"] != info["state"]:
+                raise CommunityError("CONSENT_REVOKED_OR_CHANGED", "The conversation consent changed")
             requests[purpose] = await _consent_dto(uid, req)
         else:
             requests[purpose] = None

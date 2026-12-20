@@ -7106,7 +7106,7 @@ async def _delete_persistent_user_history(uid: str) -> None:
 
     sb = _get_supabase()
     if not sb:
-        return
+        raise HTTPException(503, "Private account data could not be completely deleted")
     for table_name in _PRIVACY_WIPE_USER_TABLES:
         try:
             await anyio.to_thread.run_sync(
@@ -7200,16 +7200,27 @@ async def wipe_all(uid: str = Depends(_req_uid)):
             "language": "zh-CN",
         },
     )
-    await stores.delete_snapshots(uid)
-    await core_outcome_store.delete_events(uid)
-    await _delete_persistent_user_history(uid)
+    # Fence outstanding reads on this worker and evict again after storage
+    # has settled, including partial failures. Never evict unrelated families.
+    _evict_private_context(uid)
+    try:
+        await stores.delete_snapshots(uid)
+        await core_outcome_store.delete_events(uid)
+        await _delete_persistent_user_history(uid)
+    finally:
+        _evict_private_context(uid)
+    return {"ok": True}
+
+
+def _evict_private_context(uid: str) -> None:
+    core_family.invalidate(uid)
+    core_outcome.invalidate(uid)
     memstore.children[:] = [c for c in memstore.children if c.get("user_id") != uid]
     for sid in [s for s, d in memstore.sessions.items() if d.get("user_id") == uid]:
         memstore.sessions.pop(sid, None); memstore.messages.pop(sid, None)
     memstore.favorites.pop(uid, None)
     memstore.fav_cols.pop(uid, None)
     memstore.collections.pop(uid, None)
-    return {"ok": True}
 
 # ── Push notifications ────────────────────────────────────────────────────────
 # The HTTP surface from the iOS dynamic-notification handoff (v1.0, 2026-09-04),

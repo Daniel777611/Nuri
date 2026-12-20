@@ -930,10 +930,14 @@ def test_inbox_preview_preserves_unread_on_older_pages_and_batches_reads(env):
             }).execute()
             db.table("community_blocks").insert({"blocker_id": peer, "blocked_id": owner}).execute()
         if peer == "u_eve":
-            db.table("community_ai_consent_requests").insert({
+            grant = db.table("community_ai_consent_requests").insert({
                 "conversation_id": conv["id"], "purpose": "conversation_notes", "epoch": 1, "state": "effective",
                 "notice_version": community.AI_NOTICE_VERSION,
-            }).execute()
+            }).execute().data[0]
+            db.table("community_ai_consent_decisions").insert([
+                {"request_id": grant["id"], "user_id": voter, "decision": "allow",
+                 "notice_version": community.AI_NOTICE_VERSION} for voter in (owner, peer)
+            ]).execute()
         if peer == "u_ann":
             db.table("community_ai_consent_requests").insert({
                 "conversation_id": conv["id"], "purpose": "conversation_notes", "epoch": 0, "state": "effective",
