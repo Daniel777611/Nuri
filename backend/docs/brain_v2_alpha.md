@@ -58,6 +58,30 @@ or not owned; 409 reload, never overwrite; 422 clarify or adjust;
 502/503 keep local draft, no success indication. Existing chat limits apply.
 The client must not send raw transcripts or another user's reply.
 
+## Reconnecting to a chat turn (Alpha QA9)
+
+Use the same client_message_id and unchanged message for a retry, including
+when switching between SSE and the blocking endpoint. Treat deltas as drafts;
+only the durable answer in done (or the blocking response) is authoritative.
+If an unanswered request was superseded by a newer parent message, either
+endpoint can return HTTP 409 before generation with detail.code set to
+turn_superseded and detail.retryable=false. Reload history, do not automatically
+submit the old question with a new ID. A genuinely new question gets a new ID.
+
+A completed request replays the saved answer even after later turns. The
+request_id belongs to this HTTP request. On replay, replayed=true and
+original_metadata_available=true mean events and version are from the
+original answer. Older rows without this evidence return
+original_metadata_available=false; do not infer a safe classification or
+attribute them to the current build. No client needs to read private
+transition metadata. The preceding Alpha build also strips this field.
+
+Summary maintenance is separate from reply delivery. A capped message
+window can fetch up to three older text pages for the same session, using
+the timestamp/ID cursor. If the prefix cannot be verified, leave the summary
+unchanged. Each refresh takes at most one bounded batch. This is not a durable
+background job: process termination may still interrupt post-response work.
+
 ## Validation and rollback
 
 The combined SQL reference in `brain_v2_family_plans.sql` is for a fresh

@@ -90,7 +90,6 @@ from backend.websearch import (
     sources_prompt_block,
 )
 from pydantic import BaseModel, EmailStr, Field, TypeAdapter, ValidationError, field_validator, model_validator
-from starlette.background import BackgroundTask
 
 
 logger = logging.getLogger(__name__)
@@ -4546,15 +4545,18 @@ async def _release_generation_claim(
     if not token:
         return
     try:
-        await anyio.to_thread.run_sync(
-            lambda: sb.table("chat_messages")
-            .delete()
-            .eq("id", message_id)
-            .eq("session_id", session_id)
-            .eq("transition->>kind", _GENERATION_CLAIM_KIND)
-            .eq("transition->>claim_token", token)
-            .execute()
-        )
+        # A disconnected client cancels the stream's scope. The scoped
+        # compare-and-delete must still run so an immediate retry can proceed.
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(
+                lambda: sb.table("chat_messages")
+                .delete()
+                .eq("id", message_id)
+                .eq("session_id", session_id)
+                .eq("transition->>kind", _GENERATION_CLAIM_KIND)
+                .eq("transition->>claim_token", token)
+                .execute()
+            )
     except Exception as exc:
         logger.warning(
             "generation_claim_release_failed",
@@ -4572,6 +4574,7 @@ async def _complete_generation_claim(
     quick_replies: list,
     transition: Optional[dict],
     sources: Optional[list] = None,
+    metadata: Optional[dict] = None,
 ) -> "_PersistedChatMessage":
     """Atomically replace this worker's pending row with the real reply.
 
@@ -4585,7 +4588,11 @@ async def _complete_generation_claim(
     # both could run the turn's follow-up side effects.  Public serializers strip
     # the marker together with the script cursor metadata.
     stored_transition = dict(transition or {})
-    stored_transition[_GENERATION_OWNER_KEY] = token
+    # Keep the receipt inside the private key that earlier Alpha builds
+    # already remove. A rollback must not turn metadata into a UI action.
+    stored_transition[_GENERATION_OWNER_KEY] = (
+        {"token": token, "metadata": metadata} if metadata is not None else token
+    )
     expected = {
         "id": message_id,
         "session_id": session_id,
@@ -5448,6 +5455,8 @@ class _Turn(NamedTuple):
     user_message_created: bool = True
     replayed_ai_message: Optional[dict] = None
     generation_claim_token: Optional[str] = None
+    replay_metadata: Optional[dict] = None
+    summary_cursor: Optional[str] = None
 
 
 async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Turn:
@@ -5538,10 +5547,32 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
             await _repair_script_step_from_message(session, raw_replay, sb)
         return _Turn(
             session, owner_uid, user_msg, msgs, {}, None, temporal_context,
-            False, replayed_ai_message, None,
+            False, replayed_ai_message, None, _read_turn_metadata(raw_replay),
         )
 
     try:
+        if not user_message_created:
+            # The question survived an interrupted attempt. A completed reply
+            # always replays above, but never answer an old question as if it
+            # had just arrived after a different question or correction.
+            try:
+                latest = await anyio.to_thread.run_sync(
+                    lambda: sb.table("chat_messages").select("id")
+                    .eq("session_id", session_id).eq("role", "user")
+                    .order("created_at", desc=True).order("id", desc=True)
+                    .limit(1).execute()
+                )
+            except Exception as exc:
+                _raise_chat_storage_error("retry order verification", exc)
+            if not latest.data or latest.data[0].get("id") != user_msg["id"]:
+                raise HTTPException(status.HTTP_409_CONFLICT, {
+                    "code": "turn_superseded", "retryable": False,
+                    "message": "已有新的对话，请刷新后查看。如仍需回答旧问题，请重新提问。",
+                })
+            # A late answer to a different turn is not part of this question.
+            if existing_user:
+                msgs = msgs[:msgs.index(existing_user) + 1]
+
         # Repair a script cursor if a prior reply committed but its subsequent
         # compare-and-set response was lost. This runs under the current turn's
         # claim, so two requests cannot advance/reply from stale state together.
@@ -5584,8 +5615,12 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
             session, owner_uid, user_msg, msgs, context_hints, fix_text,
             temporal_context, user_message_created, None,
             claim.token,
+            summary_cursor=(
+                _encode_history_cursor(raw_messages[0])
+                if len(raw_messages) >= CHAT_HISTORY_MAX_ROWS else None
+            ),
         )
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         await _release_generation_claim(
             sb, session_id, ai_id, claim.token,
         )
@@ -6066,6 +6101,45 @@ def _plan_prompt(rc: _ReplyContext) -> tuple[Optional[str], Optional[int]]:
     )
 
 
+async def _summary_history(turn: _Turn, session_id: str) -> Optional[list[dict]]:
+    """Restore the prefix behind a capped page, off the reply path.
+
+    Summary coverage counts from the start of this session, not from the
+    start of the sliding prompt page. Never advance it over an unknown gap.
+    Only fetch older text, never image payloads or other sessions.
+    """
+    cursor = turn.summary_cursor
+    if not cursor:
+        return turn.msgs
+    prefix = []
+    try:
+        sb = _require_chat_storage()
+        for _ in range(3):
+            stamp, key = _decode_history_cursor(cursor)
+            page = await anyio.to_thread.run_sync(
+                lambda: sb.table("chat_messages").select("id,created_at,role,text,transition")
+                .eq("session_id", session_id)
+                .or_(f"created_at.lt.{stamp},and(created_at.eq.{stamp},id.lt.{key})")
+                .order("created_at", desc=True).order("id", desc=True)
+                .limit(CHAT_HISTORY_MAX_ROWS).execute()
+            )
+            rows = page.data
+            if not isinstance(rows, list):
+                return None
+            if rows:
+                next_cursor = _encode_history_cursor(rows[-1])
+                if next_cursor == cursor:
+                    return None
+                cursor = next_cursor
+                prefix.extend(m for m in _visible_chat_messages(rows)
+                              if (m.get("transition") or {}).get("kind") != "push_branch")
+            if len(rows) < CHAT_HISTORY_MAX_ROWS:
+                return [*reversed(prefix), *turn.msgs]
+    except Exception as exc:
+        logger.warning("summary_prefix_unavailable", extra={"error_type": type(exc).__name__})
+    return None
+
+
 async def _after_turn(rc: _ReplyContext, turn: _Turn, session_id: str) -> None:
     """Close the learning loop once the reply has already been delivered.
 
@@ -6093,9 +6167,11 @@ async def _after_turn(rc: _ReplyContext, turn: _Turn, session_id: str) -> None:
     # This write pays for the short window: fold
     # what has fallen out of it into the session summary. Only fires once the
     # dropped span passes the refresh threshold, so most turns do nothing.
-    await core_state_store.refresh_if_needed(
-        session_id, turn.msgs, temporal_context=turn.temporal,
-    )
+    history = await _summary_history(turn, session_id)
+    if history is not None:
+        await core_state_store.refresh_if_needed(
+            session_id, history, temporal_context=turn.temporal,
+        )
 
 
 _CITATION_MARKER = re.compile(r"\s*\[(\d{1,2})\]")
@@ -6130,7 +6206,7 @@ class _PersistedChatMessage(dict):
 async def _persist_ai_turn(
     session_id: str, turn: _Turn, ai_text: str,
     quick_replies: list, transition: Optional[dict], sources: Optional[list] = None,
-    *, script_step: Optional[tuple[int, int]] = None,
+    *, script_step: Optional[tuple[int, int]] = None, metadata: Optional[dict] = None,
 ) -> dict:
     sb = _require_chat_storage()
     token = getattr(turn, "generation_claim_token", None)
@@ -6153,6 +6229,7 @@ async def _persist_ai_turn(
         quick_replies=quick_replies,
         transition=stored_transition,
         sources=sources,
+        metadata=metadata,
     )
 
 
@@ -6257,24 +6334,64 @@ def _turn_events(rc: Optional["_ReplyContext"], session: dict) -> dict:
     }
 
 
-def _turn_envelope(
-    turn: "_Turn", ai_messages: list, rc: Optional["_ReplyContext"],
-    transition: Optional[dict], metrics: Optional["_TurnMetrics"] = None,
+def _turn_metadata(
+    turn: _Turn, rc: Optional[_ReplyContext], metrics: _TurnMetrics,
 ) -> dict:
-    """The chat response body, shared by the blocking and streaming paths."""
+    """Commit the generated answer's events and build with its claim, not a retry's."""
     # Not `rc.style`. That is the subset of rules this turn matched, and hashing
     # it made the reported prompt_version a function of what the parent asked
     # about — see `_prompt_version`. `_prepare_turn` has already warmed this.
     model = (metrics.row.get("model") if metrics else "") or ""
     return {
-        "user_message": _chat_user_message_for_client(turn.user_msg),
-        "ai_messages": ai_messages,
-        "request_id": llm_usage.current_request_id(),
         "events": _turn_events(rc, turn.session),
         "version": _version_info(
             core_dialogue_reply.style_rules_fingerprint_cached(), model,
         ),
     }
+
+
+def _read_turn_metadata(row: Optional[dict]) -> Optional[dict]:
+    owner = ((row or {}).get("transition") or {}).get(_GENERATION_OWNER_KEY)
+    metadata = owner.get("metadata") if isinstance(owner, dict) else None
+    if not isinstance(metadata, dict):
+        return None
+    events, version = metadata.get("events"), metadata.get("version")
+    if not isinstance(events, dict) or not isinstance(version, dict):
+        return None
+    if not isinstance(events.get("card_ids"), list) or not all(
+        isinstance(value, str) for value in events["card_ids"]
+    ):
+        return None
+    keys = ("model", "prompt_version", "backend_build", "pipeline", "pipeline_version")
+    if not all(isinstance(version.get(k), str) for k in keys):
+        return None
+    reason = events.get("escalation_reason_code")
+    tier = events.get("risk_tier")
+    if (reason is not None and not isinstance(reason, str)) or not isinstance(tier, str):
+        return None
+    if not isinstance(events.get("escalation_level"), str):
+        return None
+    return {
+        "events": {k: events.get(k) for k in (
+            "card_ids", "risk_tier", "escalation_level", "escalation_reason_code",
+        )},
+        "version": {k: version[k] for k in keys},
+    }
+
+
+def _turn_envelope(turn: _Turn, ai_messages: list, metadata: Optional[dict] = None) -> dict:
+    result = {
+        "user_message": _chat_user_message_for_client(turn.user_msg),
+        "ai_messages": ai_messages,
+        "request_id": llm_usage.current_request_id(),
+    }
+    if turn.replayed_ai_message is not None:
+        # A legacy answer has no saved classification. Do not label it safe
+        # or credit it to the current build just because the evidence is absent.
+        metadata = turn.replay_metadata
+        result.update(replayed=True, original_metadata_available=metadata is not None)
+    result.update(metadata or {})
+    return result
 
 
 @api.get("/version")
@@ -6496,10 +6613,7 @@ async def post_message(
         # A replay must report the events of the turn it is replaying, not an
         # empty set: an idempotent retry that silently loses the escalation
         # flag is worse than no flag at all.
-        return _turn_envelope(
-            turn, [turn.replayed_ai_message], None,
-            turn.replayed_ai_message.get("transition"),
-        )
+        return _turn_envelope(turn, [turn.replayed_ai_message])
     transition = None
     quick_replies: list = []
     # No turn resolves a source list any more; the column is still written so
@@ -6547,9 +6661,10 @@ async def post_message(
             ) = await _scripted_reply(turn.session, session_id)
             script_step = (step_from, step_to)
 
+        metadata = _turn_metadata(turn, rc, metrics)
         ai_msg = await _persist_ai_turn(
             session_id, turn, ai_text, quick_replies, transition, sources,
-            script_step=script_step,
+            script_step=script_step, metadata=metadata,
         )
         if script_step is not None:
             await _advance_script_step(
@@ -6600,11 +6715,33 @@ async def post_message(
             temporal_context=turn.temporal,
         )
 
-    return _turn_envelope(turn, [ai_msg], rc, transition, metrics)
+    return _turn_envelope(turn, [ai_msg], metadata)
 
 
 def _sse(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+class _ChatStreamResponse(StreamingResponse):
+    """Close a suspended generator even if ASGI fails while sending a chunk.
+
+    Starlette's normal background hook isn't reached on a socket write error.
+    A failure sending the headers doesn't even enter the generator's finally.
+    """
+
+    def __init__(self, content, *, on_close, **kwargs):
+        super().__init__(content, **kwargs)
+        self._on_close = on_close
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await self.body_iterator.aclose()
+                finally:
+                    await self._on_close()
 
 
 @api.post("/chat/sessions/{session_id}/messages/stream")
@@ -6623,8 +6760,19 @@ async def post_message_stream(
     turn = await _prepare_turn(session_id, body, uid)
     # Filled in once the turn is complete; read by the background task below.
     finished: dict = {}
+    sb = _require_chat_storage()
+    pending_token = turn.generation_claim_token
+
+    async def release_pending():
+        nonlocal pending_token
+        if pending_token:
+            await _release_generation_claim(
+                sb, session_id, _ai_message_id(session_id, turn.user_msg["id"]), pending_token,
+            )
+            pending_token = None
 
     async def events():
+        nonlocal pending_token
         transition = None
         quick_replies: list = []
         sources: list = []
@@ -6633,8 +6781,6 @@ async def post_message_stream(
         product = None
         recommendations = _turn_product_recommendations(body, turn)
         kinds = _turn_media_kinds(body, turn) if not recommendations else ()
-        claim_completed = False
-        sb = _require_chat_storage()
         try:
             if turn.replayed_ai_message is not None:
                 replay_text = turn.replayed_ai_message.get("text") or ""
@@ -6642,8 +6788,7 @@ async def post_message_stream(
                     yield _sse({"type": "delta", "text": replay_text})
                 yield _sse({
                     "type": "done",
-                    "user_message": _chat_user_message_for_client(turn.user_msg),
-                    "ai_messages": [turn.replayed_ai_message],
+                    **_turn_envelope(turn, [turn.replayed_ai_message]),
                 })
                 return
             if turn.fix_text:
@@ -6688,26 +6833,24 @@ async def post_message_stream(
                 script_step = (step_from, step_to)
                 yield _sse({"type": "delta", "text": ai_text})
 
+            metadata = _turn_metadata(turn, rc, metrics)
             ai_msg = await _persist_ai_turn(
                 session_id, turn, ai_text, quick_replies, transition, sources,
-                script_step=script_step,
+                script_step=script_step, metadata=metadata,
             )
             if script_step is not None:
                 await _advance_script_step(
                     turn.session, sb, script_step[0], script_step[1],
                 )
-            claim_completed = True
+            pending_token = None
             finished["usage_transition"] = transition
             if getattr(ai_msg, "created", True):
                 finished["input_usage"] = {
                     "typed": body.input_method == "typed",
                     "recognized_image": bool(body.image_base64 and rc is not None),
                 }
-            yield _sse({
-                "type": "done",
-                **_turn_envelope(turn, [ai_msg], rc, transition, metrics),
-            })
-
+            # Record the handoff before yielding: send(done) may disconnect
+            # after the durable commit, and a replay must not repeat this work.
             ai_message_created = getattr(ai_msg, "created", True)
             if ai_message_created and aoai and not turn.fix_text and product is None:
                 finished["metrics_reply"] = ai_text
@@ -6718,6 +6861,10 @@ async def post_message_stream(
                     turn.msgs + [ai_msg], turn.owner_uid, session_id,
                 )
                 finished["memory_kwargs"] = {"temporal_context": turn.temporal}
+            yield _sse({
+                "type": "done",
+                **_turn_envelope(turn, [ai_msg], metadata),
+            })
         except Exception as e:
             print(f"[error] post_message_stream failed: {type(e).__name__}: {e}")
             if not isinstance(e, core_dialogue_reply.ReplyProviderUnavailable):
@@ -6743,18 +6890,11 @@ async def post_message_stream(
                 }
             )
         finally:
-            if not claim_completed:
-                await _release_generation_claim(
-                    sb,
-                    session_id,
-                    _ai_message_id(session_id, turn.user_msg["id"]),
-                    turn.generation_claim_token,
-                )
+            await release_pending()
 
     async def after_stream():
-        """Runs after the stream closes. Starlette awaits this, so it still
-        completes on hosts that freeze the process once a response is done —
-        which a bare asyncio task would not survive."""
+        """Run after stream close, including a disconnect before the first byte."""
+        await release_pending()
         if usage_transition := finished.get("usage_transition"):
             await alpha_usage.record_attachment(uid, turn.user_msg["id"], usage_transition)
         if (input_usage := finished.get("input_usage")) and any(input_usage.values()):
@@ -6773,10 +6913,10 @@ async def post_message_stream(
                 *args, **finished.get("memory_kwargs", {}),
             )
 
-    return StreamingResponse(
+    return _ChatStreamResponse(
         events(),
         media_type="text/event-stream",
-        background=BackgroundTask(after_stream),
+        on_close=after_stream,
         headers={
             "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",

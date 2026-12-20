@@ -82,10 +82,9 @@ async def run_turn_context(
     # ── wave 0 ────────────────────────────────────────────────────────────
     with trace.stage("family_core"):
         children = list((context_hints or {}).get("children") or [])
-        grounding = brain_v2.ground_turn(
-            identity_history if identity_history is not None else history,
-            user_text, children,
-        )
+        parent_history = identity_history if identity_history is not None else history
+        grounding = brain_v2.ground_turn(parent_history, user_text, children)
+        recent_correction = brain_v2.follows_correction(parent_history, user_text, children)
         # Scope the profile *before* computing constraints, age and cache key.
         # Changing only the age leaves the sibling's allergies in the prompt.
         scoped = [grounding.child] if grounding.child else []
@@ -131,10 +130,10 @@ async def run_turn_context(
         ),
     )
     enriched, policy, directives, card_block, state_block, (evidence, verdict) = results
-    if grounding.corrected:
+    if grounding.corrected or recent_correction:
         # The parent's correction is immediate, while extraction/summary
         # updates run later. Keep structural safety constraints but withhold
-        # recalled prose and the old summary for this one reply.
+        # recalled prose for the correction and its immediate follow-up.
         enriched = replace(enriched, memory_block="", follow_up_block="")
         state_block = ""
     state_block = family_store.reconcile_context_with_child_profile(
@@ -161,10 +160,10 @@ async def run_turn_context(
         reply_mode = ""
         focus = ""
         if verdict.tier == "none":
-            reply_mode = brain_v2.conversation_mode(
-                user_text, identity_history if identity_history is not None else history,
-            )
+            reply_mode = brain_v2.conversation_mode(user_text, parent_history)
             focus = brain_v2.reply_focus(user_text, reply_mode)
+            if recent_correction and not grounding.corrected:
+                focus += "以上一轮家长的纠正为准，不重新假设已被否认的理由。"
         plan = dialogue.plan(
             family=enriched,
             evidence=evidence,

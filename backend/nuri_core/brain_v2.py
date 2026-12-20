@@ -23,7 +23,7 @@ class TurnGrounding:
     def instruction(self) -> str:
         if self.ambiguous:
             return (
-                "家里有多个孩子，当前指代不清，资料暂不带入。安全处置优先。"
+                "当前指代不清，资料暂不带入。安全处置优先。"
                 "如果回答取决于具体孩子，先只问一个问题：指的是哪位孩子？"
                 "只需昵称，不问年龄或生日；不推测原因或感受，不提前给具体干预步骤。"
                 "全家通用或无需区分孩子的请求直接完成，不多问。"
@@ -41,17 +41,24 @@ class TurnGrounding:
         return "".join(parts)
 
 
-_CORRECTION = re.compile(r"(?<!是)不是|并非|搞错|说错|纠正|其实是|应该是|not\s+.*but|I meant", re.I)
+_CORRECTION = re.compile(
+    r"(?<!是)不是|并非|搞错|说错|纠正|其实是|应该是|not\s+.*but|I meant|\bnot because\b",
+    re.I,
+)
 _DIRECT = re.compile(
     r"(?:^|[。！？!?；;，,\n]\s*)(?:请|帮我|给我|列出|写一|告诉我|怎么|如何|能否|可不可以|"
     r"please\b|how\b|what\b|give me\b|list\b|show me\b)", re.I,
 )
 _PRONOUN = re.compile(r"他|她|这个孩子|那个孩子|宝宝|孩子|\b(?:he|she|my child)\b", re.I)
-_NEGATED = re.compile(r"(?:(?<!是)不是|并非|说的不是|\bnot\b)\s*[^，,。；;!?！？]{0,12}", re.I)
+_EN_REJECT = r"\b(?:not(?: (?:talking|asking) about)?|(?:did|do)(?:n['’]t| not) mean)\b"
+_NEGATED = re.compile(
+    rf"(?:(?<!是)不是|并非|说的不是|没说是|{_EN_REJECT})\s*[^，,。.；;!?！？]{{0,12}}", re.I,
+)
 _TARGET_RESET = re.compile(
-    r"(?:(?<!是)不是|并非|不说|别说|不再说)\s*(?:他|她|这个孩子|那个孩子|前面那个孩子)|"
+    r"(?:(?<!是)不是|并非|不说|别说|不再说|没说是)\s*(?:在说|在问|指的?是?)?\s*"
+    r"(?:他|她|(?:前面)?[这那]个(?:孩子|宝宝))|"
     r"(?:另一个|另外一个|其他|别的|换个|换一个)\s*(?:孩子|宝宝)|"
-    r"\b(?:not (?:him|her)|(?:my |the )?other child)\b", re.I,
+    rf"{_EN_REJECT}\s+(?:him|her|(?:this|that) child)\b|\b(?:my |the )?other child\b", re.I,
 )
 _TOPIC_RESET = re.compile(r"换个(?:话题|问题)|说点别的|\b(?:different topic|switch topics)\b", re.I)
 _FRESH_REFERENCE = timedelta(hours=24)
@@ -180,6 +187,42 @@ def _timestamp(message: dict) -> datetime | None:
         return None
 
 
+def _recent_parent_texts(history: Sequence[dict], text: str):
+    """Bound local references to recent parent turns, not assistant guesses.
+
+    During extraction the current message can already have an AI reply.
+    Never skip an invalid timestamp to resurrect an older identity. Pure
+    undated transcripts are still supported for callers without a clock.
+    """
+    parents = [m for m in history[-8:] if (m or {}).get("role") == "user"]
+    current = {}
+    if parents and str(parents[-1].get("text") or "").strip() == text.strip():
+        current = parents.pop()
+    anchor = _timestamp(current)
+    if current.get("created_at") and not anchor:
+        return
+    now = anchor or datetime.now(timezone.utc)
+    for message in reversed(parents):
+        stamp = _timestamp(message)
+        if not stamp and (anchor or message.get("created_at")):
+            break
+        if stamp and not timedelta(0) <= now - stamp <= _FRESH_REFERENCE:
+            break
+        yield str(message.get("text") or "").strip()
+
+
+def follows_correction(history: Sequence[dict], text: str, children: Sequence[dict]) -> bool:
+    """Protect the immediate follow-up while memory extraction is asynchronous."""
+    if _TOPIC_RESET.search(text) or _TARGET_RESET.search(text):
+        return False
+    prior = next(_recent_parent_texts(history, text), "")
+    if not (_CORRECTION.search(prior) or _DENIES_REASON.search(prior)):
+        return False
+    previous = family_store.child_mentions(prior, list(children))
+    current = family_store.child_mentions(text, list(children))
+    return not (previous and current and not any(c in previous for c in current))
+
+
 def ground_turn(history: Sequence[dict], user_text: str, children: Sequence[dict]) -> TurnGrounding:
     text = str(user_text or "").strip()
     rows = list(children or [])
@@ -189,7 +232,7 @@ def ground_turn(history: Sequence[dict], user_text: str, children: Sequence[dict
     if mentioned:
         # “不是小满” is evidence *against* selecting that profile. Do not
         # infer a sibling merely by elimination, even in a two-child family.
-        clauses = re.split(r"而是|应该是|其实是|其實是|\bbut\b|\bI meant\b|[，,。；;!?！？]", text, flags=re.I)
+        clauses = re.split(r"而是|应该是|其实是|其實是|\bbut\b|\bI mean(?:t)?\b|[，,。.；;!?！？]", text, flags=re.I)
         excluded = [c for clause in clauses for neg in _NEGATED.findall(clause)
                     for c in family_store.child_mentions(neg, rows)]
         if excluded:
@@ -218,35 +261,25 @@ def ground_turn(history: Sequence[dict], user_text: str, children: Sequence[dict
         return TurnGrounding(mentioned[0], corrected=corrected, direct_task=direct)
     if len(mentioned) > 1:
         return TurnGrounding(ambiguous=True, corrected=corrected, direct_task=direct)
-    if len(rows) == 1:
-        return TurnGrounding(rows[0], corrected=corrected, direct_task=direct)
-    if len(rows) > 1 and (_TARGET_RESET.search(text) or
-                          (_TOPIC_RESET.search(text) and _PRONOUN.search(text))):
+    if rows and _TARGET_RESET.search(text):
+        return TurnGrounding(ambiguous=True, corrected=True, direct_task=direct)
+    if len(rows) > 1 and _TOPIC_RESET.search(text) and _PRONOUN.search(text):
         return TurnGrounding(ambiguous=True, corrected=corrected, direct_task=direct)
-    if len(rows) > 1 and _PRONOUN.search(text):
-        # Only the current turn can set the clock. An identical question
-        # somewhere earlier in the history must not revive an old target.
-        last = (history[-1] or {}) if history else {}
-        current_stamp = (_timestamp(last) if last.get("role") == "user"
-                         and str(last.get("text") or "").strip() == text else None)
-        current_stamp = current_stamp or datetime.now(timezone.utc)
-        for message in reversed(list(history or ())[-8:]):
-            if (message or {}).get("role") != "user":
-                continue
-            prior = str((message or {}).get("text") or "")
-            if prior == text:
-                continue
+    if rows and _PRONOUN.search(text):
+        for prior in _recent_parent_texts(history, text):
             if not family_store.child_mentions(prior, rows):
-                if _TARGET_RESET.search(prior) or _TOPIC_RESET.search(prior):
+                if _TARGET_RESET.search(prior):
+                    return TurnGrounding(ambiguous=True, corrected=corrected, direct_task=direct)
+                if _TOPIC_RESET.search(prior):
                     break
                 continue
-            prior_stamp = _timestamp(message)
-            if prior_stamp and not timedelta(0) <= current_stamp - prior_stamp <= _FRESH_REFERENCE:
-                return TurnGrounding(ambiguous=True, corrected=corrected, direct_task=direct)
             previous = ground_turn([], prior, rows)
             if previous.child:
                 return TurnGrounding(previous.child, corrected=corrected, direct_task=direct)
             if previous.ambiguous:
-                break
-        return TurnGrounding(ambiguous=True, corrected=corrected, direct_task=direct)
+                return TurnGrounding(ambiguous=True, corrected=corrected, direct_task=direct)
+        if len(rows) > 1:
+            return TurnGrounding(ambiguous=True, corrected=corrected, direct_task=direct)
+    if len(rows) == 1:
+        return TurnGrounding(rows[0], corrected=corrected, direct_task=direct)
     return TurnGrounding(corrected=corrected, direct_task=direct)
