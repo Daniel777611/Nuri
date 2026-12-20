@@ -27,13 +27,16 @@ _REQUEST = re.compile(
     r"|有没有|有沒有|可以|能不能|给我|給我|推荐|推薦|发我|發我|分享|链接|連結|鏈接|看看|"
     r"(?:^|[，。])(?:查找|[搜蒐]索|[找查搜])|[帮幫]我[找搜查]|[找搜查]一下|"
     r"(?:^|[，。])(?:[请請])?[给給替为為][^，。]{1,24}(?:找|[推荐推薦]{2})|"
-    r"想看|想找|要看|能否|可否|我(?:就)?(?:想要|要|需要)|[来來][几幾][个個部条條段]|[?？]",
-    re.I,
+    r"想看|想找|(?<!只)要看|能否|可否|我(?:就)?(?:想要|要|需要)|[来來][几幾][个個部条條段]|[?？]"
+    r"|^\s*(?:[换換改]成|改[为為]|只要(?![^，。]{0,24}就))"
+    r"|^\s*(?:just|only)\s+(?:(?:an?|some|english|chinese|mandarin)\s+){0,2}"
+    r"(?=videos?\b|articles?\b|images?\b|[视視][频頻]|影片|文章|[图圖]片)",
+    re.I | re.ASCII,
 )
 _MEDIA = {
-    "video": re.compile(r"\b(?:youtube|videos?|clips?)\b|视频|影片|視訊|錄影|录像", re.I | re.ASCII),
-    "article": re.compile(r"\b(?:articles?|papers?|studies|reading materials?|sources?|references?|external resources?|webpages?)\b|文章|资料|資料|网页|網頁|来源|來源|文献|文獻|参考链接|參考連結", re.I),
-    "image": re.compile(r"\b(?:images?|pictures?|photos?|thumbnails?|diagrams?|illustrations?)\b|图片|圖片|照片|示意图|示意圖|图解|圖解|插图|插圖|缩略图|縮圖", re.I),
+    "video": re.compile(r"\b(?:youtube|videos?|clips?)\b|[视視][频頻]|影片|視訊|錄影|录像", re.I | re.ASCII),
+    "article": re.compile(r"\b(?:articles?|papers?|studies|reading materials?|sources?|references?|external resources?|webpages?)\b|文章|资料|資料|网页|網頁|来源|來源|文献|文獻|参考链接|參考連結", re.I | re.ASCII),
+    "image": re.compile(r"\b(?:images?|pictures?|photos?|thumbnails?|diagrams?|illustrations?)\b|图片|圖片|照片|示意图|示意圖|图解|圖解|插图|插圖|缩略图|縮圖", re.I | re.ASCII),
 }
 _LINK_REQUEST = re.compile(
     r"\b(?:(?:where|what)(?:['’]s|\s+(?:is|are))\b.{0,45}\b(?:links?|urls?)|"
@@ -315,7 +318,7 @@ _EXPLICIT_ZH_MEDIA = re.compile(
 )
 _EXPLICIT_EN_MEDIA = re.compile(
     r"\b(?:in english|only english|english[ -]only|english-language|english (?:videos?|articles?|sources?))\b"
-    r"|(?<!不)(?:要|找|只看)英文|不要中文"
+    r"|(?<!不)(?:要|找|只看)英文|不要中文|(?<!不要)(?<![学學习習教练練])英文的(?=[^，,。；;]{1,20}(?:视频|視頻|影片|文章|[资資]料))"
     r"|(?<!不要)(?<![学學习習教练練])英文(?:的)?(?:视频|視頻|影片|文章|[资資]料)",
     re.I,
 )
@@ -622,7 +625,8 @@ def _video_items(topic: _VideoTopic | None, rows: list[SearchResult], locale: st
     return list(unique.values())
 
 
-_CLAUSE = re.compile(r"[,，。；;.!！?？\n]+|\bbut\b|但是|而是", re.I)
+def _has_rejected_clause(text: str) -> bool:
+    return reviewed_content.resource_selection(text) is not None
 
 
 def _media_request(text: str) -> str:
@@ -631,12 +635,12 @@ def _media_request(text: str) -> str:
         return ""
     value = _RESOURCE_CORRECTION.sub("", text.strip())
     clauses = reviewed_content.resource_clauses(value)
-    if value == clauses and not reviewed_content.resource_refused(value):
+    if value == clauses and not _has_rejected_clause(value):
         return value
     # A new, affirmative clause can request another format. Don't interpret
     # 'don't send me ...' itself as a request just because it contains 'send'.
     return " ".join(
-        part.strip() for part in _CLAUSE.split(clauses)
+        part for part in reviewed_content.intent_clauses(clauses)
         if not reviewed_content.resource_refused(part) and _REQUEST.search(part)
         and any(token.search(part) for token in _MEDIA.values())
     )
@@ -650,7 +654,7 @@ def _request_window(history) -> tuple[list[dict], bool]:
         if not isinstance(row, dict) or row.get("role") != "user":
             continue
         text = str(row.get("text") or "")[:1800]
-        if not (reviewed_content.resource_refused(text) or reviewed_content.skip_optional_search(text)):
+        if not (_has_rejected_clause(text) or reviewed_content.skip_optional_search(text)):
             continue
         accepted = _media_request(text)
         if not accepted or _NON_RESOURCE_LINK.search(text) or _PRIVATE_TEXT.search(text):
@@ -761,6 +765,7 @@ def _subject(value: str, children: list) -> str:
         safe = pattern.sub(" ", safe)
     for regex in _MEDIA.values():
         safe = regex.sub(" ", safe)
+    safe = re.sub(r"^\s*(?:[换換改]成|改[为為]|只要)\s*", "", safe)
     if len(safe.strip()) < 3 or _is_reference(safe):
         return ""
     return re.sub(r"\s+", " ", _LINK_ONLY.sub(" ", safe)).strip(" ，。,.!?！？:：")
@@ -931,15 +936,24 @@ async def find_chat_media(
     original_history = history
     history, reset = _request_window(history)
     # A router's topic can still contain the rejected part of a mixed request.
-    media_route = None if reset or reviewed_content.resource_refused(text) else route
+    if _has_rejected_clause(text):
+        history, reset = [], True
+    if reset:
+        # An acknowledgement can repeat a rejected subject verbatim.
+        history = [row for row in history if isinstance(row, dict) and row.get("role") == "user"]
+    media_route = None if reset else route
+    direct_query = _query(accepted, None, children, locale, False)
+    previous_request = _previous_resource_request(text, history, children) if not direct_query else ""
     explicit = _explicit_locale(accepted)
+    if not explicit and previous_request and not _topic_in(accepted):
+        # A bare link retry keeps the requested resource language, not the UI
+        # language. Only a locale tag is inherited without research consent.
+        explicit = _explicit_locale(previous_request)
     content_locale = explicit if explicit and explicit != "zh" else locale
     if explicit == "zh" and not locale.startswith("zh"):
         content_locale = "zh-CN"
     fallback_locale = "en" if content_locale.startswith("zh") else "zh-CN"
-    direct_query = _query(accepted, None, children, content_locale, False)
     query = direct_query
-    previous_request = _previous_resource_request(text, history, children) if not query else ""
     if not query and allow_history:
         query = _subject(previous_request, children) or _query(accepted, media_route, children, content_locale, True)
     medical = bool(authority_only or getattr(route, "is_medical", False)

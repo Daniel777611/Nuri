@@ -61,10 +61,10 @@ _EN_REQUEST = re.compile(
     re.I,
 )
 _EN_DECLINE = r"\b(?:don['’]t|do not|no need to|stop|no more)\b[^,.;!?\n]{0,28}\b"
+_EN_MEDIA_NOUN = r"(?:articles?|videos?|clips?|resources?|links?|images?|pictures?|photos?)\b"
 _EN_REFUSAL = re.compile(
-    _EN_DECLINE + r"(?:search|look up|find|send|share|recommend|articles?|videos?|resources?|links?|images?|photos?)\b"
-    r"|\bno (?:articles?|videos?|resources?|links?|images?|photos?)\b",
-    re.I,
+    _EN_DECLINE + r"(?:(?:search|look up|find|send|share|recommend)\b|" + _EN_MEDIA_NOUN + r")"
+    r"|\bno " + _EN_MEDIA_NOUN, re.I | re.ASCII,
 )
 _EN_SEARCH_REFUSAL = re.compile(
     _EN_DECLINE + r"(?:search(?:es|ing)?|look(?:ing)? up|find(?:ing)?)\b"
@@ -77,10 +77,53 @@ _ADVICE_BOUNDARY = re.compile(
     r"(?<=建[议議])(?=只[给給要])|(?<=advice)\s+(?=just\s+(?:send|show|share|give|find|recommend)\b)",
     re.I,
 )
+# Never split the verb from a preceding negative ("不要帮我搜视频").
+_SWITCH_BOUNDARY = re.compile(
+    r"(?:[频頻片章料源接結图圖了]|\b" + _EN_MEDIA_NOUN + r")\s*"
+    r"(?=只要|[改换換]成|[请請][给給找搜查帮幫]|[帮幫]我[找搜查推給给]|"
+    r"我(?:想|要)[看找要听聽]|please\s+(?:find|send|share|show|give|recommend|search)\b)",
+    re.I | re.ASCII,
+)
+_INTENT_SPLIT = re.compile(r"[，,。.；;！？!?\n]|但是|不过|而是|但|\bbut\b", re.I)
+_MIXED_RESOURCE_REFUSAL = re.compile(
+    _DECLINE + r"[^，,。；;！？!?\n]{0,12}\b" + _EN_MEDIA_NOUN + r"|"
+    r"\b(?:don['’]t|do not|no need to|stop|no more)\b[^，,。；;！？!?\n]{0,28}"
+    r"(?:文章|[视視][频頻]|影片|[资資]料|[资資]源|[链鏈]接|連結|圖片|图片|照片)", re.I | re.ASCII,
+)
+_MIXED_SEARCH_REFUSAL = re.compile(
+    _DECLINE + r"[^，,。；;！？!?\n]{0,8}\b(?:search(?:es|ing)?|look(?:ing)? up|find(?:ing)?)\b|"
+    r"\b(?:don['’]t|do not|no need to|stop|no more)\b[^，,。；;！？!?\n]{0,28}"
+    r"(?:搜|查|[检檢]索)", re.I | re.ASCII,
+)
+_FORMAT_NOUN = re.compile(
+    r"(?:文章|[视視][频頻]|影片|[链鏈]接|連結|article|video|link)\s*"
+    r"(?:格式|形式|排版|format|style)", re.I,
+)
+_ANY_RESOURCE = re.compile(
+    _RESOURCE.pattern + r"|影片|[视視][频頻]|[资資]料|[资資]源|連結|[图圖]片|照片|\b"
+    + _EN_MEDIA_NOUN + r"|" + _EN_RESOURCE.pattern, re.I | re.ASCII,
+)
+_TRAD_REQUEST = re.compile(
+    r"(?:請|幫我|給我).{0,8}(?:給|找|搜|查|推薦)|只給我.{0,8}"
+    r"(?:文章|影片|[资資]料|[资資]源|連結)", re.I,
+)
 
 
 def resource_clauses(text: str) -> str:
     return _ADVICE_BOUNDARY.sub(",", text or "")
+
+
+def intent_clauses(text: str) -> list[str]:
+    separated = _SWITCH_BOUNDARY.sub(r"\g<0>,", resource_clauses(text))
+    return [part.strip() for part in _INTENT_SPLIT.split(separated) if part.strip()]
+
+
+def _positive_resource_clause(clause: str) -> bool:
+    if not _ANY_RESOURCE.search(clause):
+        return False
+    return bool(re.match(r"^(?:只要(?![^，。]{0,24}就)|[改换換]成|改[为為]|just\b|only\b)", clause, re.I)
+                or _TRAD_REQUEST.search(clause) or _RESOURCE_FIRST.search(clause)
+                or _EN_REQUEST.search(clause) or _DIRECT_REQUEST.search(clause))
 
 
 _STOP = {
@@ -94,8 +137,8 @@ _STOP = {
 def explicit_resource_request(user_text: str) -> bool:
     """Conservative local fallback for a router that missed a direct ask.
 
-    A refusal wins over a request. This only permits the private reviewed pool;
-    it never changes the separate public-web route decision.
+    A refusal without a separate affirmative resource request wins. This only
+    permits the private reviewed pool; it never changes the public-web route.
     """
     text = (user_text or "").strip()
     if resource_refused(text):
@@ -110,16 +153,33 @@ def explicit_resource_request(user_text: str) -> bool:
                for match in _DIRECT_REQUEST.finditer(text))
 
 
+def resource_selection(user_text: str) -> str | None:
+    """None: no rejection; empty: refused; otherwise only the accepted request."""
+    refused = False
+    accepted = []
+    for clause in intent_clauses(user_text):
+        # A format/style preference is not a refusal to retrieve that medium.
+        subject = _FORMAT_NOUN.sub("格式", clause)
+        declined = bool(_REFUSAL.search(subject) or _EN_REFUSAL.search(subject)
+                        or _MIXED_RESOURCE_REFUSAL.search(subject))
+        refused |= declined
+        if not declined and _positive_resource_clause(clause):
+            accepted.append(clause)
+    return " ".join(accepted) if refused else None
+
+
 def resource_refused(user_text: str) -> bool:
-    """Keep a direct refusal ahead of private-pool retrieval."""
-    text = resource_clauses(user_text)
-    return bool(_REFUSAL.search(text) or _EN_REFUSAL.search(text))
+    return resource_selection(user_text) == ""
 
 
 def search_refused(user_text: str) -> bool:
     """A direct request to avoid searching overrides a nonmedical router hit."""
-    text = resource_clauses(user_text)
-    return bool(_SEARCH_REFUSAL.search(text) or _EN_SEARCH_REFUSAL.search(text))
+    for clause in intent_clauses(user_text):
+        subject = _FORMAT_NOUN.sub("格式", clause)
+        if (_SEARCH_REFUSAL.search(subject) or _EN_SEARCH_REFUSAL.search(subject)
+                or _MIXED_SEARCH_REFUSAL.search(subject)):
+            return True
+    return False
 
 
 def skip_optional_search(text: str) -> bool:

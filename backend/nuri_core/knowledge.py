@@ -92,20 +92,25 @@ async def decide(
     search_ms = 0
     reviewed_task = None
     route_wants_web = bool(getattr(route, "needs_search", False))
-    declined_web = not verdict.require_sources and reviewed_content.skip_optional_search(user_text)
+    selection = reviewed_content.resource_selection(user_text)
+    pool_query = user_text if selection is None else selection
+    blocked = not verdict.require_sources and reviewed_content.skip_optional_search(user_text)
+    # A mixed request supersedes the router's potentially stale topic. The
+    # media path handles the accepted query; keep mandatory safety sources.
+    declined_web = blocked or (not verdict.require_sources and bool(selection))
     needs_web = route_wants_web and not declined_web
     # A direct request for a source may be missed by the router. Recover only
     # the private, reviewed pool; public search remains under the route gate.
-    needs_reviewed = not declined_web and not reviewed_content.resource_refused(user_text) and (needs_web or (
+    needs_reviewed = not blocked and bool(pool_query) and (route_wants_web or (
         bool(getattr(route, "ok", True))
-        and reviewed_content.explicit_resource_request(user_text)
+        and reviewed_content.explicit_resource_request(pool_query)
     ))
     if (substantive and not verdict.require_sources and needs_reviewed
             and reviewed_content.enabled()):
         # The database sees only a fixed view read. Query and child age are
         # used for local matching after the public metadata is fetched.
         reviewed_task = asyncio.ensure_future(
-            _reviewed(route, user_text, family, ports)
+            _reviewed(route, pool_query, family, ports)
         )
     if needs_web:
         started = time.perf_counter()
