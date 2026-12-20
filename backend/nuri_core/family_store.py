@@ -160,12 +160,29 @@ def redact_child_profile_history(
 
 _STALE_CHILD_FACT_RE = re.compile(
     r"(?:出生(?:日期|年月|时间)?|生日|生辰|月龄|年龄|"
-    r"(?<!\d)\d{1,3}\s*个?月(?:大|龄|左右)?|"
+    r"(?<!\d)\d{1,3}\s*(?:个月(?:大|龄|左右)?|月(?:大|龄|左右))|"
     r"(?<!\d)\d{1,2}\s*岁(?:大|左右)?|"
+    r"[一二三四五六七八九十两零〇]{1,4}\s*(?:个月(?:大|龄|左右)?|月龄|月大)(?!前)|"
+    r"[一二三四五六七八九十两零〇]{1,4}\s*岁(?:大|左右)?(?!前)|"
+    r"(?<!\d)\d{4}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}\s*日?\s*生|"
+    r"\bborn\s+(?:on\s+)?\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|"
     r"\bbirth\s*date\b|\bbirthday\b|\bage\b|"
     r"\b\d{1,3}\s*months?\s*old\b|\b\d{1,2}\s*years?\s*old\b)",
     flags=re.IGNORECASE,
 )
+_BIRTH_OR_AGE_LABEL_RE = re.compile(
+    r"出生|生日|生辰|月龄|年龄|(?<!\d)\d{4}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}\s*日?\s*生|"
+    r"\bborn\s+(?:on\s+)?\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|"
+    r"\bbirth\s*date\b|\bbirthday\b|\bage\b",
+    flags=re.IGNORECASE,
+)
+_MONTH_DURATION_RE = re.compile(
+    r"(?:最近|过去|近|连续|持续)\s*(?:\d{1,3}|[一二三四五六七八九十两零〇]{1,4})\s*个?月|"
+    r"(?:\d{1,3}|[一二三四五六七八九十两零〇]{1,4})\s*个?月(?:前|后|都|没|未|不|以来|一直|才)"
+)
+_CHILD_SUBJECT_RE = re.compile(r"孩子|宝宝|小孩|婴儿|儿子|女儿|老大|老二")
+_OTHER_SUBJECT_RE = re.compile(r"^(?:家长|妈妈|爸爸|父母|我们|我)")
+_SIBLING_RE = re.compile(r"^(?:哥哥|姐姐|妹妹|弟弟|老大|老二|老三|大宝|二宝|小宝|另一个孩子)")
 
 
 def reconcile_context_with_child_profile(
@@ -181,12 +198,29 @@ def reconcile_context_with_child_profile(
     """
 
     text = str(value or "")
-    has_confirmed_birthday = any(
-        stage_label(str(child.get("birth_date") or "")[:10])
-        for child in (children or [])
-    )
-    if not text or not has_confirmed_birthday:
+    children = children or []
+    confirmed = [
+        child for child in children
+        if stage_label(str(child.get("birth_date") or "")[:10])
+    ]
+    if not text or not confirmed:
         return text
+
+    def one_subject(named: list[dict]) -> str:
+        return str(named[0].get("nickname") or "") if len(named) == 1 else ""
+
+    def stale(clause: str, subjects: list[dict], *, child_heading: bool, parent_heading: bool) -> bool:
+        if not _STALE_CHILD_FACT_RE.search(clause):
+            return False
+        if subjects and not all(child in confirmed for child in subjects):
+            return False
+        if (parent_heading or _OTHER_SUBJECT_RE.search(clause)) and not subjects:
+            return False
+        if _BIRTH_OR_AGE_LABEL_RE.search(clause):
+            return True
+        if not _STALE_CHILD_FACT_RE.search(_MONTH_DURATION_RE.sub("", clause)):
+            return False
+        return bool(subjects or child_heading or _CHILD_SUBJECT_RE.search(clause))
 
     kept_lines: list[str] = []
     for line in text.splitlines():
@@ -195,15 +229,45 @@ def reconcile_context_with_child_profile(
         if "：" in line:
             maybe_prefix, body = line.split("：", 1)
             prefix = maybe_prefix + "："
-        clauses = re.split(r"([；;])", body)
+        parent_heading = bool(_OTHER_SUBJECT_RE.search(prefix))
+        heading_children = child_mentions(prefix, children)
+        child_heading = bool(_CHILD_SUBJECT_RE.search(prefix))
+        heading_stale = bool(_BIRTH_OR_AGE_LABEL_RE.search(prefix)) and not parent_heading and (
+            not heading_children or all(child in confirmed for child in heading_children)
+        )
+        if not heading_stale and not _STALE_CHILD_FACT_RE.search(body):
+            kept_lines.append(line)
+            continue
+        # Chinese commas and sentence stops often separate an old age claim
+        # from a still-valid allergy or routine in the same summary line.
+        clauses = re.split(r"([；;，。])", body)
         kept: list[str] = []
+        carried = heading_children if heading_stale else []
+        removed = heading_stale
         for index in range(0, len(clauses), 2):
             clause = clauses[index].strip()
-            if not clause or _STALE_CHILD_FACT_RE.search(clause):
+            if not clause:
                 continue
-            kept.append(clause)
+            # Only a comma continuation may inherit an explicit child.
+            # A sibling, a parent or a new sentence starts its own scope.
+            if ((index and clauses[index - 1] != "，")
+                    or _OTHER_SUBJECT_RE.search(clause) or _SIBLING_RE.search(clause)):
+                carried = []
+            named = child_mentions(clause, children)
+            if named:
+                carried = named
+            if (heading_stale and index == 0) or stale(
+                clause, carried or heading_children, child_heading=child_heading, parent_heading=parent_heading,
+            ):
+                removed = True
+                continue
+            subject = one_subject(carried)
+            kept.append(f"{subject}：{clause}" if subject and not named else clause)
+        if not removed:
+            kept_lines.append(line)
+            continue
         if kept:
-            kept_lines.append(prefix + "；".join(kept))
+            kept_lines.append(("" if heading_stale else prefix) + "；".join(kept))
     return "\n".join(kept_lines)
 
 

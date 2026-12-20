@@ -368,7 +368,10 @@ async def answer(sb, uid, branch_id, body, metrics, *, stream, sse, strip):
     if stream:
         return StreamingResponse(frames(), media_type="text/event-stream",
                                  headers={"X-Accel-Buffering": "no"})
-    async with aclosing(events()) as source:
-        async for event in source:
-            if event["type"] == "done":
-                return {"user_message": event["user_message"], "ai_messages": event["ai_messages"]}
+    try:
+        async with aclosing(events()) as source:
+            async for event in source:
+                if event["type"] == "done":
+                    return {"user_message": event["user_message"], "ai_messages": event["ai_messages"]}
+    except dialogue_reply.ReplyProviderUnavailable:
+        raise HTTPException(503, "Discussion reply unavailable") from None

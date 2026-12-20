@@ -327,6 +327,7 @@ def test_real_resolver_and_prompt_adapter_never_trust_publisher_commands(env, mo
         async def chunks():
             for text in ('{"text":"Look ', 'outside","quick_replies":[]}'):
                 yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=text))])
+            yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=None), finish_reason="stop")])
         return chunks()
 
     async def no_log(*_args, **_kwargs): pass

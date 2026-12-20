@@ -83,6 +83,12 @@ CONVERSATION_PROMPTS = {
         "家长只希望你听。text 只写一句简单温和的陪伴，表明你正在听，到此结束。"
         "不解释家长的心理，不分析，不总结，不安排行动，不提问。"
     ),
+    "decision_review": _CONVERSATION + (
+        "已经问过动因或家长不想被追问。不再问，也不替他补全理由。"
+        "只用两三句，回应家长刚才确认或排除的事实，再给一个能帮助取舍的判断标准。"
+        "如果信息不够就说清还不能据此下结论；不要替家长决定，也不要提前教他怎么实施。"
+        "若家长已经换了话题或明确要具体做法，就直接回答当前问题。"
+    ),
     "decision": _CONVERSATION + (
         "先区分家长明确说过的改变原因和其他信息。否认原因、讲到现状的优点，都不等于说出了改变的原因。"
         "如果尚不清楚是什么促使家长考虑改变，text 只能是一个简短、开放的问句，问引发这个念头的事。"
@@ -891,21 +897,32 @@ def caregiver_harm_detected(text: str) -> bool:
     return any(pattern.search(text or "") for pattern in _CAREGIVER_HARM_PATTERNS)
 
 
-def parse_nuri_reply(raw: str) -> dict:
-    data = json.loads(raw)
-    return {
-        "text": data.get("text", ""),
-        "quick_replies": data.get("quick_replies", [])[:3],
-    }
-
-
 class ReplyProviderUnavailable(Exception):
-    """A provider capacity failure that must not become a saved AI reply."""
+    """A failed generation that must not become a saved AI reply."""
 
     def __init__(self, code: str):
         self.code = code
-        self.retryable = code == "rate_limited"
+        self.retryable = code in {"rate_limited", "generation_failed"}
         super().__init__(code)
+
+
+def parse_nuri_reply(raw: str, *, finish_reason: Optional[str], streamed: Optional[str] = None) -> dict:
+    # A JSON prefix may be renderable, or even parseable, despite truncation.
+    # Do not promote it to history without the provider's normal stop marker.
+    if finish_reason != "stop":
+        raise ReplyProviderUnavailable("generation_failed")
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        raise ReplyProviderUnavailable("generation_failed") from None
+    if not isinstance(data, dict):
+        raise ReplyProviderUnavailable("generation_failed")
+    text, options = data.get("text"), data.get("quick_replies")
+    if (not isinstance(text, str) or not text.strip()
+            or (streamed is not None and streamed != text)
+            or not isinstance(options, list) or not all(isinstance(s, str) for s in options)):
+        raise ReplyProviderUnavailable("generation_failed")
+    return {"text": text, "quick_replies": options[:3]}
 
 
 _HARD_QUOTA_MARKERS = (
@@ -916,6 +933,8 @@ _HARD_QUOTA_MARKERS = (
 
 def classify_provider_failure(exc: Exception) -> Optional[str]:
     """Classify provider 429s without trusting a generic 429 as empty credit."""
+    if isinstance(exc, ReplyProviderUnavailable):
+        return exc.code
     if getattr(exc, "status_code", None) == 400:
         # Keep the existing safety-refusal fallback even if its diagnostic
         # happens to contain a quota-looking fragment.
@@ -932,6 +951,12 @@ def classify_provider_failure(exc: Exception) -> Optional[str]:
     if getattr(exc, "status_code", None) == 429:
         return "rate_limited"
     return None
+
+def _reply_diagnostic(exc: Exception, failure_code: Optional[str]) -> str:
+    # Never log provider payloads here; keep the existing dashboard quota signal.
+    code = "insufficient_quota" if failure_code == "quota_exhausted" else failure_code
+    return f"{type(exc).__name__}: {code or 'request_failed'}"
+
 
 def nuri_reply_sync(
     history: list[dict], card_ctx: str = "", memory_ctx: str = "",
@@ -959,15 +984,21 @@ def nuri_reply_sync(
             "style": style_ctx, "internal": internal_ctx,
         }, fewshot=fewshot)
     started = time.perf_counter()
+    resp = None
     try:
         resp = oai.chat.completions.create(
             model=REPLY_MODEL, messages=msgs, response_format=NURI_RESPONSE_FORMAT,
             **reply_model_kwargs(cache_key),
         )
+        if not getattr(resp, "choices", None):
+            raise ReplyProviderUnavailable("generation_failed")
         if metrics:
             metrics.mark("model_ms", started)
             metrics.record_usage(getattr(resp, "usage", None))
             metrics.set(finish_reason=getattr(resp.choices[0], "finish_reason", None))
+        reply = parse_nuri_reply(
+            resp.choices[0].message.content, finish_reason=getattr(resp.choices[0], "finish_reason", None),
+        )
         # Also logged to chat_turn_logs above. Duplicated here on purpose: the
         # usage table's job is to total the whole bill, and a breakdown missing
         # its most-scrutinised line reads as if chat were free.
@@ -975,24 +1006,27 @@ def nuri_reply_sync(
             "chat.reply", REPLY_MODEL, usage=getattr(resp, "usage", None),
             duration_ms=runtime.elapsed_ms(started),
         )
-        return parse_nuri_reply(resp.choices[0].message.content)
+        return reply
     except Exception as e:
-        print(f"[error] nuri_reply_sync failed: {type(e).__name__}: {e}")
         declined = getattr(e, "status_code", None) == 400
+        failure_code = None if declined else (classify_provider_failure(e) or "generation_failed")
+        error = _reply_diagnostic(e, failure_code)
+        print(f"[error] nuri_reply_sync failed: {error}")
         llm_usage.record(
             "chat.reply", REPLY_MODEL, duration_ms=runtime.elapsed_ms(started),
+            usage=getattr(resp, "usage", None),
             status="declined" if declined else "error",
-            error=f"{type(e).__name__}: {e}",
+            error=error,
         )
         if metrics:
             metrics.mark("model_ms", started)
             metrics.set(
-                status="declined" if declined else "error" if classify_provider_failure(e) else "fallback",
-                error=f"{type(e).__name__}: {e}"[:500],
+                status="declined" if declined else "error",
+                error=error,
             )
-        if failure_code := classify_provider_failure(e):
-            raise ReplyProviderUnavailable(failure_code) from e
-        return fallback_reply(history, declined=declined)
+        if failure_code:
+            raise ReplyProviderUnavailable(failure_code) from None
+        return fallback_reply(history, declined=True)
 
 _JSON_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 
@@ -1086,7 +1120,9 @@ async def nuri_reply_stream(
             "style": style_ctx, "internal": internal_ctx,
         }, fewshot=fewshot)
     buf = ""
-    sent = 0
+    streamed = ""
+    finish_reason = None
+    stream_started = False
     started = time.perf_counter()
     # Captured independently of `metrics`, which is optional: the usage-bearing
     # chunk arrives once and is gone, so anything not held here is unrecoverable.
@@ -1098,6 +1134,7 @@ async def nuri_reply_stream(
             # Without this the streamed response reports no token usage at all.
             stream_options={"include_usage": True},
         )
+        stream_started = True
         async for chunk in stream:
             # The usage-bearing chunk carries no choices, so read it before the
             # skip below or the token counts are silently dropped.
@@ -1110,53 +1147,46 @@ async def nuri_reply_stream(
             # getattr: metrics must never be the reason a turn dies, so don't
             # assume every chunk shape carries this field.
             reason = getattr(chunk.choices[0], "finish_reason", None)
-            if metrics and reason:
-                metrics.set(finish_reason=reason)
+            if reason:
+                finish_reason = reason
+                if metrics:
+                    metrics.set(finish_reason=reason)
             piece = chunk.choices[0].delta.content or ""
             if not piece:
                 continue
             buf += piece
             text = partial_json_string(buf, "text")
-            if len(text) > sent:
-                if metrics and not sent:
+            if len(text) > len(streamed):
+                if metrics and not streamed:
                     metrics.mark("first_token_ms", started)
-                yield "delta", text[sent:]
-                sent = len(text)
+                yield "delta", text[len(streamed):]
+                streamed = text
+        reply = parse_nuri_reply(buf, finish_reason=finish_reason, streamed=streamed)
         if metrics:
             metrics.mark("model_ms", started)
         await llm_usage.arecord(
             "chat.reply_stream", REPLY_MODEL, usage=stream_usage,
             duration_ms=runtime.elapsed_ms(started),
         )
-        yield "final", parse_nuri_reply(buf)
+        yield "final", reply
     except Exception as e:
-        print(f"[error] nuri_reply_stream failed: {type(e).__name__}: {e}")
+        declined = not stream_started and getattr(e, "status_code", None) == 400
+        failure_code = None if declined else (classify_provider_failure(e) or "generation_failed")
+        error = _reply_diagnostic(e, failure_code)
+        print(f"[error] nuri_reply_stream failed: {error}")
         # A stream that died mid-flight was still billed for everything the
         # model had already produced, so record whatever usage did arrive.
         await llm_usage.arecord(
             "chat.reply_stream", REPLY_MODEL, usage=stream_usage,
             duration_ms=runtime.elapsed_ms(started),
-            status="error", error=f"{type(e).__name__}: {e}",
+            status="error", error=error,
         )
         if metrics:
             metrics.mark("model_ms", started)
-            metrics.set(
-                status="error" if classify_provider_failure(e) else "fallback",
-                error=f"{type(e).__name__}: {e}"[:500],
-            )
-        if failure_code := classify_provider_failure(e):
-            raise ReplyProviderUnavailable(failure_code) from e
-        # Anything already streamed stays on screen; only the tail is lost.
-        salvaged = partial_json_string(buf, "text")
-        if salvaged:
-            yield "final", {
-                "text": salvaged,
-                "quick_replies": [],
-            }
-        else:
-            yield "final", fallback_reply(
-                history, declined=getattr(e, "status_code", None) == 400
-            )
+            metrics.set(status="error" if failure_code else "fallback", error=error)
+        if failure_code:
+            raise ReplyProviderUnavailable(failure_code) from None
+        yield "final", fallback_reply(history, declined=True)
 
 # Chat command Linda (or any whitelisted reviewer) types inline to correct a
 # reply: "#fix <什么地方不对>". It never reaches the user — it gets distilled

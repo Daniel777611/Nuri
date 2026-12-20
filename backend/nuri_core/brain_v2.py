@@ -90,21 +90,69 @@ _NOT_LISTEN = re.compile(
 )
 
 
-def conversation_mode(text: str) -> str:
+_REASON_QUESTION = re.compile(
+    r"(?:什么|什麼|哪件事|哪个点|哪一點).{0,12}(?:让|讓|促使|原因|缘由|緣由|开始|開始)|"
+    r"为什[么麼]|為什麼|怎么会想|是因为什么|"
+    r"\b(?:why|what (?:made|led|prompted|brought|got|changed)|what(?:'s| is) behind)\b", re.I,
+)
+_DECLINES_REASON = re.compile(
+    r"(?:不用|别|別|不要|不必|无需).{0,4}(?:问|問)|"
+    r"(?:不想|不愿|不方便|先不).{0,4}(?:说|說|谈|提).{0,3}(?:原因|理由|为什么|細節|细节)|"
+    r"\b(?:do not|don['’]t|no need to|rather not) (?:ask|say|explain|discuss)\b", re.I,
+)
+_DENIES_REASON = re.compile(r"不是因为|不是因為|并非因为|並非因為|\b(?:it['’]s not|not because)\b", re.I)
+
+
+def _just_asked_why(history: Sequence[dict], text: str) -> bool:
+    # Only the adjacent exchange can suppress a question. An old reason buried
+    # in memory, an unrelated assistant question or a topic switch cannot.
+    if not history or _TOPIC_RESET.search(text) or _TARGET_RESET.search(text):
+        return False
+    current = history[-1]
+    end = len(history)
+    if current.get("role") == "user" and str(current.get("text") or "").strip() == text.strip():
+        end -= 1
+    else:
+        current = {}
+    if end < 2:
+        return False
+    parent, reply = history[end - 2:end]
+    if parent.get("role") != "user" or reply.get("role") not in ("ai", "assistant"):
+        return False
+    before = _timestamp(reply)
+    if before:
+        now = _timestamp(current) or datetime.now(timezone.utc)
+        if not timedelta(0) <= now - before <= _FRESH_REFERENCE:
+            return False
+    question = str(reply.get("text") or "").strip()
+    return bool(_DECIDE.search(str(parent.get("text") or ""))
+                and question.endswith(("?", "？")) and _REASON_QUESTION.search(question))
+
+
+def conversation_mode(text: str, history: Sequence[dict] = ()) -> str:
     """Choose the response contract, not the answer or the parent's reason."""
     if _DELIVERABLE.search(text) or _ONE_LINE.search(text):
         return ""
     if _LISTEN.search(text) and not _NOT_LISTEN.search(text):
         return "listen"
-    return "decision" if _DECIDE.search(text) else ""
+    decision = bool(_DECIDE.search(text))
+    declined = bool(_DECLINES_REASON.search(text))
+    if decision and declined:
+        return "decision_review"
+    if (decision or declined or _DENIES_REASON.search(text)) and _just_asked_why(history, text):
+        return "decision_review"
+    return "decision" if decision else ""
 
 
-def reply_focus(text: str) -> str:
+def reply_focus(text: str, mode: str | None = None) -> str:
     """Flag turns where advice, a follow-up or invented context would distract."""
     hints = []
-    mode = conversation_mode(text)
+    if mode is None:
+        mode = conversation_mode(text)
     if mode == "listen":
         hints.append("若此刻只想倾诉，简短陪伴即可；不代述情绪，不总结矛盾，不建议、不追问。")
+    elif mode == "decision_review":
+        hints.append("本轮不再问动因。只基于已知情况帮家长判断；排除家长否认的理由。")
     elif mode == "decision":
         hints.append(
             "若家长在考虑改变，先看家长自己有没有说出动因（你的猜测、先前选项和被否定的理由都不算）。"

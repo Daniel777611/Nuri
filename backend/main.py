@@ -6499,10 +6499,10 @@ def _reply_provider_error(exc: core_dialogue_reply.ReplyProviderUnavailable) -> 
     return {
         "code": exc.code,
         "retryable": exc.retryable,
-        "message": (
-            "AI 服务暂时不可用，请稍后手动重试。"
-            if not exc.retryable else "AI 请求较多，请稍后重试。"
-        ),
+        "message": {
+            "generation_failed": "回答未能完整生成，请重试。",
+            "rate_limited": "AI 请求较多，请稍后重试。",
+        }.get(exc.code, "AI 服务暂时不可用，请稍后手动重试。"),
     }
 
 
@@ -6589,7 +6589,7 @@ async def post_message(
             session_id=session_id, user_id=turn.owner_uid, reply_text="",
         )
         raise HTTPException(
-            status.HTTP_429_TOO_MANY_REQUESTS if exc.retryable else status.HTTP_503_SERVICE_UNAVAILABLE,
+            status.HTTP_429_TOO_MANY_REQUESTS if exc.code == "rate_limited" else status.HTTP_503_SERVICE_UNAVAILABLE,
             _reply_provider_error(exc),
         ) from None
     finally:
