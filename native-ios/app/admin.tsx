@@ -1,5 +1,5 @@
 import { NuriTextInput } from "@/src/keyboard/AppKeyboard";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   Platform,
@@ -8,13 +8,13 @@ import {
   StyleSheet,
   Switch,
   Text,
-  TextInput,
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Link } from "expo-router";
 import { Collapsible, Note } from "@/src/admin/AdminParts";
 import UsageDashboard from "@/src/admin/UsageDashboard";
+import { AccountPushDialog } from "@/src/admin/ConversationReview";
 import QuotaPanel from "@/src/admin/QuotaPanel";
 import { colors, radius, spacing } from "@/src/theme";
 
@@ -83,6 +83,8 @@ export default function AdminPage() {
 
   // 账号查删：删除会级联清空该账号的全部数据
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [pushAccount, setPushAccount] = useState<Account | null>(null);
+  const accountHeaders = useMemo(() => ({ "x-admin-key": key }), [key]);
   const [accountQuery, setAccountQuery] = useState("");
   const [accountsLoading, setAccountsLoading] = useState(false);
   const [accountError, setAccountError] = useState("");
@@ -143,6 +145,7 @@ export default function AdminPage() {
       sessionStorage.removeItem("admin_key");
     }
     setAuthed(false);
+    setPushAccount(null);
     setKey("");
   };
 
@@ -380,6 +383,12 @@ export default function AdminPage() {
 
         {/* The main thing this page is for: who is using NURI, how much. */}
         <UsageDashboard adminKey={key} backend={BACKEND} />
+        {pushAccount ? (
+          <AccountPushDialog key={pushAccount.id} name={pushAccount.nickname || pushAccount.email}
+            userId={pushAccount.id} headers={accountHeaders} backend={BACKEND}
+            tz={Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Los_Angeles"}
+            onClose={() => setPushAccount(null)} />
+        ) : null}
 
         <Text style={styles.sectionDivider}>设置</Text>
 
@@ -483,7 +492,7 @@ export default function AdminPage() {
         </Collapsible>
 
         {/* 账号查删 */}
-        <Collapsible title="账号管理" summary="查找、删除、创建测试账号" testID="admin-accounts">
+        <Collapsible title="账号管理" summary="查找账号、查看推送、删除或创建测试账号" testID="admin-accounts">
           <Text style={styles.modeHint}>
             删除会连带清空该账号的孩子档案、对话、任务、长期记忆和性能日志，且不可恢复。
           </Text>
@@ -521,6 +530,10 @@ export default function AdminPage() {
                     `${new Date(a.created_at).toLocaleDateString("zh-CN")} 注册`,
                   ].filter(Boolean).join(" · ")}
                 </Text>
+                <Pressable accessibilityRole="button" accessibilityLabel={"查看当前部署推送 " + (a.nickname || a.email)}
+                  onPress={() => setPushAccount(a)} style={{ alignSelf: "flex-start", paddingVertical: 6 }}>
+                  <Text style={{ color: colors.brand, fontWeight: "600" }}>查看推送</Text>
+                </Pressable>
               </View>
               {confirmDeleteId === a.id ? (
                 <View style={styles.rowActions}>

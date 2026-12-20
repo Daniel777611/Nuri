@@ -8234,6 +8234,36 @@ async def admin_usage_overview(
     )
 
 
+@app.get("/admin/usage/push-history")
+async def admin_push_history(
+    user_id: str = Query(min_length=1, max_length=128),
+    tz: str = Query(default="America/Los_Angeles", min_length=1, max_length=128),
+    day: Optional[date] = None,
+    page: int = Query(default=1, ge=1),
+    sent_only: bool = True,
+    _: None = Depends(_require_admin),
+    source: DashboardSource = None,
+):
+    """Account-scoped notification history, without invoking open or delivery handlers."""
+    from backend.admin_push_history import fetch_history
+
+    try:
+        zone = ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise HTTPException(400, "Unknown timezone") from None
+    sb = _get_dashboard_supabase(source)
+    if not sb:
+        raise HTTPException(503, "Supabase not configured")
+    secondary = source is not None and source != runtime.admin_dashboard_sources()[0]
+    try:
+        return await anyio.to_thread.run_sync(
+            fetch_history, sb, user_id, zone, day, page, sent_only, secondary, LEARNING_CONTENT_BY_ID,
+        )
+    except Exception as exc:
+        logger.warning("admin_push_history_unavailable", extra={"error_type": type(exc).__name__})
+        raise HTTPException(503, "Push history unavailable") from None
+
+
 @app.get("/admin/usage/feature-activity")
 async def admin_feature_activity(
     response: Response,

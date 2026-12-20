@@ -92,7 +92,30 @@ function overview(params) {
   };
 }
 
+function historyFixture(params, source) {
+  const limited = source === 'testing';
+  const recent = {
+    ...push('story', 'article', day, 'accepted', limited ? 'Testing notification' : 'Daily notification', timestamp(day)),
+    day, full_content: limited ? '' : 'Full notification\nwith a second line',
+    has_card: true, card: limited ? null : { headline: 'Linked article', takeaways: ['First takeaway'],
+      sources: [{ title: 'First source', url: 'https://example.invalid/one' },
+        { title: 'Second source', url: 'https://example.invalid/two' }, { url: 'javascript:void(0)' }] },
+  };
+  const earlier = { ...push('early', 'care', previousDay, 'accepted', 'Earlier care'), day: previousDay };
+  const failed = { ...push('failed', 'other', previousDay, 'rejected', 'Not delivered'), day: previousDay };
+  const all = params.get('user_id') === 'fixture-1' ? [recent, earlier, failed] : [];
+  const scope = all.filter(row => !params.get('day') || params.get('day') === row.day);
+  const sent = scope.filter(row => row.status === 'sent');
+  const items = params.get('sent_only') === 'true' ? sent : scope;
+  const page = Number(params.get('page'));
+  return {
+    items: items.slice(page - 1, page), total: scope.length, sent_count: sent.length,
+    page, pages: Math.max(1, items.length), days: all.length ? [day, previousDay] : [], limited, warnings: [],
+  };
+}
+
 const mockResponses = {
+  '/admin/accounts': { accounts: [person(1)] },
   '/admin/session': {}, '/admin/style-rules': { rules: [] }, '/admin/fix-reviewers': { reviewers: [] },
   '/admin/usage/data-sources': { primary: 'user', available: ['user', 'testing'] },
   '/admin/quota': { config: { turns: { basic: 15, plus: 40 }, tokens_per_turn: 1000 }, enforced: false, overrides: [] },
@@ -137,6 +160,7 @@ async function serveFixture() {
             has_more: false,
           };
         }
+        if (pathname === '/admin/usage/push-history') result = historyFixture(searchParams, source);
         if (pathname === '/admin/usage/conversations') result = conversationFixture(searchParams);
         if (pathname === '/admin/usage/conversations/photos' && searchParams.get('user_id') === 'fixture-1'
           && searchParams.get('session_id') === 'review-session' && searchParams.get('message_id') === 'parent-photo') {
@@ -214,6 +238,10 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await registrations.getByRole('button', { name: '11/30 1 人', exact: true }).click();
     await expect(registration).toContainText('fixture-22@example.invalid');
     await shot(registrations, 'registrations');
+    const history = page.getByTestId('push-history');
+    await registration.getByRole('button', { name: '查看注册用户推送 Fixture 22' }).click();
+    await expect(history).toContainText('该时段暂无推送记录');
+    await page.getByTestId('user-detail-dashboard').getByRole('button', { name: '关闭' }).click();
 
     await dashboard.getByRole('button', { name: '最近 30 天' }).click();
     await expect(dashboard.getByText('近 30 天活跃', { exact: true })).toBeVisible();
@@ -273,8 +301,48 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await expect(communityModule).toHaveAttribute('aria-expanded', 'false');
     await expect(articleActions).toHaveCount(0);
     await shot(detail, 'features');
+    await detail.getByRole('button', { name: '推送记录', exact: true }).click();
+    const dateSelect = history.getByLabel('推送日期');
+    await expect(dateSelect).toHaveValue(day);
+    await expect(history).toContainText('Daily notification synthetic body');
+    await expect(history).toContainText('Full notification with a second line');
+    await expect(history).toContainText('推送服务已受理');
+    await expect(history).toContainText('内容打开');
+    await expect(history).toContainText('已发送 1 条');
+    const linkedCard = history.getByTestId('push-history-card');
+    await expect(linkedCard).toContainText('First takeaway');
+    await expect(linkedCard.getByRole('link')).toHaveCount(2);
+    await expect(linkedCard).toContainText('Second source');
+    const cardBox = await linkedCard.boundingBox();
+    assert.ok(cardBox && cardBox.x >= 0 && cardBox.x + cardBox.width <= viewport.width + 1);
+    await expect(linkedCard).toBeInViewport();
+    await shot(detail, 'push-history');
+    assert.ok(fixture.calls.some(({ pathname, params, key: auth, source }) => pathname.endsWith('/push-history')
+      && params.user_id === 'fixture-1' && params.day === day && params.tz === 'America/Los_Angeles'
+      && params.sent_only === 'true' && auth === key && source === 'user'));
+    await dateSelect.selectOption(previousDay);
+    await expect(history).toContainText('Earlier care');
+    await expect(history).not.toContainText('Linked article');
+    await history.getByRole('button', { name: '全部状态' }).click();
+    await expect(history).toContainText('共 2 条，已发送 1 条');
+    await history.getByRole('button', { name: '下一页' }).click();
+    await expect(history).toContainText('发送失败');
+    await dateSelect.selectOption('');
+    await expect(history).toContainText('Daily notification');
     await detail.getByRole('button', { name: '关闭' }).click();
 
+    const direct = dashboard.getByTestId('usage-push-user');
+    await expect(direct).toContainText('查看推送');
+    await page.route('**/admin/usage/push-history?*', route => route.fulfill({ status: 403, json: {} }), { times: 1 });
+    await direct.click();
+    await expect(history).toContainText('后台权限已失效');
+    await expect(history).not.toContainText('Daily notification');
+    await history.getByRole('button', { name: '重试' }).click();
+    await expect(history).toContainText('已发送 2 条');
+    await expect(dateSelect).toHaveValue('');
+    await history.getByRole('button', { name: '下一页' }).click();
+    await expect(history).toContainText('Earlier care');
+    await detail.getByRole('button', { name: '关闭' }).click();
     await expect(dashboard.getByTestId('usage-review-user')).toHaveCount(1);
     assert.ok(!fixture.calls.some(({ pathname }) => pathname.startsWith('/admin/usage/conversations')));
     const review = page.getByTestId('conversation-review');
@@ -447,6 +515,16 @@ for (const [name, viewport] of Object.entries(viewports)) {
     const sources = page.getByTestId('usage-data-sources');
     await sources.getByRole('button', { name: '测试库', exact: true }).click();
     await expect(dashboard.getByRole('button', { name: '查看问答 Testing fixture' })).toBeVisible();
+    await dashboard.getByRole('button', { name: '查看推送 Testing fixture', exact: true }).click();
+    await expect(history).toContainText('Testing notification');
+    await expect(history).toContainText('测试副库仅提供');
+    await expect(history).not.toContainText('Full notification');
+    await expect(linkedCard).toHaveCount(0);
+    await detail.getByRole('button', { name: '关闭' }).click();
+    await dashboard.getByRole('button', { name: '查看推送 Second tester', exact: true }).click();
+    await expect(history).toContainText('该时段暂无推送记录');
+    await expect(history).not.toContainText('Testing notification');
+    await detail.getByRole('button', { name: '关闭' }).click();
     const usage = dashboard.getByTestId('usage-feature-frequencies');
     await expect(usage.getByRole('button', { name: 'Alpha 实验功能' })).toBeVisible();
     const comparison = usage.getByTestId('usage-feature-comparison');
@@ -523,7 +601,7 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await viewer.getByRole('button', { name: '关闭照片预览' }).click();
     await review.getByRole('button', { name: '关闭' }).click();
     for (const path of ['/admin/usage/overview', '/admin/chat-feedback', '/admin/usage/quota', '/admin/usage/costs',
-      '/admin/usage/conversations', '/admin/usage/conversations/photos']) {
+      '/admin/usage/conversations', '/admin/usage/conversations/photos', '/admin/usage/push-history']) {
       assert.ok(fixture.calls.some(({ pathname, source, key: sent }) => pathname === path && source === 'testing' && sent === key), path);
     }
     assert.ok(fixture.calls.some(({ pathname, source, params }) => pathname.endsWith('/conversations/photos') &&
@@ -533,6 +611,15 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await expect(usage.getByRole('button', { name: 'Alpha 实验功能' })).toHaveCount(0);
     await expect(dashboard.getByRole('button', { name: '查看问答 Testing fixture' })).toHaveCount(0);
 
+    const accounts = page.getByTestId('admin-accounts');
+    await accounts.getByRole('button', { name: /账号管理/ }).click();
+    await accounts.getByTestId('admin-search-accounts').click();
+    await accounts.getByRole('button', { name: '查看当前部署推送 Fixture 1' }).click();
+    await expect(history).toContainText('Daily notification');
+    await expect(linkedCard).toBeInViewport();
+    assert.ok(fixture.calls.some(({ pathname, params, source }) => pathname.endsWith('/push-history')
+      && params.user_id === 'fixture-1' && !source && params.tz === 'America/Chicago'));
+    await page.getByTestId('account-push-dialog').getByRole('button', { name: '关闭' }).click();
     assert.equal(downloads.length, 4, 'closing a review must cancel its pending export');
     assert.deepEqual(runtimeErrors, [], 'Unexpected browser runtime errors');
     assert.deepEqual(fixture.failures, [], 'Unexpected localhost requests');

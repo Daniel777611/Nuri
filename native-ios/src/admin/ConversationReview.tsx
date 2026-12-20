@@ -4,6 +4,7 @@ import { ActivityIndicator, FlatList, Image, Modal, Platform, Pressable, ScrollV
 
 import { colors, radius, spacing } from "@/src/theme";
 import ConversationPhotoViewer from "./ConversationPhotoViewer";
+import PushHistory from "./PushHistory";
 import {
   ConversationExportError, conversationParams, createConversationExport,
   type ConversationMessage as Message, type ConversationPage as Page,
@@ -14,10 +15,11 @@ type CursorPage = { items: Message[]; next_cursor: string | null };
 type PageSize = number | "all";
 const PAGE_SIZES: PageSize[] = [30, 50, 100, 200, "all"];
 const ALL_BATCH_SIZE = 100;
+export type DetailTab = "usage" | "conversation" | "push";
 type ReviewProps = ConversationScope & {
   userName: string;
   userEmail?: string | null;
-  startOnUsage: boolean;
+  initialTab: DetailTab;
   usage: ReactNode;
   formatTime: (timestamp: string) => string;
   onClose: () => void;
@@ -26,7 +28,7 @@ type PhotoSelection = { sessionId: string; messageId: string; index: number };
 type PhotoAccess = Pick<ReviewProps, "headers" | "backend" | "userId"> & Omit<PhotoSelection, "index">;
 
 export default function UserDetailDashboard(props: ReviewProps) {
-  const [tab, setTab] = useState<"usage" | "conversation">(props.startOnUsage ? "usage" : "conversation");
+  const [tab, setTab] = useState<DetailTab>(props.initialTab);
   const [day, setDay] = useState(props.day);
   const [photo, setPhoto] = useState<PhotoSelection | null>(null);
   const closePhoto = () => setPhoto(null);
@@ -53,8 +55,11 @@ export default function UserDetailDashboard(props: ReviewProps) {
             <View style={styles.tabs}>
               <Action label="功能用量" selected={tab === "usage"} onPress={() => setTab("usage")} />
               <Action label="对话记录" selected={tab === "conversation"} onPress={() => setTab("conversation")} />
+              <Action label="推送记录" selected={tab === "push"} onPress={() => setTab("push")} />
             </View>
-            {tab === "usage" ? <ScrollView style={styles.scroll}>{props.usage}</ScrollView> : <>
+            {tab === "push" ? (
+              <PushHistory userId={props.userId} day={props.day} tz={props.tz} backend={props.backend} headers={props.headers} />
+            ) : tab === "usage" ? <ScrollView style={styles.scroll}>{props.usage}</ScrollView> : <>
               <View style={styles.timelineHeader}>
                 <Text style={styles.hint}>仅供授权人员复盘。点击照片查看原图。</Text>
                 {day ? <Action compact label="查看全部对话" onPress={() => setDay(undefined)} /> : null}
@@ -67,6 +72,25 @@ export default function UserDetailDashboard(props: ReviewProps) {
           <ConversationOriginalPhoto headers={props.headers} backend={props.backend}
             userId={props.userId} {...photo} onClose={closePhoto} />
         ) : null}
+      </View>
+    </Modal>
+  );
+}
+
+export function AccountPushDialog(props: ConversationScope & { name: string; onClose: () => void }) {
+  return (
+    <Modal visible transparent animationType="fade" onRequestClose={props.onClose}>
+      <View style={styles.backdrop}>
+        <View style={[styles.panel, { gap: spacing.sm }]} testID="account-push-dialog">
+          <View style={styles.header}>
+            <View style={styles.headerTitle}>
+              <Text style={styles.title}>推送记录</Text>
+              <Text numberOfLines={1} style={styles.label}>当前部署 · {props.name}</Text>
+            </View>
+            <Action label="关闭" onPress={props.onClose} />
+          </View>
+          <PushHistory {...props} />
+        </View>
       </View>
     </Modal>
   );

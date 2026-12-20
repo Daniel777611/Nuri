@@ -19,7 +19,7 @@ import {
 
 import { colors, radius, spacing } from "@/src/theme";
 import { Collapsible, Note } from "./AdminParts";
-import UserDetailDashboard from "./ConversationReview";
+import UserDetailDashboard, { type DetailTab } from "./ConversationReview";
 import { MODULE_LABELS, SUBGROUP_LABELS, includesMetric, knownMetrics, metricFor, type FeatureGroup, type Metric } from "./FeatureUsageMetrics";
 
 // ── Types (mirror backend/usage_dashboard.py build_overview) ────────────────
@@ -350,7 +350,7 @@ function UsageDashboardData({ adminKey, backend, source, readOnly }: DashboardPr
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [review, setReview] = useState<{
-    userId: string; userName: string; userEmail: string; day?: string; tz: string; startOnUsage: boolean;
+    userId: string; userName: string; userEmail: string | null; day?: string; tz: string; initialTab: DetailTab;
   } | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [hourMode, setHourMode] = useState<"turns" | "visits">("turns");
@@ -476,10 +476,10 @@ function UsageDashboardData({ adminKey, backend, source, readOnly }: DashboardPr
   const featureUsage = useMemo(() => collectFeatureUsage(data?.users ?? []), [data?.users]);
   const reviewUser = review && data?.users.find((user) => user.id === review.userId);
 
-  function openUser(user: UsageUser, startOnUsage: boolean, day?: string) {
+  function openUser(user: { id: string; nickname: string; email: string | null }, initialTab: DetailTab, day?: string) {
     setReview({
       userId: user.id, userName: user.nickname || user.email || "用户", userEmail: user.email,
-      day, tz: data?.tz ?? tz, startOnUsage,
+      day, tz: data?.tz ?? tz, initialTab,
     });
   }
 
@@ -598,21 +598,22 @@ function UsageDashboardData({ adminKey, backend, source, readOnly }: DashboardPr
             />
           </View>
 
-          <RegistrationsSection data={data} />
+          <RegistrationsSection data={data} onPush={(user) => openUser(user, "push")} />
           <FeatureUsageSection active={data.testers.active_in_window} usage={featureUsage} testing={source === "testing"} />
 
           {/* ── Per-tester matrix ── */}
           <Text style={styles.sectionTitle}>每位测试者 · 每天</Text>
           <Text style={styles.hint}>
-            点击用户名打开详情。点击蓝色数字查看当天问答，点击其他格子查看当天活动。
+            点击用户名查看详情，点“查看推送”查看历史。点击日期格子可查看当天活动、问答和推送。
           </Text>
           <Legend />
           <Matrix
             data={data}
-            onSelectDay={(user, day) => openUser(user, true, day)}
+            onSelectDay={(user, day) => openUser(user, "usage", day)}
             onToggleInternal={readOnly ? undefined : toggleInternal}
-            onOpenUser={(user) => openUser(user, true)}
-            onReview={(user, day) => openUser(user, false, day)}
+            onOpenUser={(user) => openUser(user, "usage")}
+            onReview={(user, day) => openUser(user, "conversation", day)}
+            onPush={(user) => openUser(user, "push")}
             togglingId={togglingId}
           />
 
@@ -748,7 +749,7 @@ function UsageDashboardData({ adminKey, backend, source, readOnly }: DashboardPr
       ) : null}
       {review && data ? (
         <UserDetailDashboard
-          key={review.userId + ":" + (review.day ?? "all") + ":" + review.tz + ":" + review.startOnUsage}
+          key={review.userId + ":" + (review.day ?? "all") + ":" + review.tz + ":" + review.initialTab}
           {...review}
           usage={<UserFeatureUsage userId={review.userId} user={reviewUser || undefined} days={data.days}
             day={review.day} testing={source === "testing"} backend={backend} headers={headers} timezone={review.tz} />}
@@ -1219,7 +1220,9 @@ function DetailPager({ page, pages, onPage }: { page: number; pages: number; onP
   );
 }
 
-function RegistrationsSection({ data }: { data: Overview }) {
+type RegistrationPush = { onPush: (user: RegistrationDay["users"][number]) => void };
+
+function RegistrationsSection({ data, onPush }: { data: Overview } & RegistrationPush) {
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
   const rows = data.registrations;
   const counts = new Map(rows?.map((row) => [row.day, row.users]));
@@ -1240,12 +1243,12 @@ function RegistrationsSection({ data }: { data: Overview }) {
       <Text style={styles.hint}>
         {rows ? "按账号创建日期统计。点日期查看注册时间与邮箱验证状态。" : "后端暂未提供注册明细；图表只显示已验证账号数。"}
       </Text>
-      {rows ? <RegistrationList key={activeDay} day={activeDay} users={users} tz={data.tz} /> : null}
+      {rows ? <RegistrationList key={activeDay} day={activeDay} users={users} tz={data.tz} onPush={onPush} /> : null}
     </View>
   );
 }
 
-function RegistrationList({ day, users, tz }: { day: string; users: RegistrationDay["users"]; tz: string }) {
+function RegistrationList({ day, users, tz, onPush }: { day: string; users: RegistrationDay["users"]; tz: string } & RegistrationPush) {
   const [page, setPage] = useState(0);
   const pages = Math.ceil(users.length / DETAIL_PAGE_SIZE);
   const visiblePage = Math.max(0, Math.min(page, pages - 1));
@@ -1260,6 +1263,10 @@ function RegistrationList({ day, users, tz }: { day: string; users: Registration
           <Text style={styles.detailText}>
             注册时间：{fmtWhen(u.created_at, tz)} · {u.verified ? "邮箱已验证" : "邮箱待验证"}
           </Text>
+          <Pressable accessibilityRole="button" style={styles.reviewLink} onPress={() => onPush(u)}
+            accessibilityLabel={"查看注册用户推送 " + (u.nickname || u.email)}>
+            <Text style={styles.reviewLinkText}>查看推送</Text>
+          </Pressable>
         </View>
       ))}
       <DetailPager page={visiblePage} pages={pages} onPage={setPage} />
@@ -1421,13 +1428,14 @@ const STAT_COLS = [
 const CELL = 30;
 
 function Matrix({
-  data, onSelectDay, onToggleInternal, onOpenUser, onReview, togglingId,
+  data, onSelectDay, onToggleInternal, onOpenUser, onReview, onPush, togglingId,
 }: {
   data: Overview;
   onSelectDay: (user: UsageUser, day: string) => void;
   onToggleInternal?: (u: UsageUser) => void;
   onOpenUser: (u: UsageUser) => void;
   onReview: (u: UsageUser, day?: string) => void;
+  onPush: (u: UsageUser) => void;
   togglingId: string | null;
 }) {
   const [query, setQuery] = useState("");
@@ -1470,11 +1478,18 @@ function Matrix({
               <Text style={styles.email} numberOfLines={1}>
                 {u.email}
               </Text>
-              <Pressable accessibilityRole="button" testID="usage-review-user"
-                accessibilityLabel={"查看问答 " + (u.nickname || u.email)}
-                onPress={() => onReview(u)} style={styles.reviewLink}>
-                <Text style={styles.reviewLinkText}>查看问答</Text>
-              </Pressable>
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <Pressable accessibilityRole="button" testID="usage-review-user"
+                  accessibilityLabel={"查看问答 " + (u.nickname || u.email)}
+                  onPress={() => onReview(u)} style={styles.reviewLink}>
+                  <Text style={styles.reviewLinkText}>查看问答</Text>
+                </Pressable>
+                <Pressable accessibilityRole="button" testID="usage-push-user"
+                  accessibilityLabel={"查看推送 " + (u.nickname || u.email)}
+                  onPress={() => onPush(u)} style={styles.reviewLink}>
+                  <Text style={styles.reviewLinkText}>查看推送</Text>
+                </Pressable>
+              </View>
             </View>
             <Text style={[styles.td, { width: 58 }]}>
               {u.days_active}/{data.days.length}
