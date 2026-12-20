@@ -182,6 +182,8 @@ _INSTRUCTIONS = """把家长选择的 NURI 答复整理成可执行、适合打�
 每行与列数相同的非空文本，每格不超过240字，最多8条备注。用短语，按任务包含时间、分工和注意事项。
 保留答复中明确的时间、步骤数和照护者限制。相对时长不可换成假定的钟点，不增派家庭成员。
 不要把概述、总时长或备注另算作执行步骤。若给出多套，所有方案均须遵守相同限制。
+若有 fixed_time_slots，所有方案每段对应一行，顺序、时长和行数不变。系统会自动添加时间列，
+你只写其他列（2 至 7 列），不要另写时间或改变时段。不同策略应在这些时段内完成。
 多套时，第一套忠实整理，其他套在不违背已知要求的前提下，提出不同的执行选择。
 先确定不同的执行路径，再填表。第二套改用另一种组织方式，如按区域替代按类别，
 或轮流执行替代并行分工。核心步骤里的具体动作也要随之改变，不能只调整准备工作或细节。
@@ -192,7 +194,52 @@ _INSTRUCTIONS = """把家长选择的 NURI 答复整理成可执行、适合打�
 不能在原表内完成的修改应说明原因，不要捏造行列。"""
 
 
-def _draft_result(body: Draft, result: dict) -> list[Plan]:
+_MINUTE_RANGE = re.compile(
+    r"(?<![\d:：.])(?:第\s*)?(\d{1,3})\s*[-–—~～至到]\s*(\d{1,3})\s*"
+    r"(分钟|分鐘|min(?:ute)?s?\b)", re.I,
+)
+
+
+def _time_slots(reply: str) -> list[str]:
+    """Pin only an explicit, unbroken timeline, never estimates or wall times."""
+    matches = list(_MINUTE_RANGE.finditer(reply))
+    if not 2 <= len(matches) <= 60:
+        return []
+    slots = []
+    end = 0
+    for match in matches:
+        start, stop = map(int, match.group(1, 2))
+        if start != end or stop <= start:
+            return []
+        unit = match[3] if match[3].startswith("分") else " min"
+        slots.append(f"{start}–{stop}{unit}")
+        end = stop
+    return slots
+
+
+def _pin_time_slots(plan: Plan, slots: list[str]) -> Plan:
+    if len(plan.rows) != len(slots):
+        raise ValueError("Unmatched time slots")
+    timing = [i for i, title in enumerate(plan.columns)
+              if re.fullmatch(r"时间|時間|时段|時段|time|time slot|minutes?", title, re.I)]
+    if len(timing) > 1:
+        raise ValueError("Ambiguous time column")
+    idx = timing[0] if timing else None
+    columns = [name for i, name in enumerate(plan.columns) if i != idx]
+    rows = []
+    for slot, row in zip(slots, plan.rows):
+        if idx is not None and not _MINUTE_RANGE.fullmatch(row[idx]):
+            raise ValueError("Conflicting time column")
+        expected = tuple(map(int, _MINUTE_RANGE.fullmatch(slot).group(1, 2)))
+        if any(tuple(map(int, m.group(1, 2))) != expected
+               for cell in row for m in _MINUTE_RANGE.finditer(cell)):
+            raise ValueError("Conflicting step duration")
+        rows.append([slot] + [cell for i, cell in enumerate(row) if i != idx])
+    title = "Time" if slots[0].endswith(" min") else ("時間" if "分鐘" in slots[0] else "时间")
+    return Plan(title=plan.title, columns=[title, *columns], rows=rows, notes=plan.notes)
+
+
+def _draft_result(body: Draft, result: dict, *, slots: list[str] | None = None) -> list[Plan]:
     if not isinstance(result, dict):
         raise ValueError("Invalid plan result")
     if result.get("clarification"):
@@ -213,6 +260,8 @@ def _draft_result(body: Draft, result: dict) -> list[Plan]:
             raise HTTPException(422, "No change. Specify which part to adjust.")
         return [updated]
     plans = [Plan.model_validate(item) for item in result["plans"]]
+    if slots:
+        plans = [_pin_time_slots(p, slots) for p in plans]
     # Formatting or moving a column doesn't make an alternative. Preserve
     # row order and who does what. Semantic differences still require review.
     def execution(plan):
@@ -241,6 +290,9 @@ async def _draft(body: Draft, reply: str, uid: str) -> list[Plan]:
     if len(reply) > 18000:
         raise HTTPException(422, "Choose a shorter reply")
     data = {"answer": reply, **body.model_dump(exclude={"message_id", "session_id"})}
+    slots = _time_slots(reply) if not body.base and not body.instruction else []
+    if slots:
+        data["fixed_time_slots"] = slots
     content = json.dumps(data, ensure_ascii=False)
     if _unsafe(content):
         raise HTTPException(422, "This safety-sensitive request cannot be made into a plan")
@@ -257,7 +309,7 @@ async def _draft(body: Draft, reply: str, uid: str) -> list[Plan]:
                 "name": "family_plan", "strict": True, "schema": _schema(body.base is not None),
             }},
         )
-        plans = _draft_result(body, json.loads(response.choices[0].message.content))
+        plans = _draft_result(body, json.loads(response.choices[0].message.content), slots=slots)
         if any(_unsafe(plan.model_dump_json()) for plan in plans):
             raise HTTPException(422, "This result requires review before use")
         return plans
