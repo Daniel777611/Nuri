@@ -226,16 +226,28 @@ def _memory_child_id(item: dict, parent_text: str, children: list[dict]) -> Opti
     quote = str(item.get("child_evidence") or "").strip()
     if not quote or quote not in parent_text:
         return None
-    mentioned = family_store.child_mentions(quote, children)
-    if len(mentioned) != 1 or not mentioned[0].get("id"):
+    # Check offsets against the parent's complete words. A model can quote
+    # a real substring yet crop "小米米" to "米米" or "Anna" to "Ann".
+    spans = family_store._child_mention_spans(quote, children)
+    indexes = {i for _, _, i in spans}
+    if len(indexes) != 1:
         return None
+    child = children[indexes.pop()]
+    if not child.get("id"):
+        return None
+    original = set(family_store._child_mention_spans(parent_text, children))
+    offset = parent_text.index(quote)
+    while offset != -1:
+        if any((offset + start, offset + end, i) not in original for start, end, i in spans):
+            return None
+        offset = parent_text.find(quote, offset + 1)
     target = brain_v2.ground_turn([], parent_text, children)
-    if target.corrected and target.child != mentioned[0]:
+    if target.corrected and target.child != child:
         return None
-    name = str(mentioned[0].get("nickname") or "")
+    name = str(child.get("nickname") or "")
     if sum(char.isalnum() for char in quote) < sum(char.isalnum() for char in name) + 2:
         return None
-    return str(mentioned[0]["id"])
+    return str(child["id"])
 
 
 def _scoped_retirements(

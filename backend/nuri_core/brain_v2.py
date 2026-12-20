@@ -51,9 +51,12 @@ _DIRECT = re.compile(
 )
 _PRONOUN = re.compile(r"他|她|这个孩子|那个孩子|宝宝|孩子|\b(?:he|she|my child)\b", re.I)
 _EN_REJECT = r"\b(?:not(?: (?:talking|asking) about)?|(?:did|do)(?:n['’]t| not) mean)\b"
-_NEGATED = re.compile(
-    rf"(?:(?<!是)不是|并非|说的不是|没说是|{_EN_REJECT})\s*[^，,。.；;!?！？]{{0,12}}", re.I,
+_NEGATED_HEAD = re.compile(rf"(?:(?<!是)不是|并非|说的不是|没说是|{_EN_REJECT})", re.I)
+_NAMED_REPLACEMENT = re.compile(
+    r"(?:\s*[，,。.；;]?\s*|[^，,。.；;!?！？]{1,30}[，,。.；;]\s*)"
+    r"(?:而是|应该是|其实是|其實是|是|\bbut\b|\bI mean(?:t)?\b)\s*", re.I,
 )
+_AFFIRMED_NAME = re.compile(r"(?:说的是|說的是|指的是|我指的是|我說的是|明确是|明確是)\s*$", re.I)
 _TARGET_RESET = re.compile(
     r"(?:(?<!是)不是|并非|不说|别说|不再说|没说是)\s*(?:在说|在问|指的?是?)?\s*"
     r"(?:他|她|(?:前面)?[这那]个(?:孩子|宝宝))|"
@@ -265,22 +268,63 @@ def follows_correction(history: Sequence[dict], text: str, children: Sequence[di
     return not (previous and current and not any(c in previous for c in current))
 
 
+def _negated_child_indexes(text: str, spans: list[tuple[int, int, int]]) -> set[int]:
+    """Bind each negation to its next explicit name in the same clause."""
+    heads = list(_NEGATED_HEAD.finditer(text))
+    excluded: set[int] = set()
+    cursor = 0
+    for position, head in enumerate(heads):
+        limit = min(len(text), head.end() + 12,
+                    heads[position + 1].start() if position + 1 < len(heads) else len(text))
+        punctuation = re.search(r"[，,。.；;!?！？]", text[head.end():limit])
+        if punctuation:
+            limit = head.end() + punctuation.start()
+        while cursor < len(spans) and spans[cursor][0] < head.end():
+            cursor += 1
+        if cursor < len(spans) and spans[cursor][0] < limit:
+            first = spans[cursor][:2]
+            while cursor < len(spans) and spans[cursor][:2] == first:
+                excluded.add(spans[cursor][2])
+                cursor += 1
+    return excluded
+
+
+def _explicit_named_replacement(text: str, spans: list[tuple[int, int, int]],
+                                excluded: set[int], target: int) -> bool:
+    """Require an actual 'not A [but] B' bridge, never a sibling guess."""
+    def questioned(end: int) -> bool:
+        return bool(re.match(r"\s*(?:[吗嗎]\s*[?？]?|[?？])", text[end:]))
+
+    if any(index == target and not questioned(end)
+           and _AFFIRMED_NAME.search(text[max(0, start - 12):start])
+           for start, end, index in spans):
+        return True
+    return any(
+        left_index in excluded and right_index == target and left_end <= right_start
+        and not questioned(right_end)
+        and _NAMED_REPLACEMENT.fullmatch(text[left_end:right_start])
+        for (_, left_end, left_index), (right_start, right_end, right_index)
+        in zip(spans, spans[1:])
+    )
+
+
 def ground_turn(history: Sequence[dict], user_text: str, children: Sequence[dict]) -> TurnGrounding:
     text = str(user_text or "").strip()
     rows = list(children or [])
-    mentioned = family_store.child_mentions(text, rows)
+    spans = family_store._child_mention_spans(text, rows)
+    mentioned = [rows[i] for i in sorted({index for _, _, index in spans})]
     corrected = bool(_CORRECTION.search(text))
     direct = bool(_DIRECT.search(text))
     if mentioned:
         # “不是小满” is evidence *against* selecting that profile. Do not
         # infer a sibling merely by elimination, even in a two-child family.
-        clauses = re.split(r"而是|应该是|其实是|其實是|\bbut\b|\bI mean(?:t)?\b|[，,。.；;!?！？]", text, flags=re.I)
-        excluded = [c for clause in clauses for neg in _NEGATED.findall(clause)
-                    for c in family_store.child_mentions(neg, rows)]
+        excluded = _negated_child_indexes(text, spans)
         if excluded:
-            choices = [c for c in mentioned if c not in excluded]
+            choices = {index for _start, _end, index in spans if index not in excluded}
             if len(choices) == 1:
-                return TurnGrounding(choices[0], corrected=True, direct_task=direct)
+                target = next(iter(choices))
+                if _explicit_named_replacement(text, spans, excluded, target):
+                    return TurnGrounding(rows[target], corrected=True, direct_task=direct)
             return TurnGrounding(ambiguous=True, corrected=True, direct_task=direct)
         if len(mentioned) > 1:
             # A completed earlier clause cannot compete with the current

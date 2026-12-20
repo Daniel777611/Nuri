@@ -517,9 +517,35 @@ def child_name_mentioned(text: str, nickname: str) -> bool:
     return bool(re.search(pattern, text, re.IGNORECASE))
 
 
+def _child_mention_spans(text: str, children: list[dict]) -> list[tuple[int, int, int]]:
+    """Maximal nickname spans, with child indexes retained for duplicate names.
+
+    A shorter nickname inside a longer matched nickname is not an independent
+    mention. The same short name elsewhere in the turn remains a mention.
+    Equal spans for two profiles remain distinct and therefore ambiguous.
+    """
+    found: list[tuple[int, int, int]] = []
+    for index, child in enumerate(children):
+        name = str(child.get("nickname") or "").strip()
+        if len(name) < 2:
+            continue
+        pattern = re.escape(name)
+        if name.isascii():
+            pattern = rf"(?<![A-Za-z0-9]){pattern}(?![A-Za-z0-9])"
+        found.extend((match.start(), match.end(), index)
+                     for match in re.finditer(pattern, text, re.IGNORECASE))
+    # For equal starts, check longest first. A contained match cannot extend
+    # the right edge. Avoid comparing every pair in a long chat or plan.
+    maximal: list[tuple[int, int, int]] = []
+    for span in sorted(found, key=lambda s: (s[0], -s[1], s[2])):
+        if not maximal or span[1] > maximal[-1][1] or span[:2] == maximal[-1][:2]:
+            maximal.append(span)
+    return maximal
+
+
 def child_mentions(text: str, children: list[dict]) -> list[dict]:
-    return [child for child in children
-            if child_name_mentioned(text, str(child.get("nickname") or ""))]
+    indexes = {index for _start, _end, index in _child_mention_spans(text, children)}
+    return [child for index, child in enumerate(children) if index in indexes]
 
 
 async def load_children(user_id: str, *, include_ids: bool = True) -> list[dict]:
@@ -1078,13 +1104,21 @@ def _recent_resolution_context(prior: Optional[dict], current: dict) -> bool:
     return bool(before and after and timedelta(0) <= after - before <= _RESOLUTION_CONTEXT_WINDOW)
 
 
+def _rejected_subject(text: str, children: list[dict]) -> bool:
+    # Delayed import: brain_v2 uses this store's name and resolution helpers.
+    from backend.nuri_core.brain_v2 import ground_turn
+
+    subject = ground_turn([], text, children)
+    return subject.ambiguous and subject.corrected
+
+
 def _resolved_follow_up_ids(
     parent_text: str, children: list[dict], rows: list[dict],
     *, prior: Optional[dict] = None, current: Optional[dict] = None,
 ) -> set[str]:
     """Resolve a topic only when the current or immediately prior turn binds it."""
     named = child_mentions(parent_text, children)
-    if len(named) > 1:
+    if len(named) > 1 or _rejected_subject(parent_text, children):
         return set()
     target_id = str(named[0].get("id") or "") if named else ""
     if not target_id and len(children) == 1:
@@ -1106,7 +1140,7 @@ def _resolved_follow_up_ids(
         return set()
     prior_text = str((prior or {}).get("text") or "")
     prior_children = child_mentions(prior_text, children)
-    if len(prior_children) != 1:
+    if len(prior_children) != 1 or _rejected_subject(prior_text, children):
         return set()
     # A single pending row does not make a two-issue utterance unambiguous.
     prior_body = prior_text.rstrip("。.!！ ")
@@ -1248,10 +1282,19 @@ async def follow_up_still_pending(user_id: str, item: dict) -> bool:
                     return False
                 # Ambiguous resolution cannot retire any row, but neither can
                 # we safely ask about that same topic until it is clarified.
-                if resolved_topic(text, str(row.get("topic") or "")):
+                topic = str(row.get("topic") or "")
+                if resolved_topic(text, topic):
+                    if _rejected_subject(text, children):
+                        return False
                     named = child_mentions(text, children)
                     bound = str(row.get("child_id") or "")
                     if not bound or len(named) != 1 or str(named[0].get("id") or "") == bound:
+                        return False
+                if index and topic and _GENERIC_RESOLUTION.fullmatch(text.strip()):
+                    prior = turns[index - 1]
+                    prior_text = str(prior.get("text") or "")
+                    if (topic in prior_text and _recent_resolution_context(prior, message)
+                            and _rejected_subject(prior_text, children)):
                         return False
         if item.get("_claimed"):
             # The chat/background writer can close or revise the reminder while

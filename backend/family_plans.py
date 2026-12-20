@@ -102,16 +102,28 @@ def _stamp(uid, scope, children):
     return scope + ":" + hashlib.sha256(payload.encode()).hexdigest()
 
 
+def _group_stamp(uid, children, approved):
+    # Bind both the roster and the specific subset in the original reply.
+    return _stamp(_stamp(uid, "family", children), "group", approved)
+
+
 def source_stamp(uid, children, history, question, reply):
     """Freeze the scope used on this turn. Never recalculate it on replay."""
     grounding = brain_v2.ground_turn(history, question, children)
     target = grounding.child
     if target and target.get("id"):
         return _stamp(uid, "child", [target])
-    if (grounding.ambiguous and len(family_store.child_mentions(question, children)) < 2
-            and family_store.child_mentions(reply, children)):
-        # The parent never established which sibling this answer is for.
-        return "unconfirmed"
+    # A roster snapshot proves freshness, not who the parent meant. A
+    # collective reply may use only children named in both question and
+    # answer; don't grant every sibling just because no single one won.
+    named = family_store.child_mentions(reply, children)
+    if named:
+        asked = family_store.child_mentions(question, children)
+        if grounding.corrected or len(asked) < 2 or any(c not in asked for c in named):
+            return "unconfirmed"
+        if len({c["nickname"].strip().casefold() for c in asked}) != len(asked):
+            return "unconfirmed"
+        return _group_stamp(uid, children, named)
     return _stamp(uid, "family", children)
 
 
@@ -556,10 +568,16 @@ def _check_scope(uid, stamp, children, texts):
         if not target or any(k["id"] != target["id"] for k in named):
             raise _source_changed()
         return stamp
+    if isinstance(stamp, str) and stamp.startswith("group:"):
+        approved = family_store.child_mentions(texts[0], children)
+        current = _group_stamp(uid, children, approved)
+        if stamp != current or not approved or any(c not in approved for c in named):
+            raise _source_changed()
+        return current
     current = _stamp(uid, "family", children)
-    # Older replies have no profile receipt. Preserve generic conversions,
-    # but do not infer that a named child's old details are still current.
-    if (stamp is None and named) or (stamp is not None and stamp != current):
+    # Unscoped and older roster-only receipts allow generic material only.
+    # This applies to the source, revision instruction, base and output.
+    if named or (stamp is not None and stamp != current):
         raise _source_changed()
     return current
 
