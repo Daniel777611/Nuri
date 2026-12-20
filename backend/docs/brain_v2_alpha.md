@@ -58,6 +58,22 @@ or not owned; 409 reload, never overwrite; 422 clarify or adjust;
 502/503 keep local draft, no success indication. Existing chat limits apply.
 The client must not send raw transcripts or another user's reply.
 
+For AI drafts and edits, a 409 with `detail.code=plan_source_changed` and
+`detail.retryable=false` means the selected answer no longer establishes
+the current child context. Keep the user's local edits, ask them to check
+the intended child and select a fresh answer. Do not retry automatically.
+A source removed during generation returns 404. If profile verification
+fails, keep the local draft and do not report a successful generation.
+
+New replies carry a private profile fingerprint in the existing server-only
+receipt. It is not sent to the client or draft model. The server checks the
+original scope and source before and after drafting; a completed chat retry
+never rebinds an old reply to a new profile. Old replies without evidence
+may still be formatted for generic tasks; explicit recognized child names
+require a fresh source. Saved revisions and exact exports remain historical
+copies, not a check that old advice still applies. A manual save has no
+source ID and cannot be treated as verified against the current profile.
+
 ## Reconnecting to a chat turn (Alpha QA9)
 
 Use the same client_message_id and unchanged message for a retry, including

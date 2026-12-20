@@ -5,6 +5,7 @@ tasks, notifications, family memories or implicit sharing.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -17,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from backend import family_plan_export, llm_usage, quota, runtime
-from backend.nuri_core import dialogue_reply
+from backend.nuri_core import brain_v2, dialogue_reply, family_store
 
 MODEL = "gpt-5.4-mini"
 # Never log provider text or arbitrary error codes: they can include family content.
@@ -88,6 +89,30 @@ def _allowed():
 
 def _conflict():
     return HTTPException(409, "Plan changed or request ID reused. Refresh before saving.")
+
+
+_CHILD_FIELDS = ("id", "nickname", "birth_date", "gender", "allergies", "notes")
+
+
+def _stamp(uid, scope, children):
+    # No raw profile, IDs or family notes in the stored receipt or the draft prompt.
+    facts = [{k: row.get(k) for k in _CHILD_FIELDS} for row in children]
+    facts.sort(key=lambda row: str(row["id"]))
+    payload = json.dumps([uid, scope, facts], sort_keys=True, default=str, ensure_ascii=False)
+    return scope + ":" + hashlib.sha256(payload.encode()).hexdigest()
+
+
+def source_stamp(uid, children, history, question, reply):
+    """Freeze the scope used on this turn. Never recalculate it on replay."""
+    grounding = brain_v2.ground_turn(history, question, children)
+    target = grounding.child
+    if target and target.get("id"):
+        return _stamp(uid, "child", [target])
+    if (grounding.ambiguous and len(family_store.child_mentions(question, children)) < 2
+            and family_store.child_mentions(reply, children)):
+        # The parent never established which sibling this answer is for.
+        return "unconfirmed"
+    return _stamp(uid, "family", children)
 
 
 def _read(sb, uid: str, *, table=LATEST, **filters):
@@ -516,17 +541,62 @@ async def _draft(body: Draft, reply: str, uid: str) -> list[Plan]:
                                 error=failure)
 
 
-def build_router(req_uid, storage, load_session, load_reply):
+def _source_changed():
+    return HTTPException(409, detail={
+        "code": "plan_source_changed", "retryable": False,
+        "message": "Check the current child details and select a fresh reply before drafting.",
+    })
+
+
+def _check_scope(uid, stamp, children, texts):
+    """Local comparison only: the plan generator still sees just the selected material."""
+    named = family_store.child_mentions("\n".join(texts), children)
+    if isinstance(stamp, str) and stamp.startswith("child:"):
+        target = next((c for c in children if _stamp(uid, "child", [c]) == stamp), None)
+        if not target or any(k["id"] != target["id"] for k in named):
+            raise _source_changed()
+        return stamp
+    current = _stamp(uid, "family", children)
+    # Older replies have no profile receipt. Preserve generic conversions,
+    # but do not infer that a named child's old details are still current.
+    if (stamp is None and named) or (stamp is not None and stamp != current):
+        raise _source_changed()
+    return current
+
+
+def build_router(req_uid, storage, load_session, load_reply, *, owner_key):
     api = APIRouter(prefix="/api/family-plans", dependencies=[Depends(_allowed)])
+
+    async def checked_source(sb, uid, body, results=()):
+        await load_session(body.session_id, uid, sb)
+        message = await load_reply(sb, body.session_id, body.message_id)
+        owner = (message.get("transition") or {}).get(owner_key)
+        metadata = owner.get("metadata") if isinstance(owner, dict) else None
+        stamp = metadata.get("plan_context") if isinstance(metadata, dict) else None
+        children = await _storage(lambda: sb.table("children").select(",".join(_CHILD_FIELDS))
+                                  .eq("user_id", uid).execute().data)
+        if not isinstance(children, list):
+            raise HTTPException(503, "Family plan details unavailable")
+        texts = [message["text"], body.instruction or ""]
+        for plan in (body.base, *results):
+            if plan:
+                texts.extend([plan.title, *plan.columns, *plan.notes])
+                texts.extend(cell for row in plan.rows for cell in row)
+        scope = _check_scope(uid, stamp, children, texts)
+        return message["text"], stamp, scope
 
     @api.post("/drafts")
     async def draft(body: Draft, uid: str = Depends(req_uid)):
         sb = storage()
-        await load_session(body.session_id, uid, sb)
-        message = await load_reply(sb, body.session_id, body.message_id)
+        source = await checked_source(sb, uid, body)
         if quota.enforced() and await _storage(lambda: quota.blocks(sb, uid)):
             raise HTTPException(402, "DAILY_QUOTA_REACHED")
-        return {"plans": await _draft(body, message["text"], uid)}
+        results = await _draft(body, source[0], uid)
+        # A wipe, profile correction or lost source while the provider was
+        # running must not turn into a new draft. Never rewrite old exports.
+        if await checked_source(sb, uid, body, results) != source:
+            raise _source_changed()
+        return {"plans": results}
 
     @api.post("")
     async def save(body: Save, uid: str = Depends(req_uid)):

@@ -6230,6 +6230,13 @@ async def _persist_ai_turn(
         stored_transition = _transition_with_script_state(
             transition, script_step[0], script_step[1],
         )
+    if metadata is not None:
+        # This copy goes inside the existing private owner receipt. Do not
+        # mutate the public metadata returned by either chat transport.
+        metadata = {**metadata, "plan_context": family_plans.source_stamp(
+            turn.owner_uid, turn.context_hints.get("children") or [], turn.msgs,
+            turn.user_msg.get("text") or "", ai_text,
+        )}
     return await _complete_generation_claim(
         sb,
         session_id=session_id,
@@ -8254,6 +8261,7 @@ async def discover_nearby_events(body: alpha_nearby_events.NearbyEventsRequest, 
 app.include_router(api)
 app.include_router(family_plans.build_router(
     _req_uid, _require_chat_storage, _load_owned_session, _load_finished_ai_reply,
+    owner_key=_GENERATION_OWNER_KEY,
 ))
 app.include_router(community.build_router(_req_uid))
 app.include_router(alpha_realtime.build_router(_req_uid, load_owned_session=_load_owned_session))

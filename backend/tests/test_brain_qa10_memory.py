@@ -84,7 +84,7 @@ def test_late_extraction_cannot_write_after_source_changes(monkeypatch, change):
 
     monkeypatch.setattr(family_store.runtime, "get_supabase", lambda: db)
     monkeypatch.setattr(family_store, "load_children", children)
-    monkeypatch.setattr(family_store, "load_known_memories", known)
+    monkeypatch.setattr(family_store, "load_memory_snapshot", known)
     monkeypatch.setattr(family_store, "extract_memories_sync", extract)
     monkeypatch.setattr(family_store, "retire_memories", retire)
     monkeypatch.setattr(family_store, "upsert_memories", upsert)
@@ -112,7 +112,7 @@ def test_stale_after_retirement_skips_upsert_and_invalidates_cached_memory(monke
         writes.append("new")
 
     monkeypatch.setattr(family_store, "load_children", children)
-    monkeypatch.setattr(family_store, "load_known_memories", known)
+    monkeypatch.setattr(family_store, "load_memory_snapshot", known)
     monkeypatch.setattr(family_store, "retire_memories", retire)
     monkeypatch.setattr(family_store, "upsert_memories", upsert)
     monkeypatch.setattr(family_store, "worth_extracting", lambda _history: True)
@@ -137,7 +137,7 @@ def test_unchanged_source_still_writes_without_using_training_consent(monkeypatc
                 "retire": [], "follow_ups": []}
     async def upsert(*_a, **_k): writes.append("memory")
     async def followup(*_a, **_k): writes.append("followup")
-    monkeypatch.setattr(family_store, "load_known_memories", known)
+    monkeypatch.setattr(family_store, "load_memory_snapshot", known)
     monkeypatch.setattr(family_store, "extract_memories_sync", extract)
     monkeypatch.setattr(family_store, "upsert_memories", upsert)
     monkeypatch.setattr(family_store, "upsert_follow_ups", followup)

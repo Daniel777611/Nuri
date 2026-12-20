@@ -1558,23 +1558,35 @@ async def get_standing_context(
 
 
 async def load_known_memories(user_id: Optional[str]) -> list[dict]:
-    """Active memories for the extractor's reference, newest first."""
+    """Best-effort context for read-only consumers and legacy flows."""
     if not user_id:
         return []
-    sb = runtime.get_supabase()
-    if not sb:
-        return []
     try:
+        return await load_memory_snapshot(user_id)
+    except ProfileStorageUnavailable:
+        return []
+
+
+async def load_memory_snapshot(user_id: str) -> list[dict]:
+    """A failed comparison read must not look like an empty memory history."""
+    try:
+        sb = runtime.get_supabase()
+        if not sb or not user_id:
+            raise ProfileStorageUnavailable("Memory snapshot unavailable")
         res = await anyio.to_thread.run_sync(
             # The dates let a behavior tag run out (critical_periods).
             lambda: sb.table("user_memories").select("category,key,value,child_id,updated_at,last_confirmed_at")
             .eq("user_id", user_id).eq("status", "active")
             .order("updated_at", desc=True).limit(KNOWN_MEMORIES_FOR_EXTRACTION).execute()
         )
-        return res.data or []
+        if not isinstance(res.data, list):
+            raise ProfileStorageUnavailable("Invalid memory snapshot")
+        return res.data
+    except ProfileStorageUnavailable:
+        raise
     except Exception as e:
-        print(f"[warn] load_known_memories: {e}")
-        return []
+        print(f"[warn] load_memory_snapshot: {type(e).__name__}")
+        raise ProfileStorageUnavailable("Memory snapshot query failed") from e
 
 
 async def retire_memories(retire: list[dict], *, user_id: str) -> int:

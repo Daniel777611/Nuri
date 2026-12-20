@@ -269,6 +269,22 @@ def _child_snapshot(children: list[dict]) -> str:
                       sort_keys=True, ensure_ascii=False, default=str)
 
 
+def _memory_changed(
+    before: list[dict], after: list[dict], *, child_id: Optional[str],
+    category: str, key: str, replaces: str = "",
+) -> bool:
+    """Detect a newer write or deletion of this exact child's fact."""
+    keys = {value for value in (key, replaces, family_store.memory_taxonomy.bare_key(key)) if value}
+
+    def version(rows: list[dict]) -> list[tuple[str, str, str, str]]:
+        return sorted((str(row.get("key") or ""), str(row.get("value") or ""),
+                       str(row.get("updated_at") or ""), str(row.get("last_confirmed_at") or ""))
+                      for row in rows if str(row.get("child_id") or "") == str(child_id or "")
+                      and row.get("category") == category and row.get("key") in keys)
+
+    return version(before) != version(after)
+
+
 async def extract_and_upsert_memories(
     history: list[dict], user_id: str, source_id: str, source_type: str = "chat",
     *, temporal_context: Optional[temporal.TemporalContext] = None,
@@ -332,7 +348,8 @@ async def extract_and_upsert_memories(
         # What is already remembered goes in with the conversation, so the
         # extractor can update a fact under its old key and retire one the
         # parent has overturned ("不训睡了") instead of storing both.
-        known = await family_store.load_known_memories(user_id)
+        read_known = family_store.load_memory_snapshot if guarded else family_store.load_known_memories
+        known = await read_known(user_id)
         if not _extractions.current(user_id, token):
             return
         extracted = await anyio.to_thread.run_sync(
@@ -340,23 +357,39 @@ async def extract_and_upsert_memories(
         )
         if not _extractions.current(user_id, token):
             return
+        if not await still_current():
+            return
+        current_known = await read_known(user_id) if guarded else known
         memories = extracted if isinstance(extracted, list) else extracted.get("memories", [])
         retire = extracted.get("retire", []) if isinstance(extracted, dict) else []
         children = await family_store.load_children(user_id) if (memories or retire or isinstance(extracted, dict)) else []
+        conflicting_scopes: set[Optional[str]] = set()
         if memories or retire:
             if not await still_current():
                 return
             # Before the upsert: a retired key written again in the same
             # extraction comes back active with its new value.
             writing = True
-            await family_store.retire_memories(
-                _scoped_retirements(retire, known, parent_text, children), user_id=user_id,
-            )
+            retire_rows = []
+            for item in _scoped_retirements(retire, known, parent_text, children):
+                scope = item.get("child_id") or None
+                if _memory_changed(known, current_known, child_id=scope,
+                                   category=item.get("category") or "", key=item.get("key") or ""):
+                    conflicting_scopes.add(scope)
+                    continue
+                retire_rows.append(item)
+            if retire_rows:
+                await family_store.retire_memories(retire_rows, user_id=user_id)
             grouped: dict[Optional[str], list[dict]] = {}
             for item in memories:
                 child_id = _memory_child_id(item, parent_text, children)
                 # Never turn a rejected quote into an unscoped household fact.
                 if not child_id and item.get("child_evidence"):
+                    continue
+                if _memory_changed(known, current_known, child_id=child_id,
+                                   category=item.get("category") or "fact",
+                                   key=item.get("key") or "", replaces=item.get("replaces") or ""):
+                    conflicting_scopes.add(child_id)
                     continue
                 grouped.setdefault(child_id, []).append(
                     {k: v for k, v in item.items() if k != "child_evidence"}
@@ -381,6 +414,8 @@ async def extract_and_upsert_memories(
                     child_id = grounded.child.get("id")
                 if not child_id and (item.get("scope") in {"child", "unknown"}
                                      or (len(children) > 1 and item.get("scope") != "family")):
+                    continue
+                if child_id in conflicting_scopes:
                     continue
                 follow_ups.append({**{k: v for k, v in item.items() if k not in ("child_evidence", "scope")}, "child_id": child_id})
             if not await still_current():
