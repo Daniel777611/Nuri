@@ -115,6 +115,31 @@ def test_community_dispatch_uses_its_rpc_independent_of_nearby_activities(rig, m
     assert len(db.rpc_calls) == 1
 
 
+def test_daily_five_requires_scheduler_and_cannot_claim_other_queues(rig, monkeypatch):
+    db, generated, client = rig
+    calls = []
+
+    async def prepare(sb, now):
+        assert sb is db
+        calls.append("prepare")
+        return {"ok": True, "queued": 1}
+
+    async def dispatch(sb, *, batch_size, scope):
+        assert sb is db and scope == "alpha_daily"
+        calls.append("dispatch")
+        return {"claimed": 1}
+
+    monkeypatch.setattr(push_service.five_daily, "tick", prepare)
+    monkeypatch.setattr(push_service, "dispatch_due_notifications", dispatch)
+    body = {"action": "daily_five"}
+    assert client.post(PATH, json=body).status_code == 401
+    assert client.post(PATH, headers=AUTH, json=body).json()["state"] == "paused"
+    assert not calls
+    db.enabled = True
+    assert client.post(PATH, headers=AUTH, json=body).json() == {"ok": True, "claimed": 1, "queued": 1}
+    assert calls == ["prepare", "dispatch"] and not generated and not db.rpc_calls
+
+
 def test_fixed_city_probe_reads_no_family_or_queue(rig, monkeypatch):
     db, generated, client = rig
     seen = []

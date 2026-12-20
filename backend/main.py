@@ -7316,6 +7316,9 @@ async def upsert_push_device(body: PushDeviceUpsert, uid: str = Depends(_req_uid
     token_hash = hashlib.sha256(token.encode()).hexdigest()
     now_iso = datetime.now(timezone.utc).isoformat()
     is_active = body.permission_status in {"authorized", "provisional"}
+    if (runtime.alpha_features_available() and is_active and body.platform == "ios"
+            and body.bundle_id == push_service.ALPHA_IOS_TOPIC):
+        await anyio.to_thread.run_sync(push_service.five_daily.prepare_registration, sb, uid)
 
     # A live token belongs to one installation. If it shows up under a new
     # install id, the older row is retired first — otherwise the partial unique
@@ -7416,6 +7419,8 @@ async def patch_notification_preferences(
     patch |= {"user_id": uid, "updated_at": datetime.now(timezone.utc).isoformat()}
 
     def _upsert() -> list[dict]:
+        if runtime.alpha_features_available() and "max_per_day" not in patch:
+            push_service.five_daily.seed_default(sb, uid)
         return sb.table("notification_preferences").upsert(
             patch, on_conflict="user_id",
         ).execute().data or []
@@ -8067,7 +8072,7 @@ async def internal_alpha_community_bots_tick(authorization: Optional[str] = Head
 
 class AlphaLocalActivityTick(BaseModel):
     model_config = {"extra": "forbid"}
-    action: Literal["status", "probe", "generate", "dispatch", "dispatch_community"]
+    action: Literal["status", "probe", "generate", "dispatch", "dispatch_community", "daily_five"]
 
 
 @api.post("/internal/alpha-local-activities/tick", include_in_schema=False)
@@ -8084,6 +8089,14 @@ async def internal_alpha_local_activities_tick(
                 "apns_configured": push_apns.configured()}
     if body.action == "probe":
         return await public_city_probe()
+    if body.action == "daily_five":
+        if not scheduled or not runtime.alpha_features_available():
+            return {"ok": True, "state": "paused"}
+        if not push_apns.configured():
+            return {"ok": True, "state": "apns_unconfigured"}
+        result = await push_service.five_daily.tick(sb, datetime.now(timezone.utc))
+        counts = await push_service.dispatch_due_notifications(sb, batch_size=30, scope="alpha_daily")
+        return {**result, **counts}
     if body.action == "dispatch_community":
         if not scheduled:
             return {"ok": True, "state": "paused"}
@@ -8134,7 +8147,7 @@ async def internal_care_generate(
     authorization: Optional[str] = Header(default=None),
     limit: int = 50,
 ):
-    """Queue each eligible account's three notifications for the day.
+    """Prepare the current Alpha slot, or use the legacy three-notification schedule.
 
     The featured post is due now, the daily video in the afternoon
     (push_service.VIDEO_LOCAL_HOUR) and the care line in the evening
@@ -8144,6 +8157,8 @@ async def internal_care_generate(
     """
     _require_cron_secret(authorization)
     sb = _require_push_storage()
+    if runtime.alpha_features_available():
+        return await push_service.five_daily.tick(sb, datetime.now(timezone.utc), limit=max(1, min(limit, 500)))
 
     def _candidates() -> list[dict]:
         # Only accounts with a live device: composing for someone who cannot be
@@ -8227,6 +8242,8 @@ async def internal_push_test_accounts(authorization: Optional[str] = Header(defa
     dispatcher's, which keeps quiet hours and skips the daily cap for these.
     """
     _require_cron_secret(authorization)
+    if runtime.alpha_features_available():
+        return {"ok": True, "accounts": 0, "state": "daily_schedule_only"}
     sb = _require_push_storage()
     emails = push_service.tester_emails()
     if not emails:
@@ -8294,6 +8311,8 @@ async def health(request: Request):
             from backend.feed import push_policy
             from backend.nuri_core import reviewed_content
             report["push_policy"] = push_policy.VERSION
+            report["push_cadence"] = push_service.five_daily.VERSION
+            report["push_slots"] = push_service.five_daily.COUNT
             report["push_catalog"] = "reviewed" if reviewed_content.enabled() else "search"
         report["alpha_feature_usage"] = runtime.alpha_features_available()
     return report

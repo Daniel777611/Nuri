@@ -23,7 +23,7 @@ import anyio
 
 from backend import llm_usage, locales, push_apns, push_fcm, stores
 from backend.feed import local_activity_service as activities
-from backend.feed import push_policy
+from backend.feed import five_daily, push_policy
 from backend.nuri_core import care_notifications as care
 
 log = logging.getLogger("nuri.push")
@@ -214,6 +214,7 @@ async def generate_care_event(
     scheduled_at: Optional[datetime] = None,
     now: Optional[datetime] = None,
     slot: Optional[str] = None,
+    compose_only: bool = False,
 ) -> Optional[dict]:
     """Compose one caring line for an account and queue it for the evening.
 
@@ -271,10 +272,11 @@ async def generate_care_event(
         prefs = await anyio.to_thread.run_sync(lambda: _preferences(sb, uid))
         scheduled_at = next_local_hour(prefs, CARE_LOCAL_HOUR, now)
     day = slot or now.astimezone(timezone.utc).date().isoformat()
-    return await _queue(sb, _event_row(
+    event = _event_row(
         uid, care.KIND_CARE, title, body, day, scheduled_at,
         full_content=body, data=_tester_data(slot),
-    ))
+    )
+    return event if compose_only else await _queue(sb, event)
 
 
 async def generate_post_event(
@@ -367,6 +369,13 @@ async def generate_local_activity_event(
     # in Asia. Prepare the next local slot instead of queueing a near-midnight alert.
     if scheduled < local:
         scheduled += timedelta(days=1)
+    if push_policy.enabled():
+        times = five_daily.schedule(prefs, local.date())
+        if len(times) < 4 or times[3] < local:
+            times = five_daily.schedule(prefs, local.date() + timedelta(days=1))
+        if len(times) < 4 or not five_daily.eligible(prefs) or not await five_daily.privacy_for(uid):
+            return None
+        scheduled = times[3]
     if scheduled.weekday() not in _LOCAL_ACTIVITY_DAYS or not prefs.get("enabled", True):
         return None
     area = await activities.load_area(sb, uid)
@@ -414,6 +423,8 @@ async def generate_local_activity_event(
         "local_activity_revision": revision,
     })
     event["expires_at"] = _iso(expiry)
+    if push_policy.enabled():
+        five_daily.stamp(event, uid, 3, scheduled)
     return await _queue(sb, event)
 
 
@@ -465,13 +476,14 @@ def _preferences(sb: Any, uid: str, *, fail_closed: bool = False) -> dict:
             raise
         rows = []
     if rows:
-        return rows[0]
+        return five_daily.effective(sb, rows[0]) if push_policy.enabled() else rows[0]
     # An account that has never opened the settings screen still gets the
     # documented defaults rather than being treated as opted out.
     return {
         "enabled": True, "reminders_enabled": True, "chat_enabled": True,
         "care_enabled": True, "quiet_hours_start": "21:00",
-        "quiet_hours_end": "08:00", "time_zone": "UTC", "max_per_day": 4,
+        "quiet_hours_end": "08:00", "time_zone": "UTC",
+        "max_per_day": five_daily.COUNT if push_policy.enabled() else 4,
         "show_preview": False,
     }
 
@@ -517,16 +529,21 @@ def in_quiet_hours(prefs: dict, moment: datetime) -> bool:
     return local >= start or local < end  # wraps past midnight
 
 
-def _sent_today(sb: Any, uid: str, prefs: dict, moment: datetime) -> int:
+def _sent_today(sb: Any, uid: str, prefs: dict, moment: datetime, *, strict=False) -> int:
     local_midnight = moment.astimezone(_zone(prefs)).replace(hour=0, minute=0, second=0, microsecond=0)
     try:
-        return (
+        count = (
             sb.table("notification_events")
             .select("id", count="exact", head=True)
             .eq("user_id", uid).in_("status", ["sent", "partial"])
-            .gte("updated_at", _iso(local_midnight)).execute().count or 0
+            .gte("updated_at", _iso(local_midnight)).execute().count
         )
+        if strict and count is None:
+            raise ValueError("missing push count")
+        return count or 0
     except Exception:
+        if strict:
+            raise
         return 0
 
 
@@ -557,7 +574,7 @@ async def _requeue(sb: Any, event_id: str, delay_minutes: int, error: str = "") 
 
 async def dispatch_due_notifications(
     sb: Any, *, batch_size: int = DEFAULT_BATCH_SIZE, now: Optional[datetime] = None,
-    scope: Literal["default", "local_activity", "alpha_community"] = "default",
+    scope: Literal["default", "local_activity", "alpha_community", "alpha_daily"] = "default",
 ) -> dict[str, int]:
     """Claim due events and try to deliver each to the account's devices."""
     now = now or _now()
@@ -566,6 +583,8 @@ async def dispatch_due_notifications(
                 "no_devices": 0, "deactivated": 0}
 
     def _claim() -> list[dict]:
+        if scope == "alpha_daily":
+            return five_daily.claim(sb, now, batch_size) if push_policy.enabled() else []
         return (
             sb.rpc(_CLAIM_RPC[scope], {"batch_size": batch_size})
             .execute().data or []
@@ -597,6 +616,11 @@ async def dispatch_due_notifications(
     for event in events:
         uid, event_id = event["user_id"], event["id"]
         data = event.get("data") or {}
+        daily = data.get("cadence") == five_daily.VERSION
+        if data.get("test_burst") and push_policy.enabled():
+            await _finish(sb, event_id, "cancelled", "daily_schedule_only")
+            counters["skipped_prefs"] += 1
+            continue
         is_local_activity = data.get("kind") == activities.KIND
         try:
             prefs = await anyio.to_thread.run_sync(
@@ -630,10 +654,20 @@ async def dispatch_due_notifications(
             counters["deferred_quiet"] += 1
             continue
 
+        if daily:
+            try:
+                allowed = push_policy.enabled() and await five_daily.delivery_allowed(sb, uid, prefs, event, now)
+            except Exception:
+                await _requeue(sb, event_id, 10, "daily_context_unavailable")
+                continue
+            if not allowed:
+                await _finish(sb, event_id, "cancelled", "daily_slot_changed")
+                counters["skipped_prefs"] += 1
+                continue
         cap = int(prefs.get("max_per_day", 4) or 0)
-        if not alpha_community and data.get("test_burst"):
+        if not alpha_community and data.get("test_burst") and not push_policy.enabled():
             cap = 0  # Test accounts run every half hour, uncapped.
-        if event["type"] != "system" and cap > 0:
+        if not daily and event["type"] != "system" and cap > 0:
             if await anyio.to_thread.run_sync(lambda: _sent_today(sb, uid, prefs, now)) >= cap:
                 await _finish(sb, event_id, "cancelled", "daily_cap")
                 counters["capped"] += 1
@@ -657,7 +691,7 @@ async def dispatch_due_notifications(
                 counters["skipped_inaccessible"] += 1
                 continue
 
-        if push_policy.enabled() and not is_local_activity and not alpha_community:
+        if push_policy.enabled() and not is_local_activity and not alpha_community and not (daily and data.get("idea")):
             try:
                 allowed = await push_policy.queued_allowed(
                     sb, uid, data, event, now.astimezone(_zone(prefs)).date(), now)
@@ -675,7 +709,7 @@ async def dispatch_due_notifications(
                 .select("id,platform,apns_token,apns_environment,permission_status,bundle_id,build_number")
                 .eq("user_id", uid).eq("is_active", True)
             )
-            if alpha_community:
+            if alpha_community or daily:
                 query = query.eq("platform", "ios").eq("bundle_id", ALPHA_IOS_TOPIC).eq("apns_environment", "production")
             return query.execute().data or []
 
@@ -683,11 +717,12 @@ async def dispatch_due_notifications(
             d for d in await anyio.to_thread.run_sync(_devices)
             if d.get("permission_status") in {"authorized", "provisional"}
         ]
-        if alpha_community:
+        if alpha_community or daily:
             reachable = [
                 d for d in reachable if d.get("platform") == "ios" and d.get("bundle_id") == ALPHA_IOS_TOPIC
                 and d.get("apns_environment") == "production"
             ]
+        if alpha_community:
             data = {"kind": data["kind"]}
         if is_local_activity:
             builds = activities.supported_builds()
@@ -710,6 +745,9 @@ async def dispatch_due_notifications(
                 continue
             # Keep the account's coarse area and the consent revision off-device.
             data = {"kind": activities.KIND}
+        elif daily:
+            # Routing only. Slot and family-decision metadata stay server-side.
+            data = {k: data[k] for k in ("kind", "daily_post_id", "daily_video_id") if k in data}
         if not reachable:
             if alpha_community:
                 # The Alpha registration may have changed since the claim.
