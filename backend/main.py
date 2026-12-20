@@ -428,9 +428,19 @@ async def _protect_personalized_feed_cache(request: Request, call_next):
         re.search(r"/feed/[^/]+/(?:detail|research)$", path)
     )
     is_private_chat = path.startswith(("/api/chat/", "/api/family-plans"))
-    if is_private_feed or is_private_chat or is_narration or path == _VOICE_PREVIEW_PATH:
+    # Apply on errors too: a gateway or browser must not reuse a signed-out
+    # response after a login, nor a previous family's successful response.
+    is_private_family = any(path == root or path.startswith(root + "/") for root in (
+        "/api/auth/me", "/api/children", "/api/memories", "/api/privacy",
+    ))
+    is_private_community = path.startswith(community.PREFIX + "/") and not path.startswith(
+        community.PREFIX + community.alpha_community_avatars.PORTRAIT_ROUTE + "/"
+    )
+    if (is_private_feed or is_private_chat or is_private_family or is_private_community
+            or is_narration or path == _VOICE_PREVIEW_PATH):
         response.headers["Cache-Control"] = "private, no-store"
-        response.headers["Vary"] = "Authorization"
+        if "authorization" not in {v.strip().lower() for v in response.headers.get("Vary", "").split(",")}:
+            response.headers.add_vary_header("Authorization")
     return response
 api = APIRouter(prefix="/api")
 
