@@ -365,9 +365,11 @@ REGISTER_RULES: tuple[RegisterRule, ...] = (
     # the shape that answer_first and insight produce, said once.
     RegisterRule(
         "reply_shape", "output", weight=0.8,
-        zh="给建议时通常是：答案或判断 → 一个具体的为什么 → 一个今天就能做的具体做法"
+        zh="先遵守家长对语言、长度和交付格式的明确要求。只要原话或清单就直接给内容，不加开场或其他话题。"
+           "给建议时通常是：答案或判断 → 一个具体的为什么 → 一个今天就能做的具体做法"
            "（带例子、原话或数字）。打招呼、分享喜事、道谢时，一两句真诚的回应就是完整回复。",
-        en="When giving advice, offer your answer or your read → one specific "
+        en="Respect explicit language, length and format. For a script or a list, deliver only that, "
+           "with no preamble or unrelated topic. When giving advice, offer your answer or your read → one specific "
            "why → one concrete thing to do today, with an example, the words to "
            "say, or a number. A hello, good news or thanks gets a sentence or "
            "two back and nothing more.",

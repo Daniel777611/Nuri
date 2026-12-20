@@ -91,10 +91,13 @@ async def decide(
     results: Sequence[Any] = ()
     search_ms = 0
     reviewed_task = None
-    needs_web = bool(getattr(route, "needs_search", False))
+    route_wants_web = bool(getattr(route, "needs_search", False))
+    declined_web = (reviewed_content.search_refused(user_text)
+                    and not verdict.require_sources)
+    needs_web = route_wants_web and not declined_web
     # A direct request for a source may be missed by the router. Recover only
     # the private, reviewed pool; public search remains under the route gate.
-    needs_reviewed = not reviewed_content.resource_refused(user_text) and (needs_web or (
+    needs_reviewed = not declined_web and not reviewed_content.resource_refused(user_text) and (needs_web or (
         bool(getattr(route, "ok", True))
         and reviewed_content.explicit_resource_request(user_text)
     ))
@@ -126,7 +129,9 @@ async def decide(
         skipped["internal"] = "no_match"
     if results:
         retrieved.append("web")
-    elif getattr(route, "needs_search", False):
+    elif declined_web and route_wants_web:
+        skipped["web"] = "user_declined"
+    elif route_wants_web:
         skipped["web"] = "no_results"
     else:
         skipped["web"] = "route_said_no"
@@ -189,9 +194,9 @@ async def _internal(question: str, ports: CorePorts) -> str:
 
 
 async def _reviewed(route, user_text: str, family: FamilyState, ports: CorePorts) -> str:
-    query = " ".join(str(part or "") for part in (
-        getattr(route, "search_query_zh", ""), getattr(route, "search_query", ""), user_text,
-    ))
+    # Router translations are useful for web search, but can introduce a topic
+    # the parent never requested. Match the reviewed pool on the current text.
+    query = user_text or ""
     try:
         # The private schema is unavailable through the Supabase Data API;
         # reviewed_content opens its own constrained SQL connection off-thread.

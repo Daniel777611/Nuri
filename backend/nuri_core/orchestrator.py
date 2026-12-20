@@ -158,6 +158,7 @@ async def run_turn_context(
 
     # ── wave 2 ────────────────────────────────────────────────────────────
     with trace.stage("dialogue"):
+        focus = brain_v2.reply_focus(user_text) if verdict.tier == "none" else ""
         plan = dialogue.plan(
             family=enriched,
             evidence=evidence,
@@ -170,9 +171,9 @@ async def run_turn_context(
             turn_count=sum(
                 1 for m in history if (m or {}).get("role") == "user"
             ),
-            turn_instruction=grounding.instruction(),
+            turn_instruction=grounding.instruction() + focus,
             suppress_proactive=(
-                grounding.ambiguous or grounding.corrected or grounding.direct_task
+                bool(focus) or grounding.ambiguous or grounding.corrected or grounding.direct_task
                 or family_store.is_explicit_resolution(user_text)
             ),
         )

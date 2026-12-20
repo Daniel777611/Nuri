@@ -270,7 +270,9 @@ async def extract_and_upsert_memories(
     if family_store.is_explicit_resolution(parent_text):
         try:
             children = await family_store.load_children(user_id)
-            if await family_store.close_resolved_follow_ups(user_id, parent_text, children):
+            if await family_store.close_resolved_follow_ups(
+                user_id, parent_text, children, history=history,
+            ):
                 invalidate(user_id)
         except Exception as e:
             print(f"[warn] family: resolve_follow_ups: {e}")

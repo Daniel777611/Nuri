@@ -41,9 +41,35 @@ _REFUSAL = re.compile(
     r"(?:不要|别|不用|无需|不需要|不必|不想|先不|暂时不).{0,8}"
     r"(?:搜|查|找|推荐|给|看|资料|资源|文章|视频|播客|活动|链接)"
 )
+_SEARCH_REFUSAL = re.compile(
+    r"(?:不要|别|不用|无需|不需要|不必|不想|先不|暂时不).{0,8}"
+    r"(?:搜|查|检索|找资料|找资源|找文章|找视频|找链接)"
+)
+_EN_RESOURCE = re.compile(r"\b(?:articles?|videos?|podcasts?|events?|resources?|sources?|links?|guides?)\b", re.I)
+_EN_REQUEST = re.compile(
+    r"\b(?:could|can|would)\s+you\s+(?:please\s+)?(?:share|find|recommend|send|link|show|give)\b"
+    r"|\bplease\s+(?:share|find|recommend|send|link|show|give)\b"
+    r"|\b(?:i want|i'd like|i would like)\s+(?:to\s+)?(?:read|watch|hear|find|see)\b"
+    r"|\b(?:share|find|recommend|send|link|show|give)\s+me\b"
+    r"|\bdo\s+you\s+have\b"
+    r"|\bany\s+(?:specific\s+)?(?:articles?|videos?|podcasts?|resources?|links?)\b",
+    re.I,
+)
+_EN_REFUSAL = re.compile(
+    r"\b(?:don't|do not|no need to|i don't want|please don't|please do not)\b"
+    r".{0,28}\b(?:search|look up|find|send|share|recommend|articles?|videos?|resources?|links?)\b",
+    re.I,
+)
+_EN_SEARCH_REFUSAL = re.compile(
+    r"\b(?:don't|do not|no need to|i don't want|please don't|please do not)\b"
+    r".{0,28}\b(?:search|look up|find)\b",
+    re.I,
+)
 _STOP = {
     "宝宝", "孩子", "我们", "怎么", "最近", "今天", "一个", "可以", "需要", "什么",
     "家长", "育儿", "文章", "资源", "方法", "推荐", "关于", "内容", "资料", "看看",
+    "article", "articles", "video", "videos", "podcast", "podcasts", "resource", "resources",
+    "link", "links", "source", "sources", "please", "could", "would", "about", "share",
 }
 
 
@@ -54,8 +80,12 @@ def explicit_resource_request(user_text: str) -> bool:
     it never changes the separate public-web route decision.
     """
     text = (user_text or "").strip()
-    if _REFUSAL.search(text):
+    if resource_refused(text):
         return False
+    if _EN_RESOURCE.search(text):
+        for match in _EN_REQUEST.finditer(text):
+            if _EN_RESOURCE.search(text[match.start():match.end() + 64]):
+                return True
     if _RESOURCE_FIRST.search(text):
         return True
     return any(_RESOURCE.search(text[match.end():match.end() + 32])
@@ -64,7 +94,13 @@ def explicit_resource_request(user_text: str) -> bool:
 
 def resource_refused(user_text: str) -> bool:
     """Keep a direct refusal ahead of private-pool retrieval."""
-    return bool(_REFUSAL.search(user_text or ""))
+    return bool(_REFUSAL.search(user_text or "") or _EN_REFUSAL.search(user_text or ""))
+
+
+def search_refused(user_text: str) -> bool:
+    """A direct request to avoid searching overrides a nonmedical router hit."""
+    return bool(_SEARCH_REFUSAL.search(user_text or "")
+                or _EN_SEARCH_REFUSAL.search(user_text or ""))
 
 
 def enabled() -> bool:

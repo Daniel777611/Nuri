@@ -58,6 +58,47 @@ _FRESH_REFERENCE = timedelta(hours=24)
 _PAST_FRAME = re.compile(r"之前|以前|原来|过去|昨天|上周|上个月|先前|刚才|earlier|previously", re.I)
 _CURRENT_FRAME = re.compile(r"今天|现在|目前|这次|接下来|换成|改成|改问|now|today|currently", re.I)
 
+# Narrow cues only. Do not turn the user's words into system instructions,
+# infer a motive, or assume that an earlier constraint is still in force.
+_LISTEN = re.compile(
+    r"只(?:是)?想(?:和你|跟你)?(?:说说|說說|倾诉|傾訴|吐槽|聊聊而已)|听我说就好|"
+    r"\b(?:just listen|just (?:want|need) to vent)\b", re.I,
+)
+_DECIDE = re.compile(
+    r"要不要|有没有必要|有沒有必要|该不该|該不該|是否(?:要|应该|需要)|"
+    r"\b(?:should (?:we|I)|whether to|do (?:I|we) need to)\b", re.I,
+)
+_ONE_LINE = re.compile(
+    r"(?:只|就|仅|僅)(?:需|要|用|给我|給我|给|回|说|写)?一(?:句|行)|"
+    r"\b(?:(?:only|just|exactly|in) (?:one|1) (?:sentence|line)|one sentence only)\b", re.I,
+)
+_SCHEDULE = re.compile(
+    r"计划表|作息表|时间表|日程表|(?:今晚|今天|现在|马上|今日|今夜).{0,50}(?:清单|分工|步骤|安排|流程|规划|时间)|"
+    r"(?:清单|分工|步骤|安排|流程|规划|时间).{0,40}(?:今晚|今天|现在|马上)|"
+    r"\b(?:timetable|schedule|(?:plan|checklist) for (?:tonight|today))\b", re.I,
+)
+
+
+def reply_focus(text: str) -> str:
+    """Flag turns where advice, a follow-up or invented context would distract."""
+    hints = []
+    if _LISTEN.search(text):
+        hints.append("若此刻只想倾诉，简短陪伴即可；不代述情绪，不总结矛盾，不建议、不追问。")
+    elif _DECIDE.search(text):
+        hints.append(
+            "若家长在考虑改变，先看家长自己有没有说出动因（你的猜测、先前选项和被否定的理由都不算）。"
+            "缺动因且影响判断时，整条回复只用一个自然的开放问题问缘由；不列可能动因，不给例子、分析或倾向。"
+            "动因已明确或可直接回答的事实问题不要反问。"
+        )
+    if _ONE_LINE.search(text):
+        hints.append("只要一句话时，只输出可直接使用的那句话；不加前言、解释、引号或追问。")
+    if _SCHEDULE.search(text):
+        hints.append(
+            "安排当天任务时，没有指定开始钟点就用相对时长（从开始起第几分钟），不要编钟点。"
+            "遵守指定步骤数和分工；不假定还有另一名大人在场。幼儿只做适龄的简单动作，细小零件由成人处理。"
+        )
+    return "".join(hints)
+
 
 def _timestamp(message: dict) -> datetime | None:
     raw = (message or {}).get("created_at")

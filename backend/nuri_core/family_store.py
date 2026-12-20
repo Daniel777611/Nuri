@@ -939,8 +939,76 @@ def is_explicit_resolution(text: str) -> bool:
     return any(_resolved_clauses(text))
 
 
-async def close_resolved_follow_ups(user_id: str, parent_text: str, children: list[dict]) -> int:
-    """Close only a named, explicitly resolved topic for the right child.
+_GENERIC_RESOLUTION = re.compile(r"(?:已(?:经)?|现在|目前)?(?:好了|解决了|没事了|恢复正常了)[。.!！\s]*$")
+_RESOLUTION_CONTEXT_WINDOW = timedelta(hours=24)
+
+
+def _resolution_time(value: object) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _recent_resolution_context(prior: Optional[dict], current: dict) -> bool:
+    before = _resolution_time((prior or {}).get("created_at"))
+    after = _resolution_time(current.get("created_at"))
+    return bool(before and after and timedelta(0) <= after - before <= _RESOLUTION_CONTEXT_WINDOW)
+
+
+def _resolved_follow_up_ids(
+    parent_text: str, children: list[dict], rows: list[dict],
+    *, prior: Optional[dict] = None, current: Optional[dict] = None,
+) -> set[str]:
+    """Resolve a topic only when the current or immediately prior turn binds it."""
+    named = child_mentions(parent_text, children)
+    if len(named) > 1:
+        return set()
+    target_id = str(named[0].get("id") or "") if named else ""
+    if not target_id and len(children) == 1:
+        target_id = str(children[0].get("id") or "")
+    explicit = {
+        str(row["id"]) for row in rows
+        if resolved_topic(parent_text, str(row.get("topic") or ""))
+        and (not row.get("child_id") or str(row.get("child_id")) == target_id)
+        and (row.get("child_id") or len(children) == 1)
+        and (target_id or not row.get("child_id"))
+    }
+    if explicit:
+        return explicit
+    # A bare "已经好了" can refer to the previous turn, but neither the number
+    # of open reminders nor a model guess is evidence of its child and topic.
+    if not _GENERIC_RESOLUTION.fullmatch(parent_text.strip()):
+        return set()
+    if current is None or not _recent_resolution_context(prior, current):
+        return set()
+    prior_text = str((prior or {}).get("text") or "")
+    prior_children = child_mentions(prior_text, children)
+    if len(prior_children) != 1:
+        return set()
+    # A single pending row does not make a two-issue utterance unambiguous.
+    prior_body = prior_text.rstrip("。.!！ ")
+    if re.search(r"[，,。；;、\n]", prior_body) or re.search(
+        r"(?:和|与|以及|还有).{0,16}(?:问题|困難|困难|情况)", prior_body
+    ):
+        return set()
+    child_id = str(prior_children[0].get("id") or "")
+    candidates = [
+        row for row in rows
+        if str(row.get("child_id") or "") == child_id
+        and bool(row.get("topic")) and str(row["topic"]) in prior_text
+    ]
+    return {str(candidates[0]["id"])} if len(candidates) == 1 else set()
+
+
+async def close_resolved_follow_ups(
+    user_id: str, parent_text: str, children: list[dict],
+    *, history: Optional[list[dict]] = None,
+) -> int:
+    """Close an explicit topic or a uniquely grounded recent resolution.
 
     Ambiguous pronouns or a generic "better" do not authorize retiring a
     sibling's reminder. This intentionally leaves uncertain cases pending.
@@ -950,27 +1018,20 @@ async def close_resolved_follow_ups(user_id: str, parent_text: str, children: li
     sb = runtime.get_supabase()
     if not sb:
         return 0
-    names = child_mentions(parent_text, children)
-    target_id = str(names[0].get("id") or "") if len(names) == 1 else ""
-    if len(names) > 1:
-        return 0
-    if not target_id and len(children) == 1:
-        target_id = str(children[0].get("id") or "")
     try:
         res = await anyio.to_thread.run_sync(
             lambda: sb.table("follow_ups").select("id,child_id,topic")
             .eq("user_id", user_id).eq("status", "pending").execute()
         )
+        turns = [m for m in (history or []) if m.get("role") == "user"]
+        current = turns[-1] if turns and str(turns[-1].get("text") or "") == parent_text else None
+        prior = turns[-2] if current is not None and len(turns) > 1 else None
+        matched = _resolved_follow_up_ids(
+            parent_text, children, list(res.data or []), prior=prior, current=current,
+        )
         closed = 0
         for row in res.data or []:
-            topic = str(row.get("topic") or "").strip()
-            bound = str(row.get("child_id") or "")
-            if not resolved_topic(parent_text, topic):
-                continue
-            if bound and bound != target_id:
-                continue
-            if not bound and len(children) > 1:
-                # A legacy unbound row might concern the other child.
+            if str(row["id"]) not in matched:
                 continue
             await anyio.to_thread.run_sync(
                 lambda row_id=row["id"]: sb.table("follow_ups")
@@ -1015,6 +1076,24 @@ async def follow_up_still_pending(user_id: str, item: dict) -> bool:
         created_at = row.get("created_at")
         if not created_at:
             return False
+        pending = await anyio.to_thread.run_sync(
+            lambda: sb.table("follow_ups").select("id,child_id,topic,due_at")
+            .eq("user_id", user_id).eq("status", "pending").execute()
+        )
+        pending_rows = list(pending.data or [])
+        refreshed = next((candidate for candidate in pending_rows if
+            str(candidate.get("id") or "") == str(row["id"])
+            and str(candidate.get("child_id") or "") == str(row.get("child_id") or "")
+            and str(candidate.get("topic") or "") == str(row.get("topic") or "")
+        ), None)
+        if refreshed is None:
+            return False
+        refreshed_due = _resolution_time(refreshed.get("due_at"))
+        if refreshed_due is None or refreshed_due > datetime.now(timezone.utc):
+            return False
+        item_time = _resolution_time(created_at)
+        if item_time is None:
+            return False
         sessions = await anyio.to_thread.run_sync(
             lambda: sb.table("chat_sessions").select("id")
             .eq("user_id", user_id).order("created_at", desc=True).limit(2).execute()
@@ -1022,19 +1101,32 @@ async def follow_up_still_pending(user_id: str, item: dict) -> bool:
         children = await load_children(user_id)
         for session in sessions.data or []:
             messages = await anyio.to_thread.run_sync(
-                lambda sid=session["id"]: sb.table("chat_messages").select("text")
+                lambda sid=session["id"]: sb.table("chat_messages").select("text,created_at")
                 .eq("session_id", sid).eq("role", "user")
-                .gt("created_at", created_at)
                 .order("created_at", desc=True).limit(20).execute()
             )
-            for message in messages.data or []:
-                text = str(message.get("text") or "")
-                if not resolved_topic(text, str(row.get("topic") or "")):
+            timed = [(_resolution_time(m.get("created_at")), m) for m in messages.data or []]
+            if any(moment is None for moment, _ in timed):
+                return False
+            turns = [message for _, message in sorted(timed, key=lambda pair: pair[0])]
+            for index, message in enumerate(turns):
+                message_time = _resolution_time(message.get("created_at"))
+                if message_time <= item_time:
                     continue
-                named = child_mentions(text, children)
-                bound = str(row.get("child_id") or "")
-                if not bound or len(named) != 1 or str(named[0].get("id") or "") == bound:
+                text = str(message.get("text") or "")
+                matched = _resolved_follow_up_ids(
+                    text, children, pending_rows,
+                    prior=turns[index - 1] if index else None, current=message,
+                )
+                if str(row["id"]) in matched:
                     return False
+                # Ambiguous resolution cannot retire any row, but neither can
+                # we safely ask about that same topic until it is clarified.
+                if resolved_topic(text, str(row.get("topic") or "")):
+                    named = child_mentions(text, children)
+                    bound = str(row.get("child_id") or "")
+                    if not bound or len(named) != 1 or str(named[0].get("id") or "") == bound:
+                        return False
         return True
     except Exception as e:
         print(f"[warn] follow_up_still_pending: {e}")
