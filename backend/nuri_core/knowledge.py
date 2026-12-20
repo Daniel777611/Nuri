@@ -22,9 +22,10 @@ from __future__ import annotations
 
 import asyncio
 import time
+from functools import partial
 from typing import Any, Optional, Sequence
 
-from backend.nuri_core import safety
+from backend.nuri_core import reviewed_content, safety
 from backend.nuri_core.contracts import EvidenceDecision, FamilyState
 from backend.nuri_core.ports import CorePorts
 from backend.nuri_core.safety import SafetyVerdict
@@ -89,10 +90,19 @@ async def decide(
 
     results: Sequence[Any] = ()
     search_ms = 0
+    reviewed_task = None
     if getattr(route, "needs_search", False):
+        if substantive and not verdict.require_sources and reviewed_content.enabled():
+            # The database sees only a fixed view read. Query and child age are
+            # used for local matching after the public metadata is fetched.
+            reviewed_task = asyncio.ensure_future(
+                _reviewed(route, user_text, family, ports)
+            )
         started = time.perf_counter()
         results = await _search(route, ports)
         search_ms = int((time.perf_counter() - started) * 1000)
+
+    reviewed_block = await reviewed_task if reviewed_task else ""
 
     started = time.perf_counter()
     internal_block = await internal_task
@@ -112,13 +122,21 @@ async def decide(
         skipped["web"] = "no_results"
     else:
         skipped["web"] = "route_said_no"
+    if reviewed_task:
+        if reviewed_block:
+            retrieved.append("reviewed")
+        else:
+            skipped["reviewed"] = "no_eligible_match"
+
+    web_block = ports.sources_prompt_block(results) if results else ""
+    sources_block = "\n\n".join(part for part in (web_block, reviewed_block) if part)
 
     decision = EvidenceDecision(
         route=route,
         risk_tier=verdict.tier,
         directives=verdict.directives,
         internal_block=internal_block,
-        sources_block=ports.sources_prompt_block(results) if results else "",
+        sources_block=sources_block,
         search_results=results,
         retrieved=tuple(retrieved),
         skipped=skipped,
@@ -159,6 +177,23 @@ async def _internal(question: str, ports: CorePorts) -> str:
         return await ports.to_thread(ports.internal_rules, question or "") or ""
     except Exception as e:
         print(f"[warn] knowledge: internal retrieval failed: {type(e).__name__}: {e}")
+        return ""
+
+
+async def _reviewed(route, user_text: str, family: FamilyState, ports: CorePorts) -> str:
+    query = " ".join(str(part or "") for part in (
+        getattr(route, "search_query_zh", ""), getattr(route, "search_query", ""), user_text,
+    ))
+    try:
+        # The private schema is unavailable through the Supabase Data API;
+        # reviewed_content opens its own constrained SQL connection off-thread.
+        return await ports.to_thread(partial(
+            reviewed_content.retrieve, query,
+            age_months=family.age_months, language=family.locale,
+        )) or ""
+    except Exception as e:
+        # Connection errors can contain sensitive connection metadata.
+        print(f"[warn] knowledge: reviewed retrieval failed: {type(e).__name__}")
         return ""
 
 

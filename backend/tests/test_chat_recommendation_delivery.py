@@ -56,7 +56,8 @@ def test_alpha_recommendation_delivers_verified_cards_on_first_reply(monkeypatch
 
     child = {**_child(13), "nickname": "测试宝宝"}
 
-    async def load_profile(_uid):
+    async def load_profile(_uid, *, include_child_ids):
+        assert include_child_ids
         return {}, [child]
 
     async def privacy(*_args, **_kwargs):

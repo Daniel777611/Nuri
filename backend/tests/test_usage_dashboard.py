@@ -322,6 +322,13 @@ def test_two_incidents_are_separate_periods_newest_first():
 
 
 def test_quota_route(monkeypatch):
+    # The route's 30-day window must use the same clock as _turn and _call.
+    class DashboardClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz)
+
+    monkeypatch.setattr(main, "datetime", DashboardClock)
     db = _DB()
     db.tables = {
         "chat_turn_logs": [_turn(0), _turn(1, "fallback", QUOTA_ERR)],

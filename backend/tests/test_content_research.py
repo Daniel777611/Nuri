@@ -2833,7 +2833,10 @@ def test_research_route_is_post_only_and_requires_login():
     assert unauthenticated.status_code == 401
     assert wrong_method.status_code in {404, 405}
     assert unauthenticated.headers["cache-control"] == "private, no-store"
-    assert unauthenticated.headers["vary"] == "Authorization"
+    # CORS middleware can also vary on Origin; Authorization is mandatory.
+    assert set(map(str.strip, unauthenticated.headers["vary"].split(","))) in (
+        {"Authorization"}, {"Authorization", "Origin"},
+    )
 
 
 def test_detail_request_locale_override_returns_only_traditional_resources_without_persisting(

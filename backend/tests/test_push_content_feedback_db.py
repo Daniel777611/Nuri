@@ -28,7 +28,7 @@ REF = {
 
 @pytest.fixture(scope="module")
 def postgres():
-    server = pgserver.get_server(mkdtemp(prefix="pf-", dir="/tmp"), cleanup_mode="delete")
+    server = pgserver.get_server(mkdtemp(prefix="pf-"), cleanup_mode="delete")
     try:
         uri = server.get_uri()
         with psycopg.connect(uri, autocommit=True) as db:
@@ -38,10 +38,10 @@ def postgres():
                 create table public.app_settings(key text primary key, value text);
                 insert into public.users values ('A'),('B'),('C'),('D');
             """)
-            db.execute((ROOT / "20260829020019_recommendation_events_migration.sql").read_text())
+            db.execute((ROOT / "20260829020019_recommendation_events_migration.sql").read_text(encoding="utf-8"))
             db.execute("grant all on public.app_settings, public.recommendation_events to service_role")
             for _ in range(2):  # rollout and safe retry
-                db.execute((ROOT / "20261213054934_alpha_push_content_feedback.sql").read_text())
+                db.execute((ROOT / "20261213054934_alpha_push_content_feedback.sql").read_text(encoding="utf-8"))
         yield uri
     finally:
         server.cleanup()

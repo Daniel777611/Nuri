@@ -519,7 +519,8 @@ def test_resource_requests_return_and_persist_cards_and_direct_copy(monkeypatch,
         assert turn.owner_uid == "fixture-parent"
         return main._ReplyContext(evidence=SimpleNamespace(risk_tier=risk))
 
-    async def load_profile(uid):
+    async def load_profile(uid, *, include_child_ids):
+        assert include_child_ids
         assert uid == "fixture-parent"
         return {}, [_child(13)]
 

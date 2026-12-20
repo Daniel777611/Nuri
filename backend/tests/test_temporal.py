@@ -129,7 +129,8 @@ def test_prepare_turn_keeps_created_at_from_supabase(monkeypatch):
     async def owned(*_args):
         return {"id": "session-1", "user_id": "parent-1"}
 
-    async def profile(*_args):
+    async def profile(*_args, include_child_ids):
+        assert include_child_ids
         return ({}, [])
 
     async def noop(*_args, **_kwargs):

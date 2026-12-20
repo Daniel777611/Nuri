@@ -74,7 +74,7 @@ _ENGLISH_MONTHS = (
 )
 
 
-def redact_child_profile_text(value: object, children: Optional[list] = None) -> str:
+def redact_child_profile_text(value: object, children: Optional[list] = None, *, on: Optional[date] = None) -> str:
     """Remove saved child identifiers from text crossing a retrieval boundary.
 
     The dialogue model is allowed to use the account's confirmed child profile,
@@ -96,7 +96,7 @@ def redact_child_profile_text(value: object, children: Optional[list] = None) ->
             born = date.fromisoformat(raw_birth_date)
         except (TypeError, ValueError):
             continue
-        replacement = stage_label(raw_birth_date) or "孩子当前年龄"
+        replacement = stage_label(raw_birth_date, on=on) or "孩子当前年龄"
         year, month, day = born.year, born.month, born.day
         month_name = _ENGLISH_MONTHS[month - 1]
         month_short = month_name[:3]
@@ -145,7 +145,7 @@ def redact_child_profile_text(value: object, children: Optional[list] = None) ->
 
 
 def redact_child_profile_history(
-    history: list[dict], children: Optional[list] = None,
+    history: list[dict], children: Optional[list] = None, *, on: Optional[date] = None,
 ) -> list[dict]:
     """Return a copy of chat history safe for routing and retrieval models."""
 
@@ -153,7 +153,7 @@ def redact_child_profile_history(
     for message in history or []:
         item = dict(message)
         if "text" in item:
-            item["text"] = redact_child_profile_text(item.get("text"), children)
+            item["text"] = redact_child_profile_text(item.get("text"), children, on=on)
         sanitized.append(item)
     return sanitized
 
@@ -231,11 +231,11 @@ def age_in_months(birth_date: str, *, on: Optional[date] = None) -> Optional[int
     return months if months >= 0 else None
 
 
-def age_label(birth_date: str) -> str:
+def age_label(birth_date: str, *, on: Optional[date] = None) -> str:
     """Render a birth date as an age NURI can reason about. Advice for a
     6-month-old and a 6-year-old share almost nothing, so this is the single
     most load-bearing fact in the profile."""
-    months = age_in_months(birth_date)
+    months = age_in_months(birth_date, on=on)
     if months is None:
         return ""
     if months < 24:
@@ -250,31 +250,31 @@ def age_label(birth_date: str) -> str:
 PREGNANCY_DAYS = 280
 
 
-def pregnancy_weeks(birth_date: str) -> Optional[int]:
+def pregnancy_weeks(birth_date: str, *, on: Optional[date] = None) -> Optional[int]:
     """Completed weeks of pregnancy when `birth_date` is a due date, else None."""
     try:
         due = date.fromisoformat(str(birth_date)[:10])
     except (ValueError, TypeError):
         return None
-    days_left = (due - date.today()).days
+    days_left = (due - (on or date.today())).days
     if days_left <= 0 or days_left > PREGNANCY_DAYS:
         return None
     return (PREGNANCY_DAYS - days_left) // 7
 
 
-def pregnancy_label(birth_date: str) -> str:
-    weeks = pregnancy_weeks(birth_date)
+def pregnancy_label(birth_date: str, *, on: Optional[date] = None) -> str:
+    weeks = pregnancy_weeks(birth_date, on=on)
     if weeks is None:
         return ""
     return f"尚未出生，怀孕约{weeks}周" if weeks else "尚未出生，刚怀孕不久"
 
 
-def stage_label(birth_date: str) -> str:
+def stage_label(birth_date: str, *, on: Optional[date] = None) -> str:
     """age_label for a child who is born, pregnancy_label for one on the way."""
-    return age_label(birth_date) or pregnancy_label(birth_date)
+    return age_label(birth_date, on=on) or pregnancy_label(birth_date, on=on)
 
 
-def safe_child_recommendation_context(children: list[dict]) -> dict[str, str]:
+def safe_child_recommendation_context(children: list[dict], *, on: Optional[date] = None) -> dict[str, str]:
     """Return age-only family context plus an opaque profile version.
 
     Exact birthdays and child names stay inside NURI.  External content
@@ -287,7 +287,7 @@ def safe_child_recommendation_context(children: list[dict]) -> dict[str, str]:
     fingerprint_rows: list[str] = []
     for child in children:
         birth_date = str(child.get("birth_date") or "")[:10]
-        age = stage_label(birth_date)
+        age = stage_label(birth_date, on=on)
         if age:
             ages.append(age)
         if birth_date:
@@ -350,7 +350,7 @@ async def attach_child_recommendation_context(uid: str, context: dict) -> dict:
     return context
 
 
-def profile_ctx(row: dict, children: Optional[list] = None) -> str:
+def profile_ctx(row: dict, children: Optional[list] = None, *, on: Optional[date] = None) -> str:
     """Turn the onboarding answers into a prompt block, so NURI knows who it's
     talking to from the first reply instead of only picking this up once enough
     chat history has accumulated.
@@ -394,8 +394,8 @@ def profile_ctx(row: dict, children: Optional[list] = None) -> str:
         # again.  Only render dates that also pass the age validator: malformed
         # or future legacy rows must not become authoritative prompt facts.
         birth_date = str(child.get("birth_date") or "")[:10]
-        age = age_label(birth_date)
-        expecting = "" if age else pregnancy_label(birth_date)
+        age = age_label(birth_date, on=on)
+        expecting = "" if age else pregnancy_label(birth_date, on=on)
         if age:
             has_confirmed_child_fact = True
             desc.append(f"已确认出生日期：{birth_date}")
@@ -592,6 +592,9 @@ def extract_memories_sync(
         "- topic：4-8 字的短标题，同一件事每次都要用同样的写法，这是去重的依据"
         "（例如固定写「托婴适应」，不要一次写「托婴」一次写「上托婴中心的适应」）\n"
         "- note：一句话说清楚要问什么，要带上具体背景，让之后问起来不像罐头问候\n"
+        "- child_evidence：仅当家长最后一句原话同时包含孩子姓名和这件事时，"
+        "摘录那一小段原话；关于家长本人或对象不明时留空。不要从 NURI 的回复推断对象。\n"
+        "- scope：此事明确针对孩子填 child，针对家长或全家填 family；对象不明填 unknown。\n"
         "- due_date：家长明确讲了日期就填 YYYY-MM-DD，没讲就填空字符串。"
         "一段话里出现好几个日期时，填最值得回头关心的那个未来日期"
         "（例如同时提到「7/30 签约」和「9/1 开始托婴」，要问的是入托适应，就填 9/1）\n"
@@ -657,8 +660,10 @@ def extract_memories_sync(
                                         # "" when the parent named no date; the
                                         # topic then decides the interval.
                                         "due_date": {"type": "string"},
+                                        "child_evidence": {"type": "string"},
+                                        "scope": {"type": "string", "enum": ["child", "family", "unknown"]},
                                     },
-                                    "required": ["topic", "note", "due_date"],
+                                    "required": ["topic", "note", "due_date", "child_evidence", "scope"],
                                     "additionalProperties": False,
                                 },
                             },
@@ -856,23 +861,29 @@ def follow_up_due_at(
 async def upsert_follow_ups(
     items: list[dict], *, user_id: str, source_id: Optional[str],
     temporal_context: Optional[temporal.TemporalContext] = None,
+    children: Optional[list[dict]] = None,
 ) -> None:
-    """One open follow-up per topic. A parent who mentions 托嬰 across four turns
-    should be asked once, not four times — the partial unique index enforces it,
-    and this refreshes the existing row rather than failing on the conflict."""
+    """One open follow-up per child and topic, matching the existing index."""
     sb = runtime.get_supabase()
     if not sb or not items:
         return
     now_iso = now()
+    valid_child_ids = {str(c.get("id")) for c in (children or []) if c.get("id")}
     for item in items[:3]:
         topic = (item.get("topic") or "").strip()
         if not topic:
             continue
+        child_id = item.get("child_id") or None
+        if child_id and children is not None and str(child_id) not in valid_child_ids:
+            continue
         due_at, due_source = follow_up_due_at(item, temporal_context)
         try:
+            def _open_query():
+                query = (sb.table("follow_ups").select("id,due_source")
+                         .eq("user_id", user_id).eq("topic", topic).eq("status", "pending"))
+                return query.eq("child_id", child_id) if child_id else query.is_("child_id", "null")
             existing = await anyio.to_thread.run_sync(
-                lambda: sb.table("follow_ups").select("id,due_source")
-                .eq("user_id", user_id).eq("topic", topic).eq("status", "pending").execute()
+                lambda: _open_query().execute()
             )
             if existing.data:
                 row_id = existing.data[0]["id"]
@@ -884,11 +895,12 @@ async def upsert_follow_ups(
                 if not (existing.data[0].get("due_source") == "stated" and due_source == "inferred"):
                     patch.update({"due_at": due_at, "due_source": due_source})
                 await anyio.to_thread.run_sync(
-                    lambda: sb.table("follow_ups").update(patch).eq("id", row_id).execute()
+                    lambda: sb.table("follow_ups").update(patch)
+                    .eq("id", row_id).eq("user_id", user_id).eq("status", "pending").execute()
                 )
             else:
                 row = {
-                    "id": str(uuid.uuid4()), "user_id": user_id, "child_id": None,
+                    "id": str(uuid.uuid4()), "user_id": user_id, "child_id": child_id,
                     "topic": topic, "note": (item.get("note") or "").strip(),
                     "due_at": due_at, "due_source": due_source,
                     "source_message_id": source_id, "status": "pending",
@@ -901,7 +913,137 @@ async def upsert_follow_ups(
             print(f"[warn] upsert_follow_ups topic={topic}: {e}")
 
 
-async def get_follow_up_context(user_id: Optional[str], limit: int = 3) -> str:
+_RESOLVED_RE = re.compile(
+    r"好了|解决了|结束了|恢复了|已(?:经)?(?:解决|结束|恢复正常|没事|完全康复)|"
+    r"(?:不用|不必|不要)(?:再)?(?:跟进|提醒|回访|问)|"
+    r"\b(resolved|is fine now|stop reminding|no longer an issue)\b", re.I,
+)
+_UNSURE = re.compile(
+    r"还没|并没|没有|不是|未能|尚未|并未|不算|如果|假如|会不会|是否|怎么|希望|等到|[吗么嗎?？]|"
+    r"\b(not|never|if|isn['’]t|hasn['’]t|maybe)\b", re.I,
+)
+
+
+def _resolved_clauses(text: str):
+    for clause in re.split(r"[，,。！!；;\n]|但是|不过|可是|然而|但|\bbut\b", str(text or ""), flags=re.I):
+        if _RESOLVED_RE.search(clause) and not _UNSURE.search(clause):
+            yield clause
+
+
+def resolved_topic(text: str, topic: str) -> bool:
+    # “睡眠好了，但吃饭还没好” should not close the food reminder.
+    return bool(topic) and any(topic in clause for clause in _resolved_clauses(text))
+
+
+def is_explicit_resolution(text: str) -> bool:
+    return any(_resolved_clauses(text))
+
+
+async def close_resolved_follow_ups(user_id: str, parent_text: str, children: list[dict]) -> int:
+    """Close only a named, explicitly resolved topic for the right child.
+
+    Ambiguous pronouns or a generic "better" do not authorize retiring a
+    sibling's reminder. This intentionally leaves uncertain cases pending.
+    """
+    if not user_id or not is_explicit_resolution(parent_text):
+        return 0
+    sb = runtime.get_supabase()
+    if not sb:
+        return 0
+    names = child_mentions(parent_text, children)
+    target_id = str(names[0].get("id") or "") if len(names) == 1 else ""
+    if len(names) > 1:
+        return 0
+    if not target_id and len(children) == 1:
+        target_id = str(children[0].get("id") or "")
+    try:
+        res = await anyio.to_thread.run_sync(
+            lambda: sb.table("follow_ups").select("id,child_id,topic")
+            .eq("user_id", user_id).eq("status", "pending").execute()
+        )
+        closed = 0
+        for row in res.data or []:
+            topic = str(row.get("topic") or "").strip()
+            bound = str(row.get("child_id") or "")
+            if not resolved_topic(parent_text, topic):
+                continue
+            if bound and bound != target_id:
+                continue
+            if not bound and len(children) > 1:
+                # A legacy unbound row might concern the other child.
+                continue
+            await anyio.to_thread.run_sync(
+                lambda row_id=row["id"]: sb.table("follow_ups")
+                .update({"status": "done", "updated_at": now()})
+                .eq("id", row_id).eq("user_id", user_id)
+                .eq("status", "pending").execute()
+            )
+            closed += 1
+        return closed
+    except Exception as e:
+        print(f"[warn] close_resolved_follow_ups: {e}")
+        return 0
+
+
+async def follow_up_still_pending(user_id: str, item: dict) -> bool:
+    """Recheck a composed check-in immediately before delivery.
+
+    A false or uncertain read must suppress sending. The caller still owns the
+    send and should call this after composition, just before its side effect.
+    """
+    if not user_id or not item.get("id"):
+        return False
+    sb = runtime.get_supabase()
+    if not sb:
+        return False
+    try:
+        res = await anyio.to_thread.run_sync(
+            lambda: sb.table("follow_ups").select("id,child_id,topic,due_at,status,created_at")
+            .eq("id", item["id"]).eq("user_id", user_id)
+            .eq("status", "pending").maybe_single().execute()
+        )
+        row = res.data or {}
+        if not row or str(row.get("child_id") or "") != str(item.get("child_id") or ""):
+            return False
+        if str(row.get("topic") or "") != str(item.get("topic") or ""):
+            return False
+        due = datetime.fromisoformat(str(row.get("due_at") or "").replace("Z", "+00:00"))
+        if due > datetime.now(timezone.utc):
+            return False
+        # A background extraction may still be running after the parent says a
+        # matter is settled. Check the last user turns as well as the row.
+        created_at = row.get("created_at")
+        if not created_at:
+            return False
+        sessions = await anyio.to_thread.run_sync(
+            lambda: sb.table("chat_sessions").select("id")
+            .eq("user_id", user_id).order("created_at", desc=True).limit(2).execute()
+        )
+        children = await load_children(user_id)
+        for session in sessions.data or []:
+            messages = await anyio.to_thread.run_sync(
+                lambda sid=session["id"]: sb.table("chat_messages").select("text")
+                .eq("session_id", sid).eq("role", "user")
+                .gt("created_at", created_at)
+                .order("created_at", desc=True).limit(20).execute()
+            )
+            for message in messages.data or []:
+                text = str(message.get("text") or "")
+                if not resolved_topic(text, str(row.get("topic") or "")):
+                    continue
+                named = child_mentions(text, children)
+                bound = str(row.get("child_id") or "")
+                if not bound or len(named) != 1 or str(named[0].get("id") or "") == bound:
+                    return False
+        return True
+    except Exception as e:
+        print(f"[warn] follow_up_still_pending: {e}")
+        return False
+
+
+async def get_follow_up_context(
+    user_id: Optional[str], limit: int = 3, *, target_child_id: Optional[str] = None,
+) -> str:
     """Open follow-ups that have come due, for the reply prompt.
 
     This is the quieter of the two channels. The scheduled check-in is what
@@ -915,11 +1057,14 @@ async def get_follow_up_context(user_id: Optional[str], limit: int = 3) -> str:
     if not sb:
         return ""
     try:
-        res = await anyio.to_thread.run_sync(
-            lambda: sb.table("follow_ups").select("topic,note,due_at")
-            .eq("user_id", user_id).eq("status", "pending")
-            .lte("due_at", now()).order("due_at").limit(limit).execute()
-        )
+        def _read():
+            q = (sb.table("follow_ups").select("child_id,topic,note,due_at")
+                 .eq("user_id", user_id).eq("status", "pending")
+                 .lte("due_at", now()))
+            if target_child_id:
+                q = q.eq("child_id", target_child_id)
+            return q.order("due_at").limit(limit).execute()
+        res = await anyio.to_thread.run_sync(_read)
         rows = res.data or []
     except Exception as e:
         print(f"[warn] get_follow_up_context: {e}")
@@ -953,7 +1098,7 @@ async def take_due_follow_up(user_id: str) -> Optional[dict]:
             .eq("user_id", user_id).eq("status", "pending").lt("due_at", cutoff).execute()
         )
         res = await anyio.to_thread.run_sync(
-            lambda: sb.table("follow_ups").select("id,topic,note,due_at")
+            lambda: sb.table("follow_ups").select("id,child_id,topic,note,due_at")
             .eq("user_id", user_id).eq("status", "pending")
             .lte("due_at", now()).order("due_at").limit(1).execute()
         )
@@ -964,7 +1109,7 @@ async def take_due_follow_up(user_id: str) -> Optional[dict]:
         return None
 
 
-async def mark_follow_up_asked(follow_up_id: str) -> None:
+async def mark_follow_up_asked(follow_up_id: str, *, user_id: str) -> None:
     sb = runtime.get_supabase()
     if not sb:
         return
@@ -976,7 +1121,7 @@ async def mark_follow_up_asked(follow_up_id: str) -> None:
                 "status": "asked", "asked_at": now_iso,
                 "updated_at": now_iso,
             })
-            .eq("id", follow_up_id).execute()
+            .eq("id", follow_up_id).eq("user_id", user_id).eq("status", "pending").execute()
         )
     except Exception as e:
         print(f"[warn] mark_follow_up_asked {follow_up_id}: {e}")
@@ -990,7 +1135,7 @@ MEMORY_FETCH_LIMIT = 40
 
 async def get_memory_context(
     user_id: Optional[str], query: str = "", limit: int = MEMORY_FETCH_LIMIT,
-    *, include_standing: bool = True,
+    *, include_standing: bool = True, target_child_id: Optional[str] = None,
 ) -> str:
     """The few long-term memories that bear on this question.
 
@@ -1015,11 +1160,13 @@ async def get_memory_context(
     if not sb:
         return ""
     try:
-        res = await anyio.to_thread.run_sync(
-            lambda: sb.table("user_memories").select("category,key,value,updated_at")
-            .eq("user_id", user_id).eq("status", "active")
-            .order("updated_at", desc=True).limit(limit).execute()
-        )
+        def _read():
+            q = (sb.table("user_memories").select("category,key,value,updated_at")
+                 .eq("user_id", user_id).eq("status", "active"))
+            if target_child_id:
+                q = q.eq("child_id", target_child_id)
+            return q.order("updated_at", desc=True).limit(limit).execute()
+        res = await anyio.to_thread.run_sync(_read)
         rows = res.data or []
     except Exception as e:
         print(f"[warn] get_memory_context: {e}")
@@ -1068,6 +1215,7 @@ KNOWN_MEMORIES_FOR_EXTRACTION = 30
 
 async def load_standing_memories(
     user_id: Optional[str], children: Optional[list] = None,
+    *, target_child_id: Optional[str] = None,
 ) -> list[str]:
     """The active constraint values, newest first, each clipped.
 
@@ -1082,11 +1230,14 @@ async def load_standing_memories(
     if not sb:
         return []
     try:
-        res = await anyio.to_thread.run_sync(
-            lambda: sb.table("user_memories").select("value,updated_at")
-            .eq("user_id", user_id).eq("status", "active").eq("category", STANDING_CATEGORY)
-            .order("updated_at", desc=True).limit(STANDING_LIMIT).execute()
-        )
+        def _read():
+            q = (sb.table("user_memories").select("value,updated_at")
+                 .eq("user_id", user_id).eq("status", "active")
+                 .eq("category", STANDING_CATEGORY))
+            if target_child_id:
+                q = q.or_(f"child_id.is.null,child_id.eq.{target_child_id}")
+            return q.order("updated_at", desc=True).limit(STANDING_LIMIT).execute()
+        res = await anyio.to_thread.run_sync(_read)
         rows = res.data or []
     except Exception as e:
         print(f"[warn] load_standing_memories: {e}")
@@ -1101,20 +1252,28 @@ async def load_standing_memories(
     return out
 
 
-async def get_recalled_memory_context(user_id: Optional[str], query: str = "") -> str:
+async def get_recalled_memory_context(
+    user_id: Optional[str], query: str = "", *, target_child_id: Optional[str] = None,
+) -> str:
     """The ranked memories without the standing ones, for a pipeline that
     renders those separately (see `get_standing_context`)."""
-    return await get_memory_context(user_id, query, include_standing=False)
+    return await get_memory_context(
+        user_id, query, include_standing=False, target_child_id=target_child_id,
+    )
 
 
 def render_standing(values: list[str]) -> str:
     return "\n".join(f"- {v}" for v in values if v)
 
 
-async def get_standing_context(user_id: Optional[str]) -> str:
+async def get_standing_context(
+    user_id: Optional[str], *, target_child_id: Optional[str] = None,
+) -> str:
     """The standing memories as a prompt block. Rendered newest first so a
     fact that changed reads in its current form at the top."""
-    return render_standing(await load_standing_memories(user_id))
+    return render_standing(await load_standing_memories(
+        user_id, target_child_id=target_child_id,
+    ))
 
 
 async def load_known_memories(user_id: Optional[str]) -> list[dict]:

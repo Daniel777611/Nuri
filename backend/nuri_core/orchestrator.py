@@ -35,6 +35,7 @@ from typing import Any, Optional, Sequence
 
 from backend.nuri_core import (
     context_budget,
+    brain_v2,
     dialogue,
     family,
     family_store,
@@ -55,12 +56,13 @@ from backend.nuri_core.provenance import TurnTrace
 
 #: Bumped whenever a change would move replies. Stored on every trace so a
 #: regression can be attributed to a version rather than to a date range.
-PIPELINE_VERSION = "four-model-v1"
+PIPELINE_VERSION = "brain-v2-alpha-p0"
 
 
 async def run_turn_context(
     *,
     history: Sequence[dict],
+    identity_history: Optional[Sequence[dict]] = None,
     user_text: str,
     uid: Optional[str],
     context_hints: dict,
@@ -78,7 +80,17 @@ async def run_turn_context(
 
     # ── wave 0 ────────────────────────────────────────────────────────────
     with trace.stage("family_core"):
-        core = family.core(context_hints, ports, uid)
+        children = list((context_hints or {}).get("children") or [])
+        grounding = brain_v2.ground_turn(
+            identity_history if identity_history is not None else history,
+            user_text, children,
+        )
+        # Scope the profile *before* computing constraints, age and cache key.
+        # Changing only the age leaves the sibling's allergies in the prompt.
+        scoped = [grounding.child] if grounding.child else []
+        core = family.core({**(context_hints or {}), "children": scoped}, ports, uid)
+        target_id = str((grounding.child or {}).get("id") or "")
+        skip_recall = grounding.ambiguous or (len(children) > 1 and not target_id)
     with trace.stage("safety"):
         verdict = safety.assess(
             user_text, family=core, is_urgent=ports.is_urgent,
@@ -98,13 +110,16 @@ async def run_turn_context(
 
     # ── wave 1 ────────────────────────────────────────────────────────────
     results = await asyncio.gather(
-        _stage(trace, "family_enrich", family.enrich(core, ports), core),
+        _stage(trace, "family_enrich", (
+            asyncio.sleep(0, result=core) if skip_recall else
+            family.enrich(core, ports, target_child_id=target_id if len(children) > 1 else None)
+        ), core),
         _stage(trace, "outcome", outcome.policy(uid, ports), LearnedPolicy()),
         _stage(trace, "directives", dialogue.load_directives(ports), []),
         _stage(trace, "card", _card(source_card_id, ports), ""),
         # In wave 1 with the rest: a single indexed read, and the reply must
         # never wait on it serially.
-        _stage(trace, "state", _state(session_id, ports), ""),
+        _stage(trace, "state", _state("" if len(children) > 1 or grounding.ambiguous else session_id, ports), ""),
         _stage(
             trace, "knowledge",
             knowledge.decide(
@@ -147,6 +162,11 @@ async def run_turn_context(
             history_window=history_window,
             turn_count=sum(
                 1 for m in history if (m or {}).get("role") == "user"
+            ),
+            turn_instruction=grounding.instruction(),
+            suppress_proactive=(
+                grounding.ambiguous or grounding.corrected or grounding.direct_task
+                or family_store.is_explicit_resolution(user_text)
             ),
         )
     trace.directive_ids = [d.id for d in plan.directives]

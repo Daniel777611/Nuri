@@ -11,8 +11,8 @@ def test_push_branch_atomic_card_visibility_and_erasure():
     pgserver = pytest.importorskip("pgserver")
     psycopg = pytest.importorskip("psycopg")
     migration = (Path(__file__).resolve().parents[2] / "supabase/migrations/"
-                 "20261213054927_alpha_push_chat_branches.sql").read_text()
-    with tempfile.TemporaryDirectory(dir="/tmp") as local:
+                 "20261213054927_alpha_push_chat_branches.sql").read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory() as local:
         with pgserver.get_server(Path(local) / "db", cleanup_mode="delete") as db:
             with psycopg.connect(db.get_uri(), autocommit=True) as conn:
                 sql = conn.execute

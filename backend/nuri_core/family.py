@@ -29,7 +29,7 @@ from typing import Optional
 
 import anyio
 
-from backend.nuri_core import family_store, temporal
+from backend.nuri_core import brain_v2, family_store, temporal
 from backend.nuri_core.contracts import FamilyState
 from backend.nuri_core.ports import CorePorts
 
@@ -40,17 +40,19 @@ from backend.nuri_core.ports import CorePorts
 #: bounds the unknown ones.
 DEFAULT_TTL_S = 60.0
 
-#: (fingerprint, state, expires_at) keyed by uid. Per-process, which on
+#: (fingerprint, state, expires_at) keyed by (uid, child scope). Per-process, which on
 #: serverless means per warm instance — a cache miss costs exactly what the old
 #: pipeline paid every time, so a cold start is never worse than the baseline.
-_cache: dict[str, tuple[str, FamilyState, float]] = {}
+_cache: dict[tuple[str, str], tuple[str, FamilyState, float]] = {}
 
 
 def invalidate(uid: Optional[str]) -> None:
     """Drop a family's cached state. Called after anything writes to
     user_memories, follow_ups, children or the profile row."""
     if uid:
-        _cache.pop(uid, None)
+        for key in list(_cache):
+            if key[0] == uid:
+                _cache.pop(key, None)
 
 
 def clear_cache() -> None:
@@ -149,6 +151,7 @@ def core(context_hints: dict, ports: CorePorts, uid: Optional[str] = None) -> Fa
 
 async def enrich(
     state: FamilyState, ports: CorePorts, *, ttl_s: float = DEFAULT_TTL_S,
+    target_child_id: Optional[str] = None,
 ) -> FamilyState:
     """The expensive half: long-term memories and due follow-ups.
 
@@ -160,7 +163,8 @@ async def enrich(
     if not uid:
         return state
 
-    cached = _cache.get(uid)
+    cache_key = (uid, target_child_id or "")
+    cached = _cache.get(cache_key)
     if cached and cached[0] == state.fingerprint and cached[2] > time.monotonic():
         hit = cached[1]
         # Re-keyed onto this turn's core rather than returned as-is: the cached
@@ -175,10 +179,11 @@ async def enrich(
             cache_hit=True,
         )
 
+    scope = {"target_child_id": target_child_id} if target_child_id else {}
     standing_block, memory_block, follow_up_block = await asyncio.gather(
-        ports.standing_context(uid),
-        ports.memory_context(uid),
-        ports.follow_up_context(uid),
+        ports.standing_context(uid, **scope),
+        ports.memory_context(uid, **scope),
+        ports.follow_up_context(uid, **scope),
     )
     standing_block = family_store.reconcile_context_with_child_profile(
         standing_block, list(state.child_profiles),
@@ -197,7 +202,7 @@ async def enrich(
         enriched=True,
         cache_hit=False,
     )
-    _cache[uid] = (state.fingerprint, enriched, time.monotonic() + ttl_s)
+    _cache[cache_key] = (state.fingerprint, enriched, time.monotonic() + ttl_s)
     return enriched
 
 
@@ -207,6 +212,9 @@ def _memory_child_id(item: dict, parent_text: str, children: list[dict]) -> Opti
         return None
     mentioned = family_store.child_mentions(quote, children)
     if len(mentioned) != 1 or not mentioned[0].get("id"):
+        return None
+    target = brain_v2.ground_turn([], parent_text, children)
+    if target.corrected and target.child != mentioned[0]:
         return None
     name = str(mentioned[0].get("nickname") or "")
     if sum(char.isalnum() for char in quote) < sum(char.isalnum() for char in name) + 2:
@@ -218,6 +226,8 @@ def _scoped_retirements(
     requested: list[dict], known: list[dict], parent_text: str, children: list[dict],
 ) -> list[dict]:
     targets = family_store.child_mentions(parent_text, children)
+    if targets and brain_v2.ground_turn([], parent_text, children).ambiguous:
+        return []
     child_id = str(targets[0].get("id") or "") if len(targets) == 1 else ""
     out = []
     for item in requested:
@@ -251,6 +261,18 @@ async def extract_and_upsert_memories(
     invalidation in the same function as the write is the only arrangement
     where that cannot be forgotten.
     """
+    parent_text = next(
+        (str(m.get("text") or "") for m in reversed(history)
+         if m.get("role") == "user" and str(m.get("text") or "").strip()),
+        "",
+    )
+    if family_store.is_explicit_resolution(parent_text):
+        try:
+            children = await family_store.load_children(user_id)
+            if await family_store.close_resolved_follow_ups(user_id, parent_text, children):
+                invalidate(user_id)
+        except Exception as e:
+            print(f"[warn] family: resolve_follow_ups: {e}")
     if not family_store.worth_extracting(history):
         return
     try:
@@ -263,13 +285,8 @@ async def extract_and_upsert_memories(
         )
         memories = extracted if isinstance(extracted, list) else extracted.get("memories", [])
         retire = extracted.get("retire", []) if isinstance(extracted, dict) else []
+        children = await family_store.load_children(user_id) if (memories or retire or isinstance(extracted, dict)) else []
         if memories or retire:
-            children = await family_store.load_children(user_id)
-            parent_text = next(
-                (str(m.get("text") or "") for m in reversed(history)
-                 if m.get("role") == "user" and str(m.get("text") or "").strip()),
-                "",
-            )
             # Before the upsert: a retired key written again in the same
             # extraction comes back active with its new value.
             await family_store.retire_memories(
@@ -278,6 +295,9 @@ async def extract_and_upsert_memories(
             grouped: dict[Optional[str], list[dict]] = {}
             for item in memories:
                 child_id = _memory_child_id(item, parent_text, children)
+                # Never turn a rejected quote into an unscoped household fact.
+                if not child_id and item.get("child_evidence"):
+                    continue
                 grouped.setdefault(child_id, []).append(
                     {k: v for k, v in item.items() if k != "child_evidence"}
                 )
@@ -287,9 +307,23 @@ async def extract_and_upsert_memories(
                     source_type=source_type, source_id=source_id,
                 )
         if isinstance(extracted, dict):
+            follow_ups = []
+            grounded = brain_v2.ground_turn(history, parent_text, children)
+            for item in extracted.get("follow_ups", []):
+                if family_store.resolved_topic(parent_text, str(item.get("topic") or "")):
+                    continue
+                child_id = _memory_child_id(item, parent_text, children)
+                if item.get("child_evidence") and not child_id:
+                    continue
+                if not child_id and item.get("scope") == "child" and grounded.child and not grounded.ambiguous:
+                    child_id = grounded.child.get("id")
+                if not child_id and (item.get("scope") in {"child", "unknown"}
+                                     or (len(children) > 1 and item.get("scope") != "family")):
+                    continue
+                follow_ups.append({**{k: v for k, v in item.items() if k not in ("child_evidence", "scope")}, "child_id": child_id})
             await family_store.upsert_follow_ups(
-                extracted.get("follow_ups", []), user_id=user_id,
-                source_id=source_id, temporal_context=temporal_context,
+                follow_ups, user_id=user_id, source_id=source_id,
+                temporal_context=temporal_context, children=children,
             )
         invalidate(user_id)
     except Exception as e:

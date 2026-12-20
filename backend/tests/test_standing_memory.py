@@ -265,7 +265,8 @@ def test_child_memory_write_requires_parent_evidence_and_never_retires_the_sibli
     assert captured["retire"] == [{"category": "child_state", "key": key, "child_id": "older"}]
     assert captured["older"][0]["key"] == key
     assert "younger" not in captured
-    assert all("child_evidence" not in row for row in captured["older"] + captured[None])
+    assert None not in captured  # Never put an unsupported quote in shared family memory.
+    assert all("child_evidence" not in row for row in captured["older"])
 
 
 def test_restating_a_retired_memory_reactivates_it_with_the_new_value(monkeypatch):

@@ -35,6 +35,7 @@ Table of contents (search for the "── name ──" marker to jump to a secti
 import asyncio, hmac, io, json, logging, os, secrets, time, uuid, hashlib, random, re
 from base64 import b64encode, urlsafe_b64decode, urlsafe_b64encode
 from contextlib import asynccontextmanager
+from dataclasses import replace as replace_dataclass
 from datetime import datetime, timezone, timedelta, date, time as dt_time
 from ipaddress import ip_address
 from typing import List, Literal, NamedTuple, Optional, Sequence, get_args
@@ -51,6 +52,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
+from backend import family_plans
 from backend.nuri_core import CorePorts, PIPELINE_VERSION, TurnBundle, run_turn_context
 from backend.nuri_core import dialogue as core_dialogue
 from backend.nuri_core import family as core_family
@@ -367,7 +369,7 @@ async def _validation_error(_request: Request, exc: RequestValidationError):
     errors = exc.errors()
     path = _request.url.path
     if (path in ("/api/auth/account", _PUSH_NARRATION_PATH)
-            or path.startswith(("/api/auth/apple", "/api/chat/push-branches")) or _CHAT_TURN_PATH.fullmatch(path)):
+            or path.startswith(("/api/auth/apple", "/api/chat/push-branches", "/api/family-plans")) or _CHAT_TURN_PATH.fullmatch(path)):
         # Pydantic includes rejected values by default, including passwords and
         # private chat content.
         errors = [{key: value for key, value in error.items() if key not in {"input", "ctx"}}
@@ -426,7 +428,7 @@ async def _protect_personalized_feed_cache(request: Request, call_next):
     ) or bool(
         re.search(r"/feed/[^/]+/(?:detail|research)$", path)
     )
-    is_private_chat = path.startswith("/api/chat/")
+    is_private_chat = path.startswith(("/api/chat/", "/api/family-plans"))
     if is_private_feed or is_private_chat or is_narration or path == _VOICE_PREVIEW_PATH:
         response.headers["Cache-Control"] = "private, no-store"
         response.headers["Vary"] = "Authorization"
@@ -5560,7 +5562,7 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
             if not _is_pending_generation_claim(message):
                 await _repair_script_step_from_message(session, message, sb)
 
-        profile, children = await core_family_store.load_profile(owner_uid)
+        profile, children = await core_family_store.load_profile(owner_uid, include_child_ids=True)
         context_hints = dict(profile)
         if children:
             context_hints["children"] = children
@@ -5832,6 +5834,7 @@ async def _route_and_search(
     routing_history = core_family_store.redact_child_profile_history(
         core_temporal.annotate_history(turn.msgs, turn.temporal),
         sensitive_children,
+        on=turn.temporal.user_local.date(),
     )
     route = await route_turn(
         routing_history,
@@ -5931,6 +5934,7 @@ async def _reply_context_four_model(
     routing_history = core_family_store.redact_child_profile_history(
         core_temporal.annotate_history(turn.msgs, turn.temporal),
         sensitive_children,
+        on=turn.temporal.user_local.date(),
     )
 
     async def _privacy_safe_route_turn(history, **kwargs):
@@ -5940,15 +5944,23 @@ async def _reply_context_four_model(
             **kwargs,
         )
 
+    local_day = turn.temporal.user_local.date()
+    turn_ports = replace_dataclass(
+        _core_ports(),
+        age_label=lambda birth: core_family_store.stage_label(birth, on=local_day),
+        age_months=lambda birth: core_family_store.age_in_months(birth, on=local_day),
+        profile_ctx=lambda profile, children: core_family_store.profile_ctx(profile, children, on=local_day),
+    )
     bundle: TurnBundle = await run_turn_context(
         # The router/knowledge branch must see the same trusted timeline as
         # the final reply model, with exact saved child identifiers removed.
         # The stored transcript and the dialogue-model history remain untouched.
         history=routing_history,
+        identity_history=turn.msgs,
         user_text=body.text or "",
         uid=turn.owner_uid,
         context_hints=turn.context_hints,
-        ports=_core_ports(),
+        ports=turn_ports,
         route_turn=_privacy_safe_route_turn,
         source_card_id=_active_card_id(turn),
         session_id=turn.session.get("id") or "",
@@ -5998,12 +6010,13 @@ async def _reply_context(
         return await _reply_context_four_model(turn, body, metrics)
     started = time.perf_counter()
     children = list(turn.context_hints.get("children") or [])
-    profile_ctx = core_family_store.profile_ctx(turn.context_hints, children)
+    local_day = turn.temporal.user_local.date()
+    profile_ctx = core_family_store.profile_ctx(turn.context_hints, children, on=local_day)
     # The dialogue model may use confirmed names and birthdays.  The routing
     # model only needs developmental stage, and must never receive those
     # identifiers even when the linear fallback pipeline is enabled.
     child_search_ctx = core_family_store.safe_child_recommendation_context(
-        children
+        children, on=local_day
     ).get("child_age_context", "")
     user_text = body.text or ""
     gen_cards, memory_ctx, follow_ctx, style_ctx, internal_ctx, state, routed = await asyncio.gather(
@@ -6901,6 +6914,7 @@ _PRIVACY_WIPE_USER_TABLES = (
     # normalized inputs linked to that conversation, including chat photos.
     "chat_sessions",
     # Inputs can also come from uploads without a session.
+    "alpha_family_plan_versions",
     "normalized_inputs",
     "user_memories",
     "follow_ups",
@@ -8058,6 +8072,9 @@ async def discover_nearby_events(body: alpha_nearby_events.NearbyEventsRequest, 
 
 
 app.include_router(api)
+app.include_router(family_plans.build_router(
+    _req_uid, _require_chat_storage, _load_owned_session, _load_finished_ai_reply,
+))
 app.include_router(community.build_router(_req_uid))
 app.include_router(alpha_realtime.build_router(_req_uid, load_owned_session=_load_owned_session))
 
@@ -9220,6 +9237,21 @@ async def admin_set_daily_push(body: DailyPushToggle, _: None = Depends(_require
     )
     return {"enabled": body.enabled}
 
+async def _daily_contact_allowed(sb, uid: str, email: str) -> bool:
+    """Consent can change while the draft is being composed. Fail closed."""
+    settings = await stores.get_privacy(uid, fail_closed=True)
+    if settings.get(stores.PRIVACY_STORAGE_UNAVAILABLE) or settings.get("daily_push") is not True:
+        return False
+    try:
+        row = await anyio.to_thread.run_sync(
+            lambda: sb.table("users").select("id,email,daily_push").eq("id", uid).limit(1).execute()
+        )
+        account = (row.data or [None])[0]
+        return bool(account and account["email"] == email and account.get("daily_push") is True)
+    except Exception:
+        return False
+
+
 @app.post("/admin/daily-push/trigger")
 async def admin_trigger_daily_push(_: None = Depends(_require_admin)):
     if not runtime.DAILY_PUSH_ENABLED:
@@ -9239,11 +9271,9 @@ async def admin_trigger_daily_push(_: None = Depends(_require_admin)):
         # daily_push is the parent's own setting on the profile screen. It was
         # never consulted here, so anyone who turned "接收每日推送提醒" off kept
         # receiving mail — and unprompted check-ins make that worse, not better.
-        # `neq false` rather than `eq true` so rows predating
-        # privacy_settings_migration.sql (null) keep their previous behaviour
-        # instead of everyone silently going quiet on deploy.
+        # Missing or ambiguous opt-in must not start proactive work.
         lambda: sb.table("users").select("id,email,nickname,top_concerns")
-        .neq("daily_push", False).execute()
+        .eq("daily_push", True).execute()
     )
     users = users_res.data or []
     if not users:
@@ -9259,6 +9289,8 @@ async def admin_trigger_daily_push(_: None = Depends(_require_admin)):
     for user in users:
         uid = user["id"]
         try:
+            if not user.get("email") or not await _daily_contact_allowed(sb, uid, user["email"]):
+                continue
             if user["email"].endswith("@privaterelay.appleid.com"):
                 current = await _user_by_email(sb, user["email"])
                 if not current or current.get("apple_relay_disabled"):
@@ -9273,15 +9305,19 @@ async def admin_trigger_daily_push(_: None = Depends(_require_admin)):
                 nickname = user.get("nickname") or "家长"
                 text = await core_dialogue_reply.compose_follow_up_message(nickname, follow_up)
                 if text:
+                    if not await _daily_contact_allowed(sb, uid, user["email"]):
+                        continue
+                    if not await core_family_store.follow_up_still_pending(uid, follow_up):
+                        continue
                     await anyio.to_thread.run_sync(
                         lambda _to=user["email"], _b=text:
-                        _send_email_smtp(_to, f"NURI 想问问你 | {follow_up['topic']}", _b)
+                        _send_email_smtp(_to, "NURI 想问问你", _b)
                     )
-                    await core_family_store.mark_follow_up_asked(follow_up["id"])
+                    await core_family_store.mark_follow_up_asked(follow_up["id"], user_id=uid)
                     sent += 1
                     continue
-                # Composing failed: leave it pending for tomorrow and fall
-                # through to the card rather than sending nothing at all.
+                # Do not replace a failed or withdrawn follow-up with an unrelated email.
+                continue
 
             # 1. Collect recent user messages from the last 5 sessions
             sessions_res = await anyio.to_thread.run_sync(
@@ -9347,6 +9383,8 @@ async def admin_trigger_daily_push(_: None = Depends(_require_admin)):
                 raise ValueError("AI 卡片生成失败")
             card = cards[0]
 
+            if not await _daily_contact_allowed(sb, uid, user["email"]):
+                continue
             # 4. Persist card so /detail/:id works
             await stores.save_gen_cards([card])
 

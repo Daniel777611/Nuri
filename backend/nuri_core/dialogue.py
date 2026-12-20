@@ -291,6 +291,8 @@ def plan(
     state_block: str = "",
     history_window: int = context_budget.RECENT_MESSAGES,
     turn_count: int = 0,
+    turn_instruction: str = "",
+    suppress_proactive: bool = False,
 ) -> DialoguePlan:
     """Assemble the turn. Pure — every input is already resolved.
 
@@ -349,7 +351,7 @@ def plan(
     # A due follow-up is a nicety. Raising 副食品 in the middle of a medical
     # question reads as not having listened, so the proactive channel closes
     # as soon as the turn carries any risk at all.
-    proactive = family.follow_up_block if verdict.tier == "none" else ""
+    proactive = family.follow_up_block if verdict.tier == "none" and not suppress_proactive else ""
 
     memory = family.memory_block
     if proactive:
@@ -371,6 +373,7 @@ def plan(
         # inside the cached prefix with the profile.
         (HEADINGS["standing"], family.standing_block),
         (HEADINGS["state"], state_block),
+        ("本轮对象与任务（家长当前说法优先于旧记忆）：", turn_instruction),
         (HEADINGS["memory"], memory),
         (HEADINGS["card"], card_block),
         (HEADINGS["conditional"], _render(conditional)),

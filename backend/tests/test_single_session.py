@@ -522,7 +522,8 @@ def test_ai_message_write_failure_is_not_reported_as_saved(monkeypatch, no_model
 
 
 def _install_turn_dependencies(monkeypatch, normalized_calls):
-    async def load_profile(_uid):
+    async def load_profile(_uid, *, include_child_ids):
+        assert include_child_ids
         return {}, []
 
     async def save_normalized_input(**kwargs):
