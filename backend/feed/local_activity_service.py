@@ -295,6 +295,19 @@ def _result(items: list[dict]) -> dict:
 
 async def recommendations(sb: Any, uid: str, *, locale: str, now: datetime,
                           day: date, area: dict | None = None) -> dict:
+    from backend.feed import push_policy
+
+    result = await _recommendations(sb, uid, locale=locale, now=now, day=day, area=area)
+    if result["state"] != "ready" or not push_policy.enabled():
+        return result
+    try:
+        return _result(await push_policy.activities_for(sb, uid, result["items"], day, now))
+    except Exception:
+        return _state("unavailable")
+
+
+async def _recommendations(sb: Any, uid: str, *, locale: str, now: datetime,
+                           day: date, area: dict | None = None) -> dict:
     from backend.feed.local_activities import LocalActivitiesUnavailable, _VERIFICATION_LIMIT, discover_local_activities
 
     if not enabled():

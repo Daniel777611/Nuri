@@ -32,7 +32,7 @@ import re
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional, Sequence
 from urllib.parse import parse_qs, unquote, urlparse
@@ -41,7 +41,7 @@ from zoneinfo import ZoneInfo
 import anyio
 
 from backend import llm_usage, locales, runtime, topic_keywords
-from backend.feed import family_queries, search_budget, search_pool
+from backend.feed import family_queries, push_policy, search_budget, search_pool
 from backend.feed import standing as standing_guard
 from backend.feed.post_media import social_image_url, source_image_urls
 from backend.nuri_core import critical_periods, family_store
@@ -372,6 +372,12 @@ class Plan:
     age_months: Optional[int] = None
     shared_search: bool = False  # only curated queries may enter the shared pool
     reason: str = ""             # categorical, used only in this account's card
+    need_id: str = ""
+    blocked: frozenset = frozenset()
+    style: str = ""
+    decision: dict = field(default_factory=dict)
+    source: str = "search"
+    review: tuple = ()
 
 
 def _age_words(months: Optional[int]) -> tuple[str, str]:
@@ -725,7 +731,7 @@ def plan_for_need(cand: "family_queries.Candidate", months: Optional[int], local
     return Plan(basis="conversation" if cand.personal else "profile", concern=shown,
                 query_zh=zh, query_en=en, why=family_queries.explain(cand),
                 child_id=child_id, age_months=months, shared_search=not topic and not cand.is_interest,
-                reason=reason)
+                reason=reason, need_id=need.id)
 
 
 def family_plans(
@@ -829,6 +835,8 @@ async def plans_for_today(
 ) -> list[Plan]:
     """What today's post (and video) searches for, best first. Shared by
     daily_post and daily_video so both cards read the family the same way."""
+    if push_policy.enabled():
+        return await push_policy.plan_options(user_id, children, profile, day, now, context, locale, standing)
     personal = bool(context.get("external_research_allowed"))
     user_texts: list[str] = []
     if personal:
@@ -1649,6 +1657,12 @@ async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[
 
     pulled = bool(row and is_blocked(row.get("source_url") or (row.get("card") or {}).get("source_url") or ""))
     if row and row.get("status") == "ready" and row.get("card") and not pulled:
+        if push_policy.enabled():
+            try:
+                if not await push_policy.current(user_id, row, "daily_post", day, now):
+                    return {**base, "state": "empty", "retry_after_s": EMPTY_RETRY_S}
+            except Exception:
+                return {**base, "state": "unavailable"}
         try:
             with _log_slow_stage("display_profile"):
                 profile = await family_store.load_parent_profile(user_id)
@@ -1705,15 +1719,17 @@ async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[
         await finish(status="failed", error=f"{type(exc).__name__}: {exc}", queries={"searches": spent[0]})
         return {**base, "state": "empty", "retry_after_s": FAILED_RETRY_S}
 
-    queries = ({"zh": plan.query_zh, "en": plan.query_en, "why": plan.why, "searches": spent[0]}
+    queries = ({"zh": plan.query_zh, "en": plan.query_en, "why": plan.why, "searches": spent[0],
+                **push_policy.receipt(plan, card)}
                if plan else None)
     if not card:
         await finish(status="empty", basis=plan.basis if plan else None, queries=queries)
         return {**base, "state": "empty", "retry_after_s": EMPTY_RETRY_S}
-    # A card that could not be saved is still shown; the row stays pending and
-    # the next visit after the stale window simply builds today's card again.
+    # Alpha feedback and delivery checks both require a stored decision.
     with _log_slow_stage("save_ready"):
-        await finish(status="ready", card=card, basis=plan.basis, queries=queries)
+        saved = await finish(status="ready", card=card, basis=plan.basis, queries=queries)
+    if not saved and push_policy.enabled():
+        return {**base, "state": "unavailable"}
     row = {"id": row_id, "day": day.isoformat(), "card": card}
     with _log_slow_stage("generated_locale"):
         row = await ensure_locale(user_id, row, locale, translate=True)
@@ -1764,6 +1780,7 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
     plans = await plans_for_today(user_id, children, profile, day, now, context=context, locale=locale,
                                   standing=standing, budget_left=budget_left)
 
+    catalog = await push_policy.catalog() if plans else None
     started = time.monotonic()
     refused: Optional[Exception] = None
     for index, plan in enumerate(plans):
@@ -1771,16 +1788,21 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
         # plan is only worth starting while that wait is still reasonable.
         if index and time.monotonic() - started > GENERATION_BUDGET_S:
             break
-        if daily_summary.FORMAT == "summary":
+        if daily_summary.FORMAT == "summary" or catalog is not None:
             # Many sources, one card, shared by every family with these search
             # words (feed/daily_summary.py); same two searches when not pooled.
             try:
-                summary = await daily_summary.summary_for(plan, locale, exclude, standing, now=now)
+                if catalog is not None:
+                    summary = await daily_summary.reviewed_summary(catalog, plan, locale, exclude, standing, now)
+                else:
+                    summary = await daily_summary.summary_for(plan, locale, exclude, standing, now=now)
             except search_budget.SearchBudgetSpent as exc:
                 refused = exc
                 continue
             if summary:
-                return daily_summary.build_card(summary, plan, locale=locale), plan
+                card = daily_summary.build_card(summary, plan, locale=locale)
+                if not plan.decision or push_policy.eligible_text(plan, push_policy.card_text(card)):
+                    return card, plan
             continue
         try:
             candidates = await find_candidates(plan, locale, exclude)
@@ -1789,6 +1811,8 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
             # search them; the next plan's may be.
             refused = exc
             continue
+        if plan.decision:
+            candidates = [c for c in candidates if push_policy.eligible_text(plan, c.title + "\n" + c.text)]
         if not candidates:
             continue
         pick = await anyio.to_thread.run_sync(lambda: pick_post(
@@ -1797,7 +1821,9 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
             months=plan.age_months if plan.age_months is not None else youngest_age_months(children),
         ))
         if pick:
-            return build_card(pick, plan, locale=locale), plan
+            card = build_card(pick, plan, locale=locale)
+            if not plan.decision or push_policy.eligible_text(plan, push_policy.card_text(card)):
+                return card, plan
     if refused:
         raise refused
     return None, plans[-1] if plans else None

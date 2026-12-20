@@ -201,6 +201,96 @@ def needs_in(text: str) -> list[str]:
     return [n.id for n in NEEDS if any(t.lower() in lowered for t in n.triggers)]
 
 
+# Only an explicit preference or resolution changes push eligibility. A
+# symptom such as "睡不着" / "can't sleep" must remain a positive need signal.
+_CLAUSE = re.compile(r"[，,。.!！？?；;\n]|(?:但是|不过|然而|但|\bbut\b|\bhowever\b)", re.I)
+_GLOBAL_STOP = re.compile(
+    r"(?:不(?:要|想)(?:再)?(?:推|推荐|收到|看)(?:送)?(?:任何|所有|全部|一切)(?:内容|文章|消息|推荐)?)"
+    r"|(?:停止|关闭)(?:所有|全部|一切|任何)?(?:推送|推荐)"
+    r"|(?:(?:不要|不想|别|停止|暂停|关闭)(?:再)?(?:给我)?(?:推送|推|推荐|发)(?:了|啦|消息|通知|内容|文章|推荐)?$)"
+    r"|(?:stop|no more|don't send|do not send)\s+(?:all\s+)?(?:push|posts?|recommendations?|content)", re.I)
+_GLOBAL_RESUME = re.compile(r"(?:恢复|继续|重新开始)(?:所有|全部)?(?:推送|推荐)|(?:resume|restart)\s+(?:all\s+)?(?:push|recommendations?)", re.I)
+_TOPIC_STOP = re.compile(
+    r"(?:不(?:要|想)(?:再)?(?:推|推荐|收到|看)(?:送)?|别(?:再)?(?:推|推荐)|停止(?:推|推荐))"
+    r"|(?:(?:不需要|无需|不用).{0,16}(?:建议|帮助|推送|推荐|内容|资讯)|(?:建议|帮助|推送|推荐|内容|资讯).{0,16}(?:不需要|无需|不用)|不需要$)"
+    r"|(?:don't|do not|no more|stop|not interested in|no need for)\b", re.I)
+_RESOLVED = re.compile(
+    r"(?:没(?:有)?|并无|沒有|無)(?:任何)?(?:睡眠|夜醒|入睡|哄睡|午睡|夜奶)(?:方面的?|的)?(?:问题|困扰|困难|問題|困擾)"
+    r"|(?:睡眠|入睡|午睡|睡得|睡觉|睡覺)(?:一直|已经|都|很|挺|非常|完全|比较){0,3}(?:很好|挺好|正常|稳定|穩定)"
+    r"|(?:夜醒|夜奶|睡眠问题)(?:已经|已|现在|都)?(?:没有了|消失了|结束了)"
+    r"|\b(?:no|without|doesn.t have|has no)\s+(?:any\s+)?(?:sleep|sleeping|bedtime|nap)\s+(?:issues?|problems?|difficulties|trouble)\b"
+    r"|\b(?:sleeps?|sleeping)\s+(?:is\s+)?(?:very\s+)?(?:fine|well|great|normal)\b|"
+    r"(?:已经|已|现在|都)?(?:好(?:了|转)|解决(?:了)?|没(?:有)?问题(?:了)?|不再(?:是)?问题|无需(?:再)?(?:帮助|建议))"
+    r"|(?:resolved|fixed|better now|fine now|no longer (?:an? )?issue|not (?:an? )?issue|not a problem|no problem)", re.I)
+_UNRESOLVED = re.compile(
+    r"(?:不(?:好|见好)|没(?:有)?(?:好转|改善|解决)|尚未解决|未解决)"
+    r"|(?:not|never)\s+(?:resolved|fixed|better)|(?:no|without)\s+improvement|unresolved", re.I)
+_RENEWED = re.compile(
+    r"(?:又|再次|重新|现在|仍|还).{0,12}(?:需要|有问题|困扰|求助|想要(?:建议|帮助)|睡不着|夜醒)"
+    r"|(?:need|want|problem|issue|struggling|can't sleep).{0,18}(?:again|now|still)"
+    r"|(?:again|now|still).{0,18}(?:need|want|problem|issue|struggling|can't sleep)", re.I)
+
+
+def _need_events(text: str) -> dict[str, str]:
+    """Explicit changes in one text, per clause and subject, in reading order."""
+    events: dict[str, str] = {}
+    for clause in _CLAUSE.split(text or ""):
+        clause = clause.strip()
+        if not clause:
+            continue
+        if _GLOBAL_STOP.search(clause):
+            events["*"] = "suppress"
+        elif _GLOBAL_RESUME.search(clause):
+            events["*"] = "resume"
+        need_ids = needs_in(clause)
+        if not need_ids:
+            continue
+        # Resolution/stop takes precedence inside a clause; a later clause or
+        # turn can explicitly reopen the need. Ordinary negative symptoms do
+        # neither, even though they contain "不" / "not".
+        resolved = _RESOLVED.search(clause) and not _UNRESOLVED.search(clause)
+        state = "suppress" if (_TOPIC_STOP.search(clause) or resolved) else (
+            "resume" if _RENEWED.search(clause) else "")
+        if state:
+            events.update({need_id: state for need_id in need_ids})
+    return events
+
+
+def suppressed_needs(*, user_texts=(), memories=(), standing=()) -> set[str]:
+    """Needs explicitly closed by the parent; user_texts are oldest first.
+
+    Memory and standing rows provide a baseline, and a later explicit user
+    request can reopen a specific need. An unscoped stop includes interests.
+    No fuzzy inference from a negative symptom or a mere topic mention.
+    """
+    closed: set[str] = set()
+    for text in standing:
+        for need_id, state in _need_events(str(text)).items():
+            if state == "suppress":
+                closed.add(need_id)
+    for row in memories:
+        if not isinstance(row, dict):
+            continue
+        text = f"{row.get('key') or ''} {row.get('value') or ''}"
+        for need_id, state in _need_events(text).items():
+            if state == "suppress":
+                closed.add(need_id)
+    for text in user_texts:
+        for need_id, state in _need_events(str(text)).items():
+            if need_id == "*":
+                if state == "suppress":
+                    closed.add("*")
+                else:
+                    closed.discard("*")
+            elif state == "suppress":
+                closed.add(need_id)
+            else:
+                closed.discard(need_id)
+    if "*" in closed:
+        return {*(n.id for n in NEEDS), INTEREST_ID}
+    return closed
+
+
 def _strip_topic(topic: str) -> str:
     """Ages out (the plan adds the age band itself), spaces tidied."""
     return re.sub(r"\s+", " ", _AGE_IN_TEXT.sub("", topic or "")).strip(" /／、,，")[:20]
@@ -318,10 +408,14 @@ def rank_needs(
     onboarding answers and the child's age, as before."""
     role = str(profile.get("parent_role") or "")
     cands = {n.id: Candidate(n) for n in NEEDS if (n.parent_role in (None, role))}
+    # Route topics arrive newest first; current user turns are the final
+    # authority when both sources mention the same need.
+    closed = suppressed_needs(user_texts=[*reversed(topics), *user_texts],
+                              memories=memories, standing=standing)
 
     def hit(need_id: Optional[str], source: str, cap: int = 1, topic: str = "") -> None:
         cand = cands.get(need_id or "")
-        if cand is None:
+        if cand is None or need_id in closed:
             return
         cand.add(source, cap)
         if topic and not cand.topic:
@@ -346,8 +440,10 @@ def rank_needs(
                 continue
             source = "memory" if category in _STRONG_MEMORY else "memory_soft"
             text = f"{row.get('key') or ''} {row.get('value') or ''}"
+            row_closed = {need_id for need_id, state in _need_events(text).items() if state == "suppress"}
             for need_id in needs_in(text):
-                hit(need_id, source, MEMORY_HITS_CAP)
+                if need_id not in row_closed:
+                    hit(need_id, source, MEMORY_HITS_CAP)
         # Newest first, as recent_route_topics returns them.
         for raw in topics:
             topic = clean_topic(raw)
@@ -357,17 +453,21 @@ def rank_needs(
             if not ids:
                 concern = topic_keywords.main_topic(topic)
                 ids = [concern_need(concern, months)] if concern else []
-            for need_id in ids[:1]:
-                hit(need_id, "chat", CHAT_HITS_CAP, topic=topic)
+            route_closed = {need_id for need_id, state in _need_events(raw).items() if state == "suppress"}
+            for need_id in ids:
+                if need_id not in route_closed:
+                    hit(need_id, "chat", CHAT_HITS_CAP, topic=topic)
         for text in reversed([t for t in user_texts if t.strip()][-8:]):
             ids = needs_in(text)
             if not ids:
                 concern = topic_keywords.main_topic(text)
                 ids = [concern_need(concern, months)] if concern else []
-            for need_id in ids[:1]:
-                hit(need_id, "chat", CHAT_HITS_CAP)
+            turn_closed = {need_id for need_id, state in _need_events(text).items() if state == "suppress"}
+            for need_id in ids:
+                if need_id not in turn_closed:
+                    hit(need_id, "chat", CHAT_HITS_CAP)
 
-    interest = _interest_candidate(topics, memories, profile) if personal else None
+    interest = _interest_candidate(topics, memories, profile) if personal and INTEREST_ID not in closed else None
 
     ranked = [
         c for c in cands.values()
@@ -376,11 +476,6 @@ def rank_needs(
     ]
     order = {n.id: i for i, n in enumerate(NEEDS)}
     ranked.sort(key=lambda c: (not c.important, -c.score, order[c.need.id]))
-    if not ranked:
-        # Nothing at all (no age, no concern, nothing said): the two
-        # questions parents of any young child ask most, as before.
-        ranked = [Candidate(NEEDS_BY_ID["sleep"], 0, {"fallback": 1}),
-                  Candidate(NEEDS_BY_ID["tantrums"], 0, {"fallback": 1})]
     if interest:
         ranked.insert(1, interest)  # rotate_lead decides whether it leads today
     return ranked
@@ -394,7 +489,8 @@ def _interest_candidate(topics: Sequence[str], memories: Sequence[dict], profile
     its own, searched as written. Memory rows and hobbies about the same thing
     ("用户是基督徒", "做AI开发") add to it: an interest the parent keeps coming
     back to is worth more than one stray question."""
-    topic = next((t for t in (interest_topic(raw) for raw in topics) if t), "")
+    topic = next((t for raw in topics if not _TOPIC_STOP.search(raw)
+                  for t in [interest_topic(raw)] if t), "")
     if not topic:
         return None
     cand = Candidate(Need(INTEREST_ID, topic, topic, topic, "", _ANY_AGE), topic=topic)

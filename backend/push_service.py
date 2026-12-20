@@ -23,6 +23,7 @@ import anyio
 
 from backend import llm_usage, locales, push_apns, push_fcm, stores
 from backend.feed import local_activity_service as activities
+from backend.feed import push_policy
 from backend.nuri_core import care_notifications as care
 
 log = logging.getLogger("nuri.push")
@@ -228,6 +229,12 @@ async def generate_care_event(
     from backend.nuri_core import family_store as core_family_store
 
     now = now or _now()
+    if push_policy.enabled():
+        try:
+            if not await push_policy.care_allowed(uid, "", now):
+                return None
+        except Exception:
+            return None
     signals = await anyio.to_thread.run_sync(lambda: care.latest_signals(sb, uid, now=now))
     if signals.is_empty():
         return None
@@ -251,6 +258,12 @@ async def generate_care_event(
 
     if not title or not body:
         title, body = care.fallback_message()
+    if push_policy.enabled():
+        try:
+            if not await push_policy.care_allowed(uid, f"{title} {body}", now):
+                return None
+        except Exception:
+            return None
 
     if scheduled_at is None and slot:
         scheduled_at = now
@@ -588,7 +601,11 @@ async def dispatch_due_notifications(
         try:
             prefs = await anyio.to_thread.run_sync(
                 lambda: _preferences(sb, uid, fail_closed=True)
-                if is_local_activity or alpha_community else _preferences(sb, uid),
+                if is_local_activity or alpha_community or (
+                    push_policy.enabled() and data.get("kind") in {
+                        care.KIND_CARE, care.KIND_DAILY_POST, care.KIND_DAILY_VIDEO
+                    }
+                ) else _preferences(sb, uid),
             )
             parent_messages = True
             if alpha_community:
@@ -640,6 +657,18 @@ async def dispatch_due_notifications(
                 counters["skipped_inaccessible"] += 1
                 continue
 
+        if push_policy.enabled() and not is_local_activity and not alpha_community:
+            try:
+                allowed = await push_policy.queued_allowed(
+                    sb, uid, data, event, now.astimezone(_zone(prefs)).date(), now)
+            except Exception:
+                await _requeue(sb, event_id, 15, "push_context_unavailable")
+                continue
+            if not allowed:
+                await _finish(sb, event_id, "cancelled", "push_context_changed")
+                counters["skipped_prefs"] += 1
+                continue
+
         def _devices() -> list[dict]:
             query = (
                 sb.table("push_devices")
@@ -670,6 +699,8 @@ async def dispatch_due_notifications(
                 current = bool(reachable and revision and activity_id) and await activities.find_activity(
                     sb, uid, activity_id, now=now, day=local_day, revision=revision,
                 )
+                if current and push_policy.enabled():
+                    current = await push_policy.activities_for(sb, uid, [current], local_day, now)
             except Exception:
                 await _requeue(sb, event_id, 15, "local_activity_storage_unavailable")
                 continue

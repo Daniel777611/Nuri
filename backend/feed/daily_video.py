@@ -37,7 +37,7 @@ import anyio
 
 from backend import llm_usage, locales, runtime
 from backend.feed import daily_post as dp
-from backend.feed import search_budget, search_pool
+from backend.feed import push_policy, search_budget, search_pool
 from backend.feed import standing as standing_guard
 from backend.nuri_core import family_store
 
@@ -830,6 +830,12 @@ async def get_daily_video(
         return {**base, "state": "unavailable"}
 
     if row and row.get("status") == "ready" and row.get("card"):
+        if push_policy.enabled():
+            try:
+                if not await push_policy.current(user_id, row, "daily_video", day, now):
+                    return {**base, "state": "empty", "retry_after_s": dp.EMPTY_RETRY_S}
+            except Exception:
+                return {**base, "state": "unavailable"}
         try:
             profile = await family_store.load_parent_profile(user_id)
         except family_store.ProfileStorageUnavailable:
@@ -859,11 +865,13 @@ async def get_daily_video(
     if row_id is None:
         return {**base, "state": "pending", "retry_after_s": 5}
 
-    async def finish(**fields) -> None:
+    async def finish(**fields) -> bool:
         try:
             await anyio.to_thread.run_sync(lambda: store.finish(row_id, now=now, **fields))
+            return True
         except Exception as exc:
             print(f"[warn] daily video save failed: {type(exc).__name__}")
+            return False
 
     spent = search_pool.start_counting()
     try:
@@ -875,11 +883,14 @@ async def get_daily_video(
     queries = None
     if plan:
         query_zh, query_en = video_queries(plan)
-        queries = {"zh": query_zh, "en": query_en, "why": plan.why, "searches": spent[0]}
+        queries = {"zh": query_zh, "en": query_en, "why": plan.why, "searches": spent[0],
+                   **push_policy.receipt(plan, card)}
     if not card:
         await finish(status="empty", basis=plan.basis if plan else None, queries=queries)
         return {**base, "state": "empty", "retry_after_s": dp.EMPTY_RETRY_S}
-    await finish(status="ready", card=card, basis=plan.basis, queries=queries)
+    saved = await finish(status="ready", card=card, basis=plan.basis, queries=queries)
+    if not saved and push_policy.enabled():
+        return {**base, "state": "unavailable"}
     row = {"id": row_id, "day": day.isoformat(), "card": card}
     row = await ensure_locale(user_id, row, locale)
     return {**base, "state": "ready", "card": public_card(row, nickname=nickname, locale=locale)}
@@ -897,16 +908,30 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
     plans = await dp.plans_for_today(user_id, children, profile, day, now, context=context, locale=locale,
                                      standing=standing, budget_left=budget_left)
 
+    catalog = await push_policy.catalog() if plans else None
     started = time.monotonic()
     refused: Optional[Exception] = None
     for index, plan in enumerate(plans):
         if index and time.monotonic() - started > dp.GENERATION_BUDGET_S:
             break
         try:
-            candidates = await find_candidates(plan, locale, exclude)
+            if catalog is not None:
+                plan.source = "reviewed"
+                refs = {}
+                candidates = []
+                for item in push_policy.reviewed(catalog, plan, locale, now, {"U4"}):
+                    vid = video_id_of(item["canonical_url"])
+                    if not vid or vid in refs or watch_url(vid) in exclude:
+                        continue
+                    refs[vid] = push_policy.review_ref(item)
+                    candidates.append(Candidate(vid, item["title_zh"], item.get("summary_zh") or "", locale))
+            else:
+                candidates = await find_candidates(plan, locale, exclude)
         except search_budget.SearchBudgetSpent as exc:
             refused = exc
             continue
+        if plan.decision:
+            candidates = [c for c in candidates if push_policy.eligible_text(plan, c.title + "\n" + c.description)]
         if not candidates:
             continue
         pick = await anyio.to_thread.run_sync(lambda: pick_video(
@@ -915,6 +940,8 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
         ))
         if pick:
             card = build_card(pick, plan, locale=locale)
+            if catalog is not None:
+                plan.review = (refs[card["video_id"]],)
             if SCORE_MODE != "llm" and video_lang_of(card["display_title"]) != ("en" if locale == "en" else "zh"):
                 # The rules only tidy the title; one in another language is
                 # put into the parent's (the model used to do it while scoring).
@@ -931,7 +958,8 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
                 )
             except Exception as exc:  # the card is still worth showing without them
                 print(f"[warn] daily video key points failed: {type(exc).__name__}")
-            return card, plan
+            if not plan.decision or push_policy.eligible_text(plan, push_policy.card_text(card)):
+                return card, plan
     if refused:
         raise refused
     return None, (plans[0] if plans else None)

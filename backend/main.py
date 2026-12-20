@@ -8290,6 +8290,11 @@ async def health(request: Request):
     }
     if request.url.hostname == "nuri-git-testing-backend-alpha-ordashtech.vercel.app":
         report["alpha_features_available"] = runtime.alpha_features_available()
+        if report["alpha_features_available"]:
+            from backend.feed import push_policy
+            from backend.nuri_core import reviewed_content
+            report["push_policy"] = push_policy.VERSION
+            report["push_catalog"] = "reviewed" if reviewed_content.enabled() else "search"
         report["alpha_feature_usage"] = runtime.alpha_features_available()
     return report
 

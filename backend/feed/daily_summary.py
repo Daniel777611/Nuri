@@ -41,7 +41,7 @@ from urllib.parse import urlparse
 
 from backend import runtime
 from backend.feed import daily_post as dp
-from backend.feed import search_pool
+from backend.feed import push_policy, search_pool
 from backend.feed import standing as standing_guard
 
 FORMAT = os.getenv("DAILY_POST_FORMAT", "summary")
@@ -365,6 +365,9 @@ async def shared_summary(plan: dp.Plan, locale: str, *, now: Optional[datetime] 
             return summary
 
     sources = await find_sources(plan, locale, set())
+    if plan.decision:
+        # Shared summaries must not depend on one family's private vetoes.
+        sources = [s for s in sources if push_policy.fits(s.title + "\n" + s.text, plan.age_months)]
     if len(sources) < MIN_SOURCES:
         return None  # nothing was asked; next time the pool may hold more
     import anyio
@@ -385,6 +388,9 @@ async def summary_for(
     summary = await shared_summary(plan, locale, now=now)
     if not summary or summary["sources"][0].url in exclude_urls:
         return None
+    if plan.decision and any(not push_policy.eligible_text(plan, s.title + "\n" + s.text)
+                             or dp.is_blocked(s.url) for s in summary["sources"]):
+        return None
     if standing:
         import anyio
 
@@ -392,6 +398,29 @@ async def summary_for(
             dp.pick_text(summary), standing, call_site="feed.daily_post_standing_check"))
         if clash:
             return None
+    return summary
+
+
+async def reviewed_summary(rows, plan, locale, exclude, standing, now):
+    """Only reviewed sources, with citations; never substitute unreviewed results."""
+    import anyio
+
+    plan.source = "reviewed"
+    refs, sources = {}, []
+    for row in push_policy.reviewed(rows, plan, locale, now, {"U1", "U2"}):
+        url, platform = source_url(row["canonical_url"])
+        if not url or url in refs or url in exclude or dp.is_blocked(url) or not row.get("summary_zh"):
+            continue
+        refs[url] = push_policy.review_ref(row)
+        sources.append(Source(url, platform, host_label(url), row["title_zh"], row["summary_zh"], locale))
+    if len(sources) < MIN_SOURCES:
+        return None
+    summary = await anyio.to_thread.run_sync(lambda: summarize(
+        sources, topic=topic_of(plan, locale), locale=locale))
+    if not summary or (standing and await anyio.to_thread.run_sync(lambda: standing_guard.conflicts(
+            dp.pick_text(summary), standing, call_site="feed.daily_post_standing_check"))):
+        return None
+    plan.review = tuple(refs[s.url] for s in summary["sources"])
     return summary
 
 
