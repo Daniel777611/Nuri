@@ -80,6 +80,7 @@ from backend.nuri_core import knowledge_store as core_knowledge_store
 from backend.nuri_core import outcome as core_outcome
 from backend.nuri_core import outcome_store as core_outcome_store
 from backend.nuri_core import provenance as core_provenance
+from backend.nuri_core import reviewed_content
 from backend.nuri_core import state_store as core_state_store
 from backend.nuri_core import temporal as core_temporal
 from backend.router import NO_ROUTE, TurnRoute, route_metrics, route_turn
@@ -6500,7 +6501,8 @@ async def _require_chat_allowance(session_id: str, body: "UserMessageIn", uid: s
 
 
 def _turn_shopping_enabled(body: UserMessageIn) -> bool:
-    return bool(runtime.alpha_features_available() and body.compare_products and body.text and not body.image_base64)
+    return bool(runtime.alpha_features_available() and body.compare_products and body.text
+                and not body.image_base64 and not reviewed_content.skip_optional_search(body.text))
 
 
 def _turn_product_recommendations(body: UserMessageIn, turn: _Turn) -> product_recommendations.DiscoveryRequest | None:
@@ -8309,7 +8311,6 @@ async def health(request: Request):
         report["alpha_features_available"] = runtime.alpha_features_available()
         if report["alpha_features_available"]:
             from backend.feed import push_policy
-            from backend.nuri_core import reviewed_content
             report["push_policy"] = push_policy.VERSION
             report["push_cadence"] = push_service.five_daily.VERSION
             report["push_slots"] = push_service.five_daily.COUNT

@@ -68,8 +68,9 @@ _CURRENT_FRAME = re.compile(r"今天|现在|目前|这次|接下来|换成|改�
 # Narrow cues only. Do not turn the user's words into system instructions,
 # infer a motive, or assume that an earlier constraint is still in force.
 _LISTEN = re.compile(
-    r"只(?:是)?想(?:和你|跟你)?(?:说说|說說|倾诉|傾訴|吐槽|聊聊而已)|听我说就好|"
-    r"\b(?:just listen|just (?:want|need) to vent)\b", re.I,
+    r"只(?:是)?想(?:和你|跟你)?(?:说说|說說|倾诉|傾訴|吐槽|聊聊而已)|"
+    r"(?:^|[，,。！？!?；;\n])\s*[请請]?你?[先只]?[听聽]我[说說](?:就好)?(?=$|[，,。！？!?；;\s])|"
+    r"\b(?:just listen|just hear me out|(?:just|only) (?:want|need) to (?:vent|talk)|let me (?:vent|talk))\b", re.I,
 )
 _DECIDE = re.compile(
     r"要不要|有没有必要|有沒有必要|该不该|該不該|是否(?:要|应该|需要)|"
@@ -88,13 +89,51 @@ _SCHEDULE = re.compile(
 
 _DELIVERABLE = re.compile(
     r"(?:请|帮我|希望你|能否|具体|直接).{0,8}(?:列|写|讲|说[明一下]|给|告诉|建议|比较|分析)|"
-    r"(?:比较表|对比表|清单|计划表|评估表|作息表)|"
-    r"\b(?:give me|list the|help me (?:write|make)|compare the)\b", re.I,
+    r"(?:比较表|对比表|清单|计划表|评估表|作息表|告[诉訴]我)|"
+    r"\b(?:give me|tell me|list the|help me (?:write|make)|compare the)\b", re.I,
 )
 _NOT_LISTEN = re.compile(
     r"(?:不是|不止|不只是|并非|并不|不光)只?(?:是)?想|"
     r"\b(?:don't|do not|not)\s+just (?:listen|want|need)\b", re.I,
 )
+_MODE_CLAUSE = re.compile(
+    r"[，,。.！？!?；;\n]|(?:但是|不过|而是|但|\bbut\b|\binstead\b)|"
+    r"(?=只(?:给|給)(?:我)?)|(?=\bjust\s+(?:find|search|send|show|give|recommend)\b)", re.I,
+)
+_DECLINES_OUTPUT = re.compile(
+    r"(?:不要|别|別|不想|不用|不需要|先别|先別|无需|無需).{0,8}"
+    r"(?:给|給|提|推荐|推薦|建议|建議|分析|列|写|寫|找|搜|查)|"
+    r"\b(?:don't|do not|no need|not looking for|rather not|stop).{0,20}"
+    r"(?:give|send|suggest|recommend|advice|suggestions|solutions|analysis|find|search|show|list)\b", re.I,
+)
+_NO_ADVICE = re.compile(
+    r"(?:不要|别|別|不想|不用|不需要|无需|無需).{0,8}(?:建议|建議|分析|方案|办法|辦法)|"
+    r"\b(?:don't|do not|no need|not looking for|rather not).{0,20}"
+    r"(?:advice|suggestions|solutions|analysis)\b", re.I,
+)
+_RESOURCE_TASK = re.compile(
+    r"(?:请|請|帮我|幫我|给我|給我|能否|可以|想要|需要).{0,10}(?:找|搜|查|推荐|推薦|给|給)"
+    r".{0,8}(?:文章|视频|影片|資料|资料|链接|連結|资源|資源)|"
+    r"只(?:给我|給我|要).{0,8}(?:文章|视频|影片|資料|资料|链接|連結|资源|資源)|"
+    r"\b(?:find|search|look up|send|share|show|recommend|give me|i need|i want)\b"
+    r".{0,20}\b(?:article|video|resource|link|source)s?\b", re.I,
+)
+
+
+def _wants_deliverable(text: str) -> bool:
+    # Negated output requests and listening instructions often contain the
+    # same words as a deliverable ("请不要给建议", "请听我说"). A separate,
+    # current positive request still wins, including a switch to resources.
+    for clause in _MODE_CLAUSE.split(text):
+        if not clause.strip() or _DECLINES_OUTPUT.search(clause):
+            continue
+        if _RESOURCE_TASK.search(clause):
+            return True
+        if _LISTEN.search(clause) and not _NOT_LISTEN.search(clause):
+            continue
+        if _DELIVERABLE.search(clause) or _ONE_LINE.search(clause):
+            return True
+    return False
 
 
 _REASON_QUESTION = re.compile(
@@ -138,9 +177,12 @@ def _just_asked_why(history: Sequence[dict], text: str) -> bool:
 
 def conversation_mode(text: str, history: Sequence[dict] = ()) -> str:
     """Choose the response contract, not the answer or the parent's reason."""
-    if _DELIVERABLE.search(text) or _ONE_LINE.search(text):
+    text = (text or "").replace("’", "'").replace("‘", "'")
+    if _wants_deliverable(text):
         return ""
     if _LISTEN.search(text) and not _NOT_LISTEN.search(text):
+        return "listen"
+    if _NO_ADVICE.search(text) and not _NOT_LISTEN.search(text):
         return "listen"
     decision = bool(_DECIDE.search(text))
     declined = bool(_DECLINES_REASON.search(text))

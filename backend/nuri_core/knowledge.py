@@ -92,8 +92,7 @@ async def decide(
     search_ms = 0
     reviewed_task = None
     route_wants_web = bool(getattr(route, "needs_search", False))
-    declined_web = (reviewed_content.search_refused(user_text)
-                    and not verdict.require_sources)
+    declined_web = not verdict.require_sources and reviewed_content.skip_optional_search(user_text)
     needs_web = route_wants_web and not declined_web
     # A direct request for a source may be missed by the router. Recover only
     # the private, reviewed pool; public search remains under the route gate.

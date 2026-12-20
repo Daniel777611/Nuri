@@ -15,6 +15,7 @@ import httpx
 from . import alpha_milestones, locales
 from .content_research import redact_conversation_text
 from .feed.daily_video import thumbnail_url, video_id_of, watch_url
+from .nuri_core import reviewed_content
 from .nuri_core.exemplars import script_of
 from .nuri_core.family_store import redact_child_profile_text
 from .websearch import SearchImage, SearchRequest, SearchResult, get_provider
@@ -621,14 +622,54 @@ def _video_items(topic: _VideoTopic | None, rows: list[SearchResult], locale: st
     return list(unique.values())
 
 
+_CLAUSE = re.compile(r"[,，。；;.!！?？\n]+|\bbut\b|但是|而是", re.I)
+
+
+def _media_request(text: str) -> str:
+    """Remove rejected subjects before deciding formats or building a provider query."""
+    if reviewed_content.skip_optional_search(text):
+        return ""
+    value = _RESOURCE_CORRECTION.sub("", text.strip())
+    clauses = reviewed_content.resource_clauses(value)
+    if value == clauses and not reviewed_content.resource_refused(value):
+        return value
+    # A new, affirmative clause can request another format. Don't interpret
+    # 'don't send me ...' itself as a request just because it contains 'send'.
+    return " ".join(
+        part.strip() for part in _CLAUSE.split(clauses)
+        if not reviewed_content.resource_refused(part) and _REQUEST.search(part)
+        and any(token.search(part) for token in _MEDIA.values())
+    )
+
+
+def _request_window(history) -> tuple[list[dict], bool]:
+    """An opt-out closes prior media references, not the rest of the conversation."""
+    recent = list(history[-8:])
+    for index in range(len(recent) - 1, -1, -1):
+        row = recent[index]
+        if not isinstance(row, dict) or row.get("role") != "user":
+            continue
+        text = str(row.get("text") or "")[:1800]
+        if not (reviewed_content.resource_refused(text) or reviewed_content.skip_optional_search(text)):
+            continue
+        accepted = _media_request(text)
+        if not accepted or _NON_RESOURCE_LINK.search(text) or _PRIVATE_TEXT.search(text):
+            return recent[index + 1:], True
+        return [{**row, "text": accepted}, *recent[index + 1:]], True
+    return recent, False
+
+
 def requested_media(text: str | None, history=()) -> tuple[str, ...]:
-    value = _RESOURCE_CORRECTION.sub("", (text or "").strip())
-    if not 3 <= len(value) <= 320 or _NON_RESOURCE_LINK.search(value):
+    if not text or len(text) > 320 or _NON_RESOURCE_LINK.search(text):
+        return ()
+    value = _media_request(text)
+    if len(value) < 3:
         return ()
     milestone_search = bool(_MILESTONE_TOPIC.terms.search(value) and _MILESTONE_SEARCH.search(value))
     if not (_REQUEST.search(value) or _is_link_request(value) or milestone_search):
         return ()
     explicit = tuple(kind for kind, token in _MEDIA.items() if token.search(value))
+    history, reset = _request_window(history)
     if milestone_search and not explicit:
         for earlier in _recent_resource_text(history, "user"):
             if _MILESTONE_TOPIC.terms.search(earlier) and not _MILESTONE_CLINICAL.search(earlier):
@@ -638,11 +679,14 @@ def requested_media(text: str | None, history=()) -> tuple[str, ...]:
     if explicit or not _is_link_request(value):
         return explicit
     if _is_reference(value):
-        for earlier in _recent_resource_text(history):
+        # Acknowledgements mentioning the rejected format cannot reopen it.
+        for earlier in _recent_resource_text(history, "user" if reset else None):
             if earlier.strip() == value or _NON_RESOURCE_LINK.search(earlier):
                 continue
             if previous := tuple(kind for kind, token in _MEDIA.items() if token.search(earlier)):
                 return previous
+        if reset:
+            return ()
     return ("article",)
 
 
@@ -881,26 +925,33 @@ async def find_chat_media(
     compact_text = redact_conversation_text(text, 320)
     if _PRIVATE_TEXT.search(compact_text) or _OFF_TOPIC_VIDEO.search(compact_text):
         return None
-    explicit = _explicit_locale(text)
+    accepted = _media_request(text)
+    if not kinds or not accepted:
+        return None
+    original_history = history
+    history, reset = _request_window(history)
+    # A router's topic can still contain the rejected part of a mixed request.
+    media_route = None if reset or reviewed_content.resource_refused(text) else route
+    explicit = _explicit_locale(accepted)
     content_locale = explicit if explicit and explicit != "zh" else locale
     if explicit == "zh" and not locale.startswith("zh"):
         content_locale = "zh-CN"
     fallback_locale = "en" if content_locale.startswith("zh") else "zh-CN"
-    direct_query = _query(text, None, children, content_locale, False)
+    direct_query = _query(accepted, None, children, content_locale, False)
     query = direct_query
     previous_request = _previous_resource_request(text, history, children) if not query else ""
     if not query and allow_history:
-        query = _subject(previous_request, children) or _query(text, route, children, content_locale, True)
+        query = _subject(previous_request, children) or _query(accepted, media_route, children, content_locale, True)
     medical = bool(authority_only or getattr(route, "is_medical", False)
                    or _MEDICAL_TEXT.search(text) or _MEDICAL_TEXT.search(query))
-    topic = _resource_topic(text, query, route, children, allow_history, history)
+    topic = _resource_topic(accepted, query, media_route, children, allow_history, history)
     if topic is _EARLY_LEARNING_VIDEO_TOPIC and _MILESTONE_CLINICAL.search(text):
         medical = True
     if topic is _MILESTONE_TOPIC:
         # Routine, reviewed age examples are useful even when the routing model
         # calls the general subject medical. Keep diagnostic requests subject to
         # the ordinary medical/referral path.
-        recent = _recent_resource_text(history, "user")
+        recent = _recent_resource_text(original_history, "user")
         prior = next((message for message in recent if _MILESTONE_TOPIC.terms.search(message)), "")
         diagnostic_text = text if _MILESTONE_TOPIC.terms.search(text) else f"{text} {prior}"
         if _MEDICAL_TEXT.search(diagnostic_text) or _MILESTONE_CLINICAL.search(diagnostic_text):
@@ -935,7 +986,7 @@ async def find_chat_media(
     async def videos():
         if medical or "video" not in kinds:
             return []
-        context_request = text if direct_query else previous_request
+        context_request = accepted if direct_query else previous_request
         named_book = _book_subject(context_request, children) if topic is _READING_VIDEO_TOPIC else ""
         months = alpha_milestones.child_age(context_request, children, []) if topic in (
             _READING_VIDEO_TOPIC, _EARLY_LEARNING_VIDEO_TOPIC,

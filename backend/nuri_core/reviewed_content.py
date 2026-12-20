@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from backend.nuri_core import brain_v2
+
 
 TEST_REF = "kyxnnrmyzmdutqylsxpw"
 _SELECT = """select content_id, version_no, content_type, topic_key, title_zh,
@@ -39,13 +41,14 @@ _RESOURCE_FIRST = re.compile(
     r"(?:文章|视频|播客|活动|资料|资源|链接|出处|来源|原文)"
     r".{0,10}(?:在哪里|在哪|有吗|可以推荐|能推荐|推荐一下|推荐给我)"
 )
+_DECLINE = r"(?:不要|[别別]|不用|[无無]需|不需要|不必|不想|先不|[暂暫][时時]不|停止)"
 _REFUSAL = re.compile(
-    r"(?:不要|别|不用|无需|不需要|不必|不想|先不|暂时不).{0,8}"
-    r"(?:搜|查|找|推荐|给|看|资料|资源|文章|视频|播客|活动|链接)"
+    _DECLINE + r"[^，,。；;！？!?\n]{0,12}"
+    r"(?:搜|查|找|推[荐薦]|[给給]|看|[资資]料|[资資]源|文章|[视視][频頻]|影片|播客|活[动動]|[链鏈]接|連結|圖片|图片|照片)"
 )
 _SEARCH_REFUSAL = re.compile(
-    r"(?:不要|别|不用|无需|不需要|不必|不想|先不|暂时不).{0,8}"
-    r"(?:搜|查|检索|找资料|找资源|找文章|找视频|找链接)"
+    _DECLINE + r"[^，,。；;！？!?\n]{0,8}"
+    r"(?:搜|查|[检檢]索|找(?:[资資]料|[资資]源|文章|[视視][频頻]|影片|[链鏈]接|連結))"
 )
 _EN_RESOURCE = re.compile(r"\b(?:articles?|videos?|podcasts?|events?|resources?|sources?|links?|guides?)\b", re.I)
 _EN_REQUEST = re.compile(
@@ -57,16 +60,29 @@ _EN_REQUEST = re.compile(
     r"|\bany\s+(?:specific\s+)?(?:articles?|videos?|podcasts?|resources?|links?)\b",
     re.I,
 )
+_EN_DECLINE = r"\b(?:don['’]t|do not|no need to|stop|no more)\b[^,.;!?\n]{0,28}\b"
 _EN_REFUSAL = re.compile(
-    r"\b(?:don't|do not|no need to|i don't want|please don't|please do not)\b"
-    r".{0,28}\b(?:search|look up|find|send|share|recommend|articles?|videos?|resources?|links?)\b",
+    _EN_DECLINE + r"(?:search|look up|find|send|share|recommend|articles?|videos?|resources?|links?|images?|photos?)\b"
+    r"|\bno (?:articles?|videos?|resources?|links?|images?|photos?)\b",
     re.I,
 )
 _EN_SEARCH_REFUSAL = re.compile(
-    r"\b(?:don't|do not|no need to|i don't want|please don't|please do not)\b"
-    r".{0,28}\b(?:search|look up|find)\b",
+    _EN_DECLINE + r"(?:search(?:es|ing)?|look(?:ing)? up|find(?:ing)?)\b"
+    r"|\bno (?:web |online )?search(?:es|ing)?\b",
     re.I,
 )
+# Speech transcripts often omit the stop in "no advice. Just find ...".
+# Insert a boundary only after an advice noun, never after "don't search".
+_ADVICE_BOUNDARY = re.compile(
+    r"(?<=建[议議])(?=只[给給要])|(?<=advice)\s+(?=just\s+(?:send|show|share|give|find|recommend)\b)",
+    re.I,
+)
+
+
+def resource_clauses(text: str) -> str:
+    return _ADVICE_BOUNDARY.sub(",", text or "")
+
+
 _STOP = {
     "宝宝", "孩子", "我们", "怎么", "最近", "今天", "一个", "可以", "需要", "什么",
     "家长", "育儿", "文章", "资源", "方法", "推荐", "关于", "内容", "资料", "看看",
@@ -96,13 +112,19 @@ def explicit_resource_request(user_text: str) -> bool:
 
 def resource_refused(user_text: str) -> bool:
     """Keep a direct refusal ahead of private-pool retrieval."""
-    return bool(_REFUSAL.search(user_text or "") or _EN_REFUSAL.search(user_text or ""))
+    text = resource_clauses(user_text)
+    return bool(_REFUSAL.search(text) or _EN_REFUSAL.search(text))
 
 
 def search_refused(user_text: str) -> bool:
     """A direct request to avoid searching overrides a nonmedical router hit."""
-    return bool(_SEARCH_REFUSAL.search(user_text or "")
-                or _EN_SEARCH_REFUSAL.search(user_text or ""))
+    text = resource_clauses(user_text)
+    return bool(_SEARCH_REFUSAL.search(text) or _EN_SEARCH_REFUSAL.search(text))
+
+
+def skip_optional_search(text: str) -> bool:
+    """One turn only: a router hit must not override an opt-out or a listening turn."""
+    return search_refused(text) or brain_v2.conversation_mode(text or "") == "listen"
 
 
 def enabled() -> bool:
