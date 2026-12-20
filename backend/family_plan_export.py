@@ -8,6 +8,17 @@ def _label(version: int) -> str:
     return f"NURI   /   v{version}     ·     家庭方案   /   Family plan"
 
 
+def _print_text(text: str) -> str:
+    # python-docx counts CR and LF as separate breaks. Keep one physical
+    # line break per source line in both files, without editing the saved plan.
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _line_count(text: str, span: int) -> int:
+    return sum(max(1, ceil(sum(2 if east_asian_width(c) in "WFA" else 1 for c in line) / span))
+               for line in text.expandtabs(4).split("\n"))
+
+
 def word(plan, version: int) -> bytes:
     from docx import Document
     from docx.enum.section import WD_ORIENT
@@ -24,7 +35,7 @@ def word(plan, version: int) -> bytes:
     section.top_margin = section.bottom_margin = Mm(18)
     doc.styles["Normal"].font.size = Pt(11)
     section.header.paragraphs[0].text = _label(version)
-    doc.add_heading(plan.title, 0)
+    doc.add_heading(_print_text(plan.title), 0)
     table = doc.add_table(rows=0, cols=len(plan.columns))
     table.style = "Table Grid"
     table.autofit = False
@@ -33,7 +44,7 @@ def word(plan, version: int) -> bytes:
         if not index:
             row._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
         for cell, text in zip(row.cells, values):
-            cell.text = text
+            cell.text = _print_text(text)
             if index % 2 == 0:
                 shade = OxmlElement("w:shd")
                 shade.set(qn("w:fill"), "534493" if not index else "F3F0FC")
@@ -44,7 +55,7 @@ def word(plan, version: int) -> bytes:
                     run.font.color.rgb = RGBColor.from_string("FFFFFF")
     doc.add_paragraph()
     for note in plan.notes:
-        doc.add_paragraph(note, style="List Bullet")
+        doc.add_paragraph(_print_text(note), style="List Bullet")
     out = BytesIO()
     doc.save(out)
     return out.getvalue()
@@ -68,8 +79,17 @@ def excel(plan, version: int) -> bytes:
     sheet.print_title_rows = "1:2"
     sheet.oddFooter.center.text = _label(version)
     cols = len(plan.columns)
-    width = min(40, 144 // cols)
-    for i in range(1, cols + 1):
+    widths = []
+    for i, column in enumerate(zip(plan.columns, *plan.rows), 1):
+        # Excel caps row heights. Widen only columns whose wrapped text
+        # would otherwise run past the cap, retaining the A4 page fit.
+        width = min(40, 144 // cols)
+        for value in column:
+            value = _print_text(value)
+            while width < 40 and _line_count(value, width - 3) > 20:
+                width += 2
+            width = min(width, 40)
+        widths.append(width)
         sheet.column_dimensions[get_column_letter(i)].width = width
 
     def write(index, values, merged=False):
@@ -77,6 +97,7 @@ def excel(plan, version: int) -> bytes:
             sheet.merge_cells(start_row=index, end_row=index, start_column=1, end_column=cols)
         lines = 1
         for i, text in enumerate(values, 1):
+            text = _print_text(text)
             cell = sheet.cell(index, i, text)
             # Excel treats '=' and error literals as active values unless explicitly typed.
             cell.data_type = "s"
@@ -85,9 +106,8 @@ def excel(plan, version: int) -> bytes:
                              color="FFFFFF" if index <= 2 else "302B48")
             fill = "534493" if index <= 2 else ("F3F0FC" if index % 2 else "FFFFFF")
             cell.fill = PatternFill("solid", fgColor=fill)
-            span = (width - 3) * (cols if merged else 1)
-            lines = max(lines, sum(max(1, ceil(sum(2 if east_asian_width(c) in "WFA" else 1
-                                                 for c in line) / span)) for line in text.split("\n")))
+            span = sum(widths) - 3 * cols if merged else widths[i - 1] - 3
+            lines = max(lines, _line_count(text, span))
         sheet.row_dimensions[index].height = min(405, 15 + lines * (23 if index == 1 else 18))
 
     write(1, [plan.title], True)

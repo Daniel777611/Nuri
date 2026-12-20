@@ -43,8 +43,15 @@ Use 2–8 distinct headings, 1–60 rectangular rows with nonempty text, up to
 | POST /drafts | {session_id, message_id, variants?: 1..3, instruction?, base?: Plan} → {plans: Plan[]}; edits require the original reply, base, instruction and one variant. Cell edits only. |
 | POST (root) | {plan, request_id, id?, version?} → Saved. Omit id and version on first save; supply both to revise. Retry unchanged payload with the same request_id. |
 | GET (root) | {plans: Saved[]} latest version per plan, newest 100. |
+| GET /{id} | Saved. Defaults to latest; add version=N to preview an exact saved revision without changing the library. |
 | GET /{id}/export?format=docx or xlsx | A4 document; add version=N to export an exact saved snapshot. |
 | DELETE /{id} | Remove all revisions owned by this account; 204. |
+
+For a restore, preview the old snapshot. On explicit confirmation, POST its
+plan with the plan ID, the **latest version seen by the user** and a fresh
+request ID. This appends a revision; it never overwrites history. A 409
+requires showing the intervening change before asking for a new decision.
+On network retry, reuse the identical payload including the request ID.
 
 Client: ask for explicit save, share or print. 401 sign in; 404 unavailable
 or not owned; 409 reload, never overwrite; 422 clarify or adjust;

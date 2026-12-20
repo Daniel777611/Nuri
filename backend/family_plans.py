@@ -13,7 +13,7 @@ from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 import anyio
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from backend import family_plan_export, llm_usage, quota, runtime
@@ -29,6 +29,7 @@ _SAFE_FAILURE_CODES = frozenset({
 TABLE = "alpha_family_plan_versions"
 LATEST = "alpha_family_plans"
 FIELDS = "id,version,plan,updated_at"
+SnapshotVersion = Annotated[int | None, Query(ge=1, le=2147483647)]
 
 def _string(n: int):
     return Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=n,
@@ -289,7 +290,120 @@ def _same_actions(left, right) -> bool:
     return True
 
 
-def _draft_result(body: Draft, result: dict, *, slots: list[str] | None = None) -> list[Plan]:
+def _mentioned(value: str, instruction: str) -> bool:
+    """Match a visible table label, with word boundaries for Latin labels."""
+    label = unicodedata.normalize("NFKC", value).casefold().strip()
+    request = unicodedata.normalize("NFKC", instruction).casefold()
+    if len(label) < 2:
+        return False
+    if re.fullmatch(r"[a-z0-9_ ]+", label):
+        return bool(re.search(r"(?<![a-z0-9_])" + re.escape(label) + r"(?![a-z0-9_])", request))
+    return label in request
+
+
+_CHANGE_TO = re.compile(r"改成|改为|换成|改到|改至|替换为|\bto\b", re.I)
+_ORDINAL = re.compile(
+    r"第\s*(\d+|[一二两三四五六七八九十]{1,3})\s*(行|排|列)|\b(row|column)\s*(\d+)\b", re.I,
+)
+
+
+def _edit_scope(body: Draft) -> tuple[set[int], set[int], str | None]:
+    """Use explicit headings, row labels and time cells as edit bounds."""
+    base = body.base
+    if not base or not body.instruction:
+        return set(), set(), None
+    # "Change caregiver; keep time and activity unchanged" does not make
+    # time and activity editable simply because their headings occur too.
+    clauses = re.split(r"[,，。;；\n]", body.instruction)
+    request = "，".join(x for x in clauses if not re.search(
+        r"保持不变|不要改|别改|不改动|不要动|照旧|不变|\bunchanged\b", x, re.I,
+    )) or body.instruction
+    columns = {i for i, label in enumerate(base.columns) if _mentioned(label, request)}
+    rows = {i for i, row in enumerate(base.rows) if _mentioned(row[0], request)}
+    temporal_cells = {(r, c) for r, row in enumerate(base.rows) for c, value in enumerate(row)
+                      if (re.search(r"(?<!\d)\d{1,2}:\d{2}(?!\d)", value) or _MINUTE_RANGE.search(value))
+                      and _mentioned(value, request)}
+    rows.update(r for r, _ in temporal_cells)
+    replacement = None
+    changes = list(_CHANGE_TO.finditer(request))
+    target = request
+    simple = ""
+    if len(changes) == 1:
+        target = request[:changes[0].start()]
+        value = request[changes[0].end():].strip()
+        target_rows = {i for i, row in enumerate(base.rows) if _mentioned(row[0], target)}
+        target_columns = {i for i, label in enumerate(base.columns) if _mentioned(label, target)}
+        target_temporal = {(r, c) for r, c in temporal_cells
+                           if _mentioned(base.rows[r][c], target)}
+        target_rows.update(r for r, _ in target_temporal)
+        if target_rows:
+            rows = target_rows
+        original_cells = {(r, c) for r, row in enumerate(base.rows) for c, text in enumerate(row)
+                          if (not rows or r in rows) and _mentioned(text, target)
+                          and (r, c) not in target_temporal}
+        if target_columns:
+            columns = target_columns
+        elif len(original_cells) == 1:
+            r, c = next(iter(original_cells))
+            rows, columns = {r}, {c}
+        elif target_temporal:
+            columns = {c for _, c in target_temporal}
+        # Enforce literals only, not free-form instructions like "make it
+        # shorter". A correct coordinate with an invented value is not an edit.
+        literal = re.match(r'["“「]([^"”」\n]+)["”」]', value)
+        simple = re.split(r"[,，。;；\n]", value, maxsplit=1)[0].strip()
+        if literal:
+            replacement = literal[1]
+        elif re.fullmatch(r"\d{1,2}:\d{2}", simple):
+            replacement = simple
+        elif len(columns) == 1:
+            column = next(iter(columns))
+            if (any(simple == row[column] for row in base.rows) or
+                    (re.fullmatch(r"执行人|负责人|照护者|caregiver|owner", base.columns[column], re.I)
+                     and re.fullmatch(r"[\w-]{1,12}", simple))):
+                replacement = simple
+    # Displayed rows/columns are one-based, while model patches are zero-based.
+    coordinates = (set(), set())
+    for match in _ORDINAL.finditer(target):
+        number = _integer(match[1] or match[4])
+        axis = int((match[2] or match[3]).lower() in ("列", "column"))
+        bound = len(base.columns) if axis else len(base.rows)
+        if not number or not 1 <= number <= bound:
+            raise ValueError("Unknown target coordinate")
+        coordinates[axis].add(number - 1)
+    rows, columns = coordinates[0] or rows, coordinates[1] or columns
+    if (all(len(axis) == 1 for axis in coordinates) and not replacement
+            and re.fullmatch(r"[\w-]{1,20}", simple)):
+        replacement = simple
+    return rows, columns, replacement
+
+
+_COUNT_WORDS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+                "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+_EXACT_STEPS = re.compile(
+    r"(?:只(?:做|要|需)?|仅(?:做|需)?|共|分成|分为|分|改成|改为|调整为)\s*"
+    r"(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*(?:个)?(?:步(?:骤|驟)?)"
+)
+
+
+def _integer(amount: str) -> int | None:
+    if amount.isdecimal():
+        return int(amount)
+    if amount in _COUNT_WORDS:
+        return _COUNT_WORDS[amount]
+    if re.fullmatch("[一二两三四五六七八九]?十[一二三四五六七八九]?", amount):
+        tens, ones = amount.split("十", 1)
+        return _COUNT_WORDS.get(tens, 1) * 10 + _COUNT_WORDS.get(ones, 0)
+    return None
+
+
+def _required_steps(source: str) -> int | None:
+    match = _EXACT_STEPS.search(source)
+    return _integer(match[1]) if match else None
+
+
+def _draft_result(body: Draft, result: dict, *, slots: list[str] | None = None,
+                  source: str = "") -> list[Plan]:
     if not isinstance(result, dict):
         raise ValueError("Invalid plan result")
     if result.get("clarification"):
@@ -297,21 +411,30 @@ def _draft_result(body: Draft, result: dict, *, slots: list[str] | None = None) 
     if body.base:
         data = body.base.model_dump()
         touched = set()
+        rows, columns, replacement = _edit_scope(body)
         for patch in result["edits"]:
             r, c = patch["row"], patch["column"]
             if (type(r) is not int or type(c) is not int or
                     not 0 <= r < len(data["rows"]) or not 0 <= c < len(data["columns"])
-                    or (r, c) in touched):
+                    or (r, c) in touched or (rows and r not in rows)
+                    or (columns and c not in columns)):
                 raise ValueError("Invalid edit")
             touched.add((r, c))
             data["rows"][r][c] = patch["value"]
         updated = Plan.model_validate(data)
+        if replacement and any(updated.rows[r][c] != replacement for r, c in touched):
+            raise ValueError("Explicit replacement mismatch")
         if updated == body.base:
             raise HTTPException(422, "No change. Specify which part to adjust.")
         return [updated]
     plans = [Plan.model_validate(item) for item in result["plans"]]
     if slots:
         plans = [_pin_time_slots(p, slots) for p in plans]
+    required = _required_steps(body.instruction or "")
+    if required is None:
+        required = _required_steps(source)
+    if required is not None and any(len(plan.rows) != required for plan in plans):
+        raise ValueError("Explicit step count mismatch")
     # Pairwise for up to three options. Synonymous rewrites still require review.
     actions = [_execution(plan) for plan in plans]
     if len(plans) != body.variants or any(
@@ -340,7 +463,14 @@ async def _draft(body: Draft, reply: str, uid: str) -> list[Plan]:
     data = {"answer": reply, **body.model_dump(exclude={"message_id", "session_id"})}
     if body.variants > 1:
         data["variant_goals"] = _VARIANT_GOALS[:body.variants]
-    slots = _time_slots(reply) if not body.base and not body.instruction else []
+    # A request for a table, translation or a printable copy is not a request
+    # to drop the original timeline. A new explicit schedule takes priority.
+    instruction = body.instruction or ""
+    slots = [] if body.base else _time_slots(instruction)
+    if (not body.base and not slots and _required_steps(instruction) is None
+            and not re.search(r"时间|时长|分钟|小时|延长|缩短|[0-9]:[0-9]|\b(?:time|timing|hours?|minutes?|steps?)\b",
+                              instruction, re.I)):
+        slots = _time_slots(reply)
     if slots:
         data["fixed_time_slots"] = slots
     content = json.dumps(data, ensure_ascii=False)
@@ -359,11 +489,18 @@ async def _draft(body: Draft, reply: str, uid: str) -> list[Plan]:
                 "name": "family_plan", "strict": True, "schema": _schema(body.base is not None),
             }},
         )
-        plans = _draft_result(body, json.loads(response.choices[0].message.content), slots=slots)
+        choice = response.choices[0]
+        message = choice.message
+        if getattr(choice, "finish_reason", None) != "stop" or getattr(message, "refusal", None):
+            raise ValueError("Incomplete or refused completion")
+        if not isinstance(message.content, str) or not message.content.strip():
+            raise ValueError("Empty completion")
+        plans = _draft_result(body, json.loads(message.content), slots=slots, source=reply)
         if any(_unsafe(plan.model_dump_json()) for plan in plans):
             raise HTTPException(422, "This result requires review before use")
         return plans
     except HTTPException:
+        failure = "plan_rejected"
         raise
     except (KeyError, TypeError, ValueError, IndexError, AttributeError):
         failure = "invalid_plan_response"
@@ -401,9 +538,15 @@ def build_router(req_uid, storage, load_session, load_reply):
         sb = storage()
         return {"plans": await _storage(lambda: _read(sb, uid))}
 
+    @api.get("/{plan_id}")
+    async def snapshot(plan_id: UUID, version: SnapshotVersion = None, uid: str = Depends(req_uid)):
+        """Preview a saved revision. Restoring it requires a new, explicit save."""
+        sb = storage()
+        return await _storage(lambda: _one(sb, uid, plan_id, version))
+
     @api.get("/{plan_id}/export")
     async def export(plan_id: UUID, format: Literal["docx", "xlsx"],
-                     version: int | None = None, uid: str = Depends(req_uid)):
+                     version: SnapshotVersion = None, uid: str = Depends(req_uid)):
         sb = storage()
         saved = await _storage(lambda: _one(sb, uid, plan_id, version))
         plan = Plan.model_validate(saved["plan"])

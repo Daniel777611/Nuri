@@ -51,7 +51,7 @@ def api(monkeypatch):
 
     async def generate(**params):
         model_calls.append(params)
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+        return SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(
             content=json.dumps(db.generated)))])
 
     async def no_log(*args, **kwargs):

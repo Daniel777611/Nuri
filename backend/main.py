@@ -52,7 +52,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
-from backend import family_plans
+from backend import chat_feedback, family_plans
 from backend.nuri_core import CorePorts, PIPELINE_VERSION, TurnBundle, run_turn_context
 from backend.nuri_core import dialogue as core_dialogue
 from backend.nuri_core import family as core_family
@@ -5379,34 +5379,9 @@ async def set_chat_message_feedback(
     sb = _require_chat_storage()
     await _load_owned_session(session_id, uid, sb)
     try:
-        await _load_finished_ai_reply(sb, session_id, message_id)
-
-        history = await anyio.to_thread.run_sync(
-            lambda: sb.table("chat_messages").select("id,role,created_at")
-            .eq("session_id", session_id).order("created_at", desc=False).execute()
-        )
-        source_user_message_id = None
-        for item in history.data or []:
-            if str(item.get("id")) == message_id:
-                break
-            if item.get("role") == "user":
-                source_user_message_id = item.get("id")
-
-        privacy = await stores.get_privacy(uid, fail_closed=True)
-        training_eligible = bool(
-            not privacy.get(stores.PRIVACY_STORAGE_UNAVAILABLE)
-            and privacy.get("allow_history_training") is True
-        )
-        now = _now()
-        row = {
-            "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"nuri:chat-feedback:{uid}:{message_id}")),
-            "user_id": uid, "session_id": session_id, "message_id": message_id,
-            "source_user_message_id": source_user_message_id, "rating": body.rating,
-            "training_eligible": training_eligible, "review_status": "pending", "updated_at": now,
-        }
-        saved = await anyio.to_thread.run_sync(
-            lambda: sb.table("chat_message_feedback")
-            .upsert(row, on_conflict="user_id,message_id").execute()
+        reply = await _load_finished_ai_reply(sb, session_id, message_id)
+        stored = await chat_feedback.save_vote(
+            sb, uid, reply, body.rating, reply_id=_ai_message_id, now=_now,
         )
     except HTTPException:
         raise
@@ -5415,12 +5390,11 @@ async def set_chat_message_feedback(
             "event": "chat_feedback_save_failed", "error_type": type(exc).__name__,
         })
         raise HTTPException(503, "Feedback could not be saved")
-    stored = (saved.data or [row])[0]
     return {
-        "message_id": message_id, "rating": stored.get("rating", body.rating),
-        "training_eligible": bool(stored.get("training_eligible", training_eligible)),
+        "message_id": message_id, "rating": stored["rating"],
+        "training_eligible": stored["training_eligible"] is True,
         "review_status": stored.get("review_status", "pending"),
-        "updated_at": stored.get("updated_at", now),
+        "updated_at": stored.get("updated_at"),
     }
 
 
@@ -5508,14 +5482,16 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
     # operation fails, stop before generating a reply: showing a successful AI
     # turn backed only by process memory is the data-loss bug this guards.
     try:
+        # A single conversation can exceed PostgREST's page cap. Take the
+        # newest window first, then restore reading order for the prompt.
         mr = await anyio.to_thread.run_sync(
             lambda: sb.table("chat_messages")
             .select("*")
             .eq("session_id", session_id)
-            .order("created_at", desc=False)
+            .order("created_at", desc=True).order("id", desc=True)
             .execute()
         )
-        raw_messages = list(mr.data or [])
+        raw_messages = list(reversed(mr.data or []))
         # A push branch is a navigation anchor, never main-conversation context.
         msgs = [m for m in _visible_chat_messages(raw_messages)
                 if (m.get("transition") or {}).get("kind") != "push_branch"]
@@ -9038,6 +9014,8 @@ async def admin_chat_feedback(
     _: None = Depends(_require_admin),
 ):
     """Human-review queue for answer feedback; not a direct training export."""
+    from backend.feedback_review import review_candidates
+
     sb = _get_supabase()
     if not sb:
         raise HTTPException(503, "Supabase not configured")
@@ -9050,18 +9028,9 @@ async def admin_chat_feedback(
             return query.eq("rating", rating).execute() if rating else query.execute()
 
         feedback_rows = list((await anyio.to_thread.run_sync(load_feedback)).data or [])
-        user_ids = sorted({str(r.get("user_id")) for r in feedback_rows if r.get("user_id")})
-        message_ids = sorted({str(v) for r in feedback_rows
-                              for v in (r.get("message_id"), r.get("source_user_message_id")) if v})
-        users, messages = {}, {}
-        if user_ids:
-            result = await anyio.to_thread.run_sync(
-                lambda: sb.table("users").select("id,email,nickname").in_("id", user_ids).execute())
-            users = {str(r.get("id")): r for r in (result.data or [])}
-        if message_ids:
-            result = await anyio.to_thread.run_sync(
-                lambda: sb.table("chat_messages").select("id,text,role").in_("id", message_ids).execute())
-            messages = {str(r.get("id")): r for r in (result.data or [])}
+        users, pairs = await review_candidates(
+            sb, feedback_rows, reply_id=_ai_message_id, is_pending=_is_pending_generation_claim,
+        )
     except Exception as exc:
         raise HTTPException(503, f"chat feedback unavailable: {type(exc).__name__}")
 
@@ -9069,23 +9038,21 @@ async def admin_chat_feedback(
         "all": len(feedback_rows),
         "like": sum(r.get("rating") == "like" for r in feedback_rows),
         "dislike": sum(r.get("rating") == "dislike" for r in feedback_rows),
-        "training_eligible": sum(r.get("training_eligible") is True for r in feedback_rows),
+        "training_eligible": len(pairs),
     }
     rows = []
-    for row in feedback_rows[:limit]:
-        user = users.get(str(row.get("user_id")), {})
-        response = messages.get(str(row.get("message_id")), {})
-        prompt = messages.get(str(row.get("source_user_message_id")), {})
+    for index, row in enumerate(feedback_rows[:limit]):
+        user = users.get(row.get("user_id"), {})
+        prompt, response = pairs.get(index, (None, ""))
         rows.append({
             "id": row.get("id"), "rating": row.get("rating"),
             "created_at": row.get("created_at"), "updated_at": row.get("updated_at"),
-            "training_eligible": bool(row.get("training_eligible")),
+            "training_eligible": index in pairs,
             "review_status": row.get("review_status", "pending"),
             "user": user.get("nickname") or user.get("email") or "Unknown user",
             "email": user.get("email") or "", "session_id": row.get("session_id"),
             "message_id": row.get("message_id"),
-            "prompt": prompt.get("text") if row.get("training_eligible") else None,
-            "response": response.get("text") or "",
+            "prompt": prompt, "response": response,
         })
     return {"days": days, "filter": rating, "totals": totals, "rows": rows}
 

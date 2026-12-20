@@ -19,6 +19,7 @@ class Query:
     def eq(self, key, value): self.filters.append(lambda row: row.get(key) == value); return self
     def in_(self, key, values): self.filters.append(lambda row: row.get(key) in set(values)); return self
     def gte(self, key, value): self.filters.append(lambda row: str(row.get(key) or "") >= str(value)); return self
+    def lte(self, key, value): self.filters.append(lambda row: str(row.get(key) or "") <= str(value)); return self
     def order(self, key, desc=False): self.orders.append((key, desc)); return self
     def limit(self, count): self.limit_count = count; return self
     def update(self, payload): self.operation, self.payload = "update", dict(payload); return self
