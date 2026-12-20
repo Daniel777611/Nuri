@@ -91,13 +91,21 @@ async def decide(
     results: Sequence[Any] = ()
     search_ms = 0
     reviewed_task = None
-    if getattr(route, "needs_search", False):
-        if substantive and not verdict.require_sources and reviewed_content.enabled():
-            # The database sees only a fixed view read. Query and child age are
-            # used for local matching after the public metadata is fetched.
-            reviewed_task = asyncio.ensure_future(
-                _reviewed(route, user_text, family, ports)
-            )
+    needs_web = bool(getattr(route, "needs_search", False))
+    # A direct request for a source may be missed by the router. Recover only
+    # the private, reviewed pool; public search remains under the route gate.
+    needs_reviewed = not reviewed_content.resource_refused(user_text) and (needs_web or (
+        bool(getattr(route, "ok", True))
+        and reviewed_content.explicit_resource_request(user_text)
+    ))
+    if (substantive and not verdict.require_sources and needs_reviewed
+            and reviewed_content.enabled()):
+        # The database sees only a fixed view read. Query and child age are
+        # used for local matching after the public metadata is fetched.
+        reviewed_task = asyncio.ensure_future(
+            _reviewed(route, user_text, family, ports)
+        )
+    if needs_web:
         started = time.perf_counter()
         results = await _search(route, ports)
         search_ms = int((time.perf_counter() - started) * 1000)

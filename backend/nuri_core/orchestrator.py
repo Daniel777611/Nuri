@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Optional, Sequence
 
@@ -130,6 +131,12 @@ async def run_turn_context(
         ),
     )
     enriched, policy, directives, card_block, state_block, (evidence, verdict) = results
+    if grounding.corrected:
+        # The parent's correction is immediate, while extraction/summary
+        # updates run later. Keep structural safety constraints but withhold
+        # recalled prose and the old summary for this one reply.
+        enriched = replace(enriched, memory_block="", follow_up_block="")
+        state_block = ""
     state_block = family_store.reconcile_context_with_child_profile(
         state_block, list(core.child_profiles),
     )

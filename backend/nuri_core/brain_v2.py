@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Sequence
 
 from backend.nuri_core import family_store
@@ -22,8 +23,10 @@ class TurnGrounding:
     def instruction(self) -> str:
         if self.ambiguous:
             return (
-                "这一轮无法可靠确定在说哪个孩子。先给不依赖孩子身份的安全短答，"
-                "只问一个能区分对象的问题；不要套用最小孩子或另一位孩子的年龄、记忆与跟进。"
+                "家里有多个孩子，当前指代不清，资料暂不带入。安全处置优先。"
+                "如果回答取决于具体孩子，先只问一个问题：指的是哪位孩子？"
+                "只需昵称，不问年龄或生日，不猜人，不提前给具体干预步骤。"
+                "全家通用或无需区分孩子的请求直接完成，不多问。"
             )
         parts = []
         if self.child:
@@ -38,10 +41,33 @@ class TurnGrounding:
         return "".join(parts)
 
 
-_CORRECTION = re.compile(r"不是|并非|搞错|说错|纠正|其实是|应该是|not\s+.*but|I meant", re.I)
-_DIRECT = re.compile(r"^(请|帮我|给我|列出|写一|告诉我|怎么|如何|能否|可不可以|please|how|what)", re.I)
+_CORRECTION = re.compile(r"(?<!是)不是|并非|搞错|说错|纠正|其实是|应该是|not\s+.*but|I meant", re.I)
+_DIRECT = re.compile(
+    r"(?:^|[。！？!?；;，,\n]\s*)(?:请|帮我|给我|列出|写一|告诉我|怎么|如何|能否|可不可以|"
+    r"please\b|how\b|what\b|give me\b|list\b|show me\b)", re.I,
+)
 _PRONOUN = re.compile(r"他|她|这个孩子|那个孩子|宝宝|孩子|\b(?:he|she|my child)\b", re.I)
-_NEGATED = re.compile(r"(?:不是|并非|不是说|说的不是|\bnot\b)\s*[^，,。；;!?！？]{0,12}", re.I)
+_NEGATED = re.compile(r"(?:(?<!是)不是|并非|说的不是|\bnot\b)\s*[^，,。；;!?！？]{0,12}", re.I)
+_TARGET_RESET = re.compile(
+    r"(?:(?<!是)不是|并非|不说|别说|不再说)\s*(?:他|她|这个孩子|那个孩子|前面那个孩子)|"
+    r"(?:另一个|另外一个|其他|别的|换个|换一个)\s*(?:孩子|宝宝)|"
+    r"\b(?:not (?:him|her)|(?:my |the )?other child)\b", re.I,
+)
+_TOPIC_RESET = re.compile(r"换个(?:话题|问题)|说点别的|\b(?:different topic|switch topics)\b", re.I)
+_FRESH_REFERENCE = timedelta(hours=24)
+_PAST_FRAME = re.compile(r"之前|以前|原来|过去|昨天|上周|上个月|先前|刚才|earlier|previously", re.I)
+_CURRENT_FRAME = re.compile(r"今天|现在|目前|这次|接下来|换成|改成|改问|now|today|currently", re.I)
+
+
+def _timestamp(message: dict) -> datetime | None:
+    raw = (message or {}).get("created_at")
+    if not raw:
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
 
 
 def ground_turn(history: Sequence[dict], user_text: str, children: Sequence[dict]) -> TurnGrounding:
@@ -61,13 +87,39 @@ def ground_turn(history: Sequence[dict], user_text: str, children: Sequence[dict
             if len(choices) == 1:
                 return TurnGrounding(choices[0], corrected=True, direct_task=direct)
             return TurnGrounding(ambiguous=True, corrected=True, direct_task=direct)
+        if len(mentioned) > 1:
+            # A completed earlier clause cannot compete with the current
+            # problem clause. Two live questions still remain ambiguous.
+            clauses = [c.strip() for c in re.split(r"[，,。；;!?！？]", text) if c.strip()]
+            named_clauses = [(c, family_store.child_mentions(c, rows)) for c in clauses]
+            named_clauses = [(c, names) for c, names in named_clauses if names]
+            if len(named_clauses) > 1:
+                current_clause, current_names = named_clauses[-1]
+                earlier = [c for c, _names in named_clauses[:-1]]
+                if len(current_names) == 1 and all(
+                    family_store.is_explicit_resolution(c) or _PAST_FRAME.search(c)
+                    for c in earlier
+                ) and (
+                    all(family_store.is_explicit_resolution(c) for c in earlier)
+                    or _CURRENT_FRAME.search(current_clause)
+                ):
+                    return TurnGrounding(current_names[0], corrected=corrected, direct_task=direct)
     if len(mentioned) == 1:
         return TurnGrounding(mentioned[0], corrected=corrected, direct_task=direct)
     if len(mentioned) > 1:
         return TurnGrounding(ambiguous=True, corrected=corrected, direct_task=direct)
     if len(rows) == 1:
         return TurnGrounding(rows[0], corrected=corrected, direct_task=direct)
+    if len(rows) > 1 and (_TARGET_RESET.search(text) or
+                          (_TOPIC_RESET.search(text) and _PRONOUN.search(text))):
+        return TurnGrounding(ambiguous=True, corrected=corrected, direct_task=direct)
     if len(rows) > 1 and _PRONOUN.search(text):
+        # Only the current turn can set the clock. An identical question
+        # somewhere earlier in the history must not revive an old target.
+        last = (history[-1] or {}) if history else {}
+        current_stamp = (_timestamp(last) if last.get("role") == "user"
+                         and str(last.get("text") or "").strip() == text else None)
+        current_stamp = current_stamp or datetime.now(timezone.utc)
         for message in reversed(list(history or ())[-8:]):
             if (message or {}).get("role") != "user":
                 continue
@@ -75,7 +127,12 @@ def ground_turn(history: Sequence[dict], user_text: str, children: Sequence[dict
             if prior == text:
                 continue
             if not family_store.child_mentions(prior, rows):
+                if _TARGET_RESET.search(prior) or _TOPIC_RESET.search(prior):
+                    break
                 continue
+            prior_stamp = _timestamp(message)
+            if prior_stamp and not timedelta(0) <= current_stamp - prior_stamp <= _FRESH_REFERENCE:
+                return TurnGrounding(ambiguous=True, corrected=corrected, direct_task=direct)
             previous = ground_turn([], prior, rows)
             if previous.child:
                 return TurnGrounding(previous.child, corrected=corrected, direct_task=direct)

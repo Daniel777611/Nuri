@@ -226,9 +226,10 @@ def _scoped_retirements(
     requested: list[dict], known: list[dict], parent_text: str, children: list[dict],
 ) -> list[dict]:
     targets = family_store.child_mentions(parent_text, children)
-    if targets and brain_v2.ground_turn([], parent_text, children).ambiguous:
+    grounded = brain_v2.ground_turn([], parent_text, children)
+    if targets and grounded.ambiguous:
         return []
-    child_id = str(targets[0].get("id") or "") if len(targets) == 1 else ""
+    child_id = str((grounded.child or {}).get("id") or "")
     out = []
     for item in requested:
         for row in known:

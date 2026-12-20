@@ -26,7 +26,45 @@ _SELECT = """select content_id, version_no, content_type, topic_key, title_zh,
   limit %s"""
 _CJK = re.compile(r"[\u3400-\u9fff]{2,}")
 _WORD = re.compile(r"[a-z0-9]{3,}")
-_STOP = {"宝宝", "孩子", "我们", "怎么", "最近", "今天", "一个", "可以", "需要", "什么"}
+_RESOURCE = re.compile(r"文章|视频|播客|活动|资料|资源|链接|出处|来源|原文")
+_DIRECT_REQUEST = re.compile(
+    r"(?:^|[，,。！!？?；;])\s*(?:请|麻烦)?(?:帮我)?"
+    r"(?:给我|发我|推荐(?!的)|找|看看|看|听|提供|列出|要|有没有|有什么|哪里有|"
+    r"我想看|我想听|我想找|我想要|想看|想听|想找|想要)"
+    r"|(?:请|麻烦)(?:帮我)?(?:给我|发我|推荐|找|看看|看|听|提供|列出)"
+)
+_RESOURCE_FIRST = re.compile(
+    r"(?:文章|视频|播客|活动|资料|资源|链接|出处|来源|原文)"
+    r".{0,10}(?:在哪里|在哪|有吗|可以推荐|能推荐|推荐一下|推荐给我)"
+)
+_REFUSAL = re.compile(
+    r"(?:不要|别|不用|无需|不需要|不必|不想|先不|暂时不).{0,8}"
+    r"(?:搜|查|找|推荐|给|看|资料|资源|文章|视频|播客|活动|链接)"
+)
+_STOP = {
+    "宝宝", "孩子", "我们", "怎么", "最近", "今天", "一个", "可以", "需要", "什么",
+    "家长", "育儿", "文章", "资源", "方法", "推荐", "关于", "内容", "资料", "看看",
+}
+
+
+def explicit_resource_request(user_text: str) -> bool:
+    """Conservative local fallback for a router that missed a direct ask.
+
+    A refusal wins over a request. This only permits the private reviewed pool;
+    it never changes the separate public-web route decision.
+    """
+    text = (user_text or "").strip()
+    if _REFUSAL.search(text):
+        return False
+    if _RESOURCE_FIRST.search(text):
+        return True
+    return any(_RESOURCE.search(text[match.end():match.end() + 32])
+               for match in _DIRECT_REQUEST.finditer(text))
+
+
+def resource_refused(user_text: str) -> bool:
+    """Keep a direct refusal ahead of private-pool retrieval."""
+    return bool(_REFUSAL.search(user_text or ""))
 
 
 def enabled() -> bool:
@@ -60,7 +98,7 @@ def _connect(dsn: str):
     return psycopg.connect(dsn, connect_timeout=2, sslmode="require", row_factory=dict_row)
 
 
-def fetch_available(*, connect: Callable[[str], Any] | None = None, limit: int = 300) -> list[dict]:
+def fetch_available(*, connect: Callable[[str], Any] | None = None, limit: int = 3000) -> list[dict]:
     """Read only the private, security-invoker view as service_role.
 
     The PostgreSQL connection remains private to the backend. Its DSN must
@@ -78,8 +116,13 @@ def fetch_available(*, connect: Callable[[str], Any] | None = None, limit: int =
             cur.execute("select current_user as role_name")
             if cur.fetchone()["role_name"] != "service_role":
                 return []
-            cur.execute(_SELECT, (min(max(limit, 1), 300),))
+            # Read the whole bounded public catalog in one snapshot. The extra
+            # row detects overflow; never recommend from an arbitrary prefix.
+            max_rows = min(max(limit, 1), 3000)
+            cur.execute(_SELECT, (max_rows + 1,))
             rows = cur.fetchall()
+            if len(rows) > max_rows:
+                return []
     return [dict(row) for row in rows]
 
 
@@ -124,8 +167,10 @@ def _eligible(row: dict, *, age_months: int | None, language: str,
         return False  # needs a dedicated safety presentation, not chat advice
 
     wanted = (language or "").lower()
-    available = {str(row.get(k) or "").lower() for k in
-                 ("language_code", "audio_language_code", "subtitle_language_code")}
+    language_fields = ["language_code"]
+    if row.get("content_type") in {"U3", "U4"}:
+        language_fields.extend(("audio_language_code", "subtitle_language_code"))
+    available = {str(row.get(k) or "").lower() for k in language_fields}
     if not wanted or not any(v == wanted or v == wanted.split("-")[0] for v in available):
         return False
 

@@ -174,6 +174,10 @@ _INSTRUCTIONS = """把家长选择的 NURI 答复整理成可执行、适合打�
 并返回空列表；否则 clarification 为空字符串。
 新建：按 variants 数量给出实质不同的方案，每套含标题、2到8个互不重复的列名、1到60行、
 每行与列数相同的非空文本，每格不超过240字，最多8条备注。用短语，按任务包含时间、分工和注意事项。
+多套时，第一套忠实整理，其他套在不违背已知要求的前提下，提出不同的执行选择。
+至少改变一项实际安排（如分工、先后或并行方式），不能仅重排表格、换标题或同义改写。
+标题点明各自策略，备注写适用条件，标明备选建议，不虚构家庭成员、资源或家长已同意。
+若所有做法均已限定，无法给出不同选项，返回 clarification 说明需要放宽哪项要求。
 修改：只返回家长要求改变的单元格和必须同步变更的关联单元格。行列均从0开始，不含标题行。
 不能在原表内完成的修改应说明原因，不要捏造行列。"""
 
@@ -199,7 +203,13 @@ def _draft_result(body: Draft, result: dict) -> list[Plan]:
             raise HTTPException(422, "No change. Specify which part to adjust.")
         return [updated]
     plans = [Plan.model_validate(item) for item in result["plans"]]
-    if len(plans) != body.variants or len({json.dumps(p.rows) for p in plans}) != len(plans):
+    # Formatting or moving a column doesn't make an alternative. Preserve
+    # row order and who does what. Semantic differences still require review.
+    def execution(plan):
+        return tuple(sorted(tuple(" ".join(cell.split()).casefold() for cell in col)
+                            for col in zip(*plan.rows)))
+
+    if len(plans) != body.variants or len({execution(p) for p in plans}) != len(plans):
         raise ValueError("Incorrect number of distinct variants")
     return plans
 
