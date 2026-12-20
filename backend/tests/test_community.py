@@ -932,10 +932,12 @@ def test_inbox_preview_preserves_unread_on_older_pages_and_batches_reads(env):
         if peer == "u_eve":
             db.table("community_ai_consent_requests").insert({
                 "conversation_id": conv["id"], "purpose": "conversation_notes", "epoch": 1, "state": "effective",
+                "notice_version": community.AI_NOTICE_VERSION,
             }).execute()
         if peer == "u_ann":
             db.table("community_ai_consent_requests").insert({
                 "conversation_id": conv["id"], "purpose": "conversation_notes", "epoch": 0, "state": "effective",
+                "notice_version": community.AI_NOTICE_VERSION,
             }).execute()
 
     db.calls.clear()

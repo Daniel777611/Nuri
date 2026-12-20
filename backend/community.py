@@ -440,9 +440,11 @@ async def _block_sets(uid: str) -> tuple[set[str], set[str]]:
 
 
 async def _blocked_between(a: str, b: str) -> tuple[bool, bool]:
-    a_b = await _one("community_blocks", lambda q: q.eq("blocker_id", a).eq("blocked_id", b))
-    b_a = await _one("community_blocks", lambda q: q.eq("blocker_id", b).eq("blocked_id", a))
-    return bool(a_b), bool(b_a)
+    pair = [a, b]
+    rows = await _select("community_blocks", lambda q: q.in_("blocker_id", pair).in_("blocked_id", pair),
+                         fields="blocker_id,blocked_id")
+    blocks = {(row["blocker_id"], row["blocked_id"]) for row in rows}
+    return (a, b) in blocks, (b, a) in blocks
 
 
 async def _relationship(a: str, b: str) -> Optional[dict]:
@@ -579,11 +581,13 @@ async def _notify(recipient: str, kind: CommunityKind, business_id: str, target:
     Skipped when the recipient turned parent messages off or blocked the actor.
     """
     try:
-        if not (await _preferences(recipient)).get("parent_message_notifications_enabled", True):
+        preferences = await _preferences(recipient)
+        if not preferences.get("parent_message_notifications_enabled", True):
+            return
+        if kind == "community_question" and preferences.get("profile_hidden"):
             return
         if actor:
-            blocked_actor, _ = await _blocked_between(recipient, actor)
-            if blocked_actor:
+            if any(await _blocked_between(recipient, actor)):
                 return
         title, body = _NOTIFY_TEXT[kind]
         row = {
@@ -1201,30 +1205,38 @@ async def polish_question(uid: str, body: PolishIn) -> dict:
     return {"original": text, "polish": _ai_dto(row)}
 
 
+async def _translation_authority(uid: str, message: dict) -> Optional[tuple[int, str]]:
+    """Bind another parent's translation to a specific grant, not just an on/off flag."""
+    conv, other = await _member_conversation(uid, str(message["conversation_id"]))
+    if message["sender_id"] == uid:
+        return None
+    if message["sender_id"] != other:
+        raise _not_found("message")
+    _, state = await asyncio.gather(_may_message(uid, other), _ai_state(conv))
+    grant = state["purposes"]["translation"]
+    if not grant["effective"]:
+        raise CommunityError("CONSENT_REQUIRED", "Both parents must allow translation in this conversation")
+    if int(message["seq"]) <= int(grant["effective_from_seq"] or 0):
+        allowed = False
+        if runtime.alpha_features_available():
+            from backend.alpha_community_bot_tester import bot_history_allowed
+
+            req = await _one("community_ai_consent_requests", lambda q: q.eq("id", grant["request_id"]))
+            allowed = bool(req and await bot_history_allowed(uid, other, await _consent_dto(uid, req)))
+        if not allowed:
+            raise CommunityError("CONSENT_REQUIRED", "This message predates the consent")
+    return state["epoch"], grant["request_id"]
+
+
 async def translate_message(uid: str, message_id: str, body: TranslationIn) -> dict:
     _require_nuri_consent(body.ai_consent_version)
     message = await _one("community_messages", lambda q: q.eq("id", message_id))
     if not message:
         raise _not_found("message")
-    conv, other = await _member_conversation(uid, str(message["conversation_id"]))
-    if message["sender_id"] != uid:
-        # Someone else's words go to a provider only with both parents' consent.
-        grant = (await _ai_state(conv))["purposes"]["translation"]
-        if not grant["effective"]:
-            raise CommunityError("CONSENT_REQUIRED", "Both parents must allow translation in this conversation")
-        effective_from = grant["effective_from_seq"] or 0
-        if int(message["seq"]) <= int(effective_from):
-            allowed = False
-            if message["sender_id"] == other and runtime.alpha_features_available():
-                from backend.alpha_community_bot_tester import bot_history_allowed
-
-                req = await _one("community_ai_consent_requests", lambda q: q.eq("id", grant["request_id"]))
-                allowed = bool(req and await bot_history_allowed(uid, other, await _consent_dto(uid, req)))
-            if not allowed:
-                raise CommunityError("CONSENT_REQUIRED", "This message predates the consent")
     fp = _fingerprint({"message_id": message_id, "target": body.target_language})
     existing = await _one("community_ai_requests", lambda q: q.eq("user_id", uid)
                           .eq("kind", "translation").eq("client_request_id", body.client_request_id))
+    authority = await _translation_authority(uid, message)
     if existing:
         if existing["request_fingerprint"] != fp:
             raise CommunityError("IDEMPOTENCY_CONFLICT", "This request key was already used with different content")
@@ -1232,12 +1244,23 @@ async def translate_message(uid: str, message_id: str, body: TranslationIn) -> d
     else:
         out = await _complete("community.translate", uid,
                               _TRANSLATE_SYSTEM.format(lang=body.target_language), message.get("body") or "")
+        # The provider can take seconds. A block, a moderation removal or a
+        # revoke followed by re-consent does not authorize this old operation.
+        latest = await _one("community_messages", lambda q: q.eq("id", message_id))
+        if not latest or any(latest.get(k) != message.get(k) for k in ("conversation_id", "sender_id", "body")):
+            raise _not_found("message")
+        if await _translation_authority(uid, latest) != authority:
+            raise CommunityError("CONSENT_REVOKED_OR_CHANGED", "Translation consent changed")
         row, _ = await _create_once(
             "community_ai_requests", match={"user_id": uid, "kind": "translation"},
             key_col="client_request_id", key=body.client_request_id, fingerprint=fp,
             row={"user_id": uid, "kind": "translation", "message_id": message_id,
                  "target_language": body.target_language, "output_text": out},
         )
+        # A revoke may have committed while the idempotent write was pending.
+        # Never return its result on the strength of the previous grant.
+        if authority is not None and await _translation_authority(uid, latest) != authority:
+            raise CommunityError("CONSENT_REVOKED_OR_CHANGED", "Translation consent changed")
     # A separate object: message.body is never overwritten.
     return {"message_id": message_id, "original": {"text": message.get("body") or "",
                                                      "language": message.get("language")},
@@ -1465,6 +1488,22 @@ async def _synthetic_bottle_targets(
     return bot_ranked[:fanout]
 
 
+async def _delivery_allowed(question: dict, recipient: str) -> bool:
+    """Recheck each selected recipient after ranking and any earlier deliveries."""
+    author = question["author_id"]
+    if recipient == author:
+        return False
+    active, profile, hidden, blocked = await asyncio.gather(
+        _select("community_questions", lambda q: q.eq("id", question["id"])
+                .eq("author_id", author).eq("status", "open"), fields="id"),
+        _select("community_profiles", lambda q: q.eq("user_id", recipient), fields="user_id"),
+        _select("community_preferences", lambda q: q.eq("user_id", recipient)
+                .eq("profile_hidden", True), fields="user_id"),
+        _blocked_between(author, recipient),
+    )
+    return bool(active and profile and not hidden and not any(blocked))
+
+
 async def _deliver(question: dict, *, verified_bot_ids: AbstractSet[str] | None = None, boosted: bool = False) -> int:
     """Hand a new question to up to DELIVERY_FANOUT parents (meeting D04).
 
@@ -1511,6 +1550,8 @@ async def _deliver(question: dict, *, verified_bot_ids: AbstractSet[str] | None 
     expires = _iso(_now() + timedelta(days=DELIVERY_TTL_DAYS))
     delivered = 0
     for recipient in chosen:
+        if recipient not in eligible or not await _delivery_allowed(question, recipient):
+            continue
         try:
             row = await _insert("community_question_deliveries", {
                 "question_id": question["id"], "recipient_id": recipient,
@@ -1558,6 +1599,8 @@ async def create_question(
             await _deliver(row)
         else:
             await _deliver(row, verified_bot_ids=verified_bot_ids, boosted=boosted)
+    # Do not echo an open or deleted question from a pre-ranking snapshot.
+    row, _ = await _visible_question(uid, str(row["id"]))
     deliveries = await _select("community_question_deliveries", lambda q: q.eq("question_id", row["id"]))
     return {
         "question": await _question_dto(uid, row),
@@ -1751,6 +1794,9 @@ async def respond(uid: str, delivery_id: str, body: ResponseIn) -> dict:
     question = await _one("community_questions", lambda q: q.eq("id", delivery["question_id"]))
     if not question or question["status"] != "open":
         raise CommunityError("QUESTION_CLOSED", "This question was closed")
+    if any(await _blocked_between(uid, question["author_id"])):
+        raise CommunityError("DELIVERY_LOCKED", "This question can no longer be answered",
+                             extra={"lock_reason": "unavailable"})
     try:
         reply, created = await _create_once(
             "community_replies", match={"author_id": uid}, key_col="client_request_id",
@@ -2173,14 +2219,18 @@ async def _revoke_ai(conv: Optional[dict], *, purpose: Optional[str] = None) -> 
     epoch = int(conv.get("ai_epoch") or 0)
     updated = await _update("community_conversations", {"ai_epoch": epoch + 1},
                             lambda q: q.eq("id", conv["id"]).eq("ai_epoch", epoch))
-    open_requests = await _select("community_ai_consent_requests", lambda q: q.eq("conversation_id", conv["id"]))
+    # Only retire the epoch observed by this operation. A new request can
+    # already be pending between the epoch increment and this cleanup.
+    open_requests = await _select("community_ai_consent_requests",
+                                  lambda q: q.eq("conversation_id", conv["id"]).eq("epoch", epoch))
     for req in open_requests:
         if req["state"] in ("pending", "effective"):
             new_state = "revoked" if (purpose is None or req["purpose"] == purpose) else "superseded"
             await _update("community_ai_consent_requests",
                           {"state": new_state, "revoked_at": _iso(),
                            "version": int(req.get("version") or 1) + 1},
-                          lambda q, r=req: q.eq("id", r["id"]))
+                          lambda q, r=req: q.eq("id", r["id"]).eq("epoch", epoch)
+                          .in_("state", ["pending", "effective"]))
     return updated[0] if updated else await _one("community_conversations", lambda q: q.eq("id", conv["id"]))
 
 
@@ -2274,8 +2324,9 @@ async def _member_conversation(uid: str, conversation_id: str) -> tuple[dict, st
 
 
 async def _may_message(uid: str, other: str) -> None:
-    i_blocked, they_blocked = await _blocked_between(uid, other)
-    rel = await _relationship(uid, other)
+    (i_blocked, they_blocked), rel = await asyncio.gather(
+        _blocked_between(uid, other), _relationship(uid, other),
+    )
     if i_blocked or they_blocked or (rel and rel["state"] != "active"):
         # A block always also disconnects, so "they blocked me" reads exactly
         # like "we are disconnected": the block itself is never disclosed.
@@ -2310,7 +2361,7 @@ def _conversation_summary(conv: dict, profile: Optional[dict],
         "relationship_state": "blocked_or_disconnected" if not can_send and rel else (rel or {}).get("state", "none"),
         "allowed_actions": ["send_message", "request_ai", "mark_read"] if can_send else ["mark_read"],
         **({"message_media_limit": ALPHA_MESSAGE_MEDIA_MAX} if runtime.is_alpha_backend() else {}),
-        "ai": {"effective": effective, "epoch": epoch},
+        "ai": {"effective": can_send and effective, "epoch": epoch},
         "last_message_seq": conv.get("last_message_seq"),
         "last_message_at": conv.get("last_message_at"),
     }
@@ -2494,6 +2545,7 @@ async def _inbox_items(uid: str, page: list[dict]) -> list[dict]:
                 fields="conversation_id,seq,sender_id,body,media_ids"),
         _select("community_conversations", lambda q: q.in_("id", ids)
                 .eq("community_ai_consent_requests.purpose", "conversation_notes")
+                .eq("community_ai_consent_requests.notice_version", AI_NOTICE_VERSION)
                 .in_("community_ai_consent_requests.epoch", epochs)
                 .in_("community_ai_consent_requests.state", ["pending", "effective"])
                 .order("created_at", desc=True, foreign_table="community_ai_consent_requests"),
@@ -2594,10 +2646,10 @@ async def patch_preferences(uid: str, body: PreferencesPatch) -> dict:
 
 # ── P25–P28 Two-party AI consent ─────────────────────────────────────────────
 
-async def _ai_state(conv: dict) -> dict:
+async def _ai_state(conv: dict, *, connected: bool = True) -> dict:
     epoch = int(conv.get("ai_epoch") or 0)
     requests = await _select("community_ai_consent_requests", lambda q: q.eq("conversation_id", conv["id"])
-                             .eq("epoch", epoch))
+                             .eq("epoch", epoch).eq("notice_version", AI_NOTICE_VERSION)) if connected else []
     purposes = {}
     for purpose in AI_PURPOSES:
         req = next((r for r in sorted(requests, key=lambda r: str(r.get("created_at") or ""), reverse=True)
@@ -2666,9 +2718,9 @@ async def decide_ai_consent(uid: str, request_id: str, body: ConsentDecisionIn) 
     if int(req["epoch"]) != int(conv.get("ai_epoch") or 0) or req["state"] in ("revoked", "superseded"):
         # An old sheet cannot restart consent that was revoked since.
         raise CommunityError("CONSENT_REVOKED_OR_CHANGED", "This consent request is no longer current")
-    if body.notice_version != req["notice_version"]:
+    if body.notice_version != AI_NOTICE_VERSION or req["notice_version"] != AI_NOTICE_VERSION:
         raise CommunityError("CONSENT_REVOKED_OR_CHANGED", "The consent notice changed",
-                             extra={"notice_version": req["notice_version"]})
+                             extra={"notice_version": AI_NOTICE_VERSION})
     _check_version(req, body.expected_version)
     if req["state"] == "declined":
         if body.decision == "decline":
@@ -2700,7 +2752,7 @@ async def decide_ai_consent(uid: str, request_id: str, body: ConsentDecisionIn) 
         req = await _versioned_update("community_ai_consent_requests", req,
                                       {"state": "declined", "decided_at": _iso()})
     elif allowed >= members:
-        # Effective from now on: nothing said before consent is covered.
+        # D12: with both decisions the grant also covers prior messages.
         req = await _versioned_update("community_ai_consent_requests", req,
                                       {"state": "effective", "decided_at": _iso(),
                                        "effective_from_seq": 0})  # D12: all content, history included
@@ -2720,7 +2772,14 @@ async def revoke_ai(uid: str, conversation_id: str, purpose: Optional[str] = Non
 
 async def ai_activity(uid: str, conversation_id: str) -> dict:
     conv, other = await _member_conversation(uid, conversation_id)
-    state = await _ai_state(conv)
+    connected = True
+    try:
+        await _may_message(uid, other)
+    except CommunityError as exc:
+        if exc.error_code not in ("BLOCKED_OR_DISCONNECTED", "RELATIONSHIP_NOT_ALLOWED"):
+            raise
+        connected = False
+    state = await _ai_state(conv, connected=connected)
     requests = {}
     for purpose, info in state["purposes"].items():
         if info["request_id"]:
@@ -2740,20 +2799,12 @@ async def ai_activity(uid: str, conversation_id: str) -> dict:
     if await bot_history_allowed(uid, other, requests["translation"]):
         result["purposes"]["translation"]["bot_history_allowed"] = True
     result["notes_offer_eligible"] = False
-    if requests["conversation_notes"] is not None:
+    if not connected or requests["conversation_notes"] is not None:
         return result
     # Include decisions hidden from the current epoch, including declines.
     prior_notes = await _one("community_ai_consent_requests", lambda q: q.eq("conversation_id", conversation_id)
                              .eq("purpose", "conversation_notes"))
-    if prior_notes is not None:
-        return result
-    try:
-        await _may_message(uid, other)
-    except CommunityError as exc:
-        if exc.error_code not in ("BLOCKED_OR_DISCONNECTED", "RELATIONSHIP_NOT_ALLOWED"):
-            raise
-    else:
-        result["notes_offer_eligible"] = True
+    result["notes_offer_eligible"] = prior_notes is None
     return result
 
 

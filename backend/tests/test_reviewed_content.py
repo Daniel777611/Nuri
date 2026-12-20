@@ -87,12 +87,15 @@ def test_local_matching_excludes_wrong_age_language_region_and_expired(monkeypat
 
 def test_local_activity_requires_confirmed_region_and_open_registration():
     activity = _row(content_id="local", content_type="U6", region_code="US-CA",
+                    activity_city="Oakland", activity_timezone="America/Los_Angeles",
+                    activity_start_at=NOW + timedelta(hours=4),
                     activity_end_at=NOW + timedelta(days=1), registration_status="open")
     select = lambda row, region: reviewed_content.select(
         [row], "睡眠倒退", age_months=4, language="zh-CN", region=region, now=NOW)
     assert select(activity, None) == []
     assert select(activity, "US-NY") == []
     assert len(select(activity, "US-CA")) == 1
+    assert select({**activity, "region_code": None}, "US-CA") == []
     assert select({**activity, "registration_status": "closed"}, "US-CA") == []
     assert select({**activity, "activity_end_at": NOW}, "US-CA") == []
 

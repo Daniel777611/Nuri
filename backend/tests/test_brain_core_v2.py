@@ -39,6 +39,10 @@ class _Query:
         self.filters.append((key, None))
         return self
 
+    def in_(self, key, values):
+        self.rows = [row for row in self.rows if row.get(key) in values]
+        return self
+
     def lte(self, *_):
         return self
 

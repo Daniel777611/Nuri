@@ -25,7 +25,7 @@ import os
 import re
 import uuid
 from datetime import date, datetime, time as dt_time, timedelta, timezone
-from typing import Optional
+from typing import Any, Optional
 
 import anyio
 
@@ -922,12 +922,17 @@ def follow_up_due_at(
     return (datetime.now(timezone.utc) + timedelta(days=days)).isoformat(), "inferred"
 
 
+# A reminder being drafted is still open for corrections and resolution.
+# Only the scheduler distinguishes an available item from an in-flight one.
+_OPEN_FOLLOW_UP_STATES = ("pending", "dispatching")
+
+
 async def upsert_follow_ups(
     items: list[dict], *, user_id: str, source_id: Optional[str],
     temporal_context: Optional[temporal.TemporalContext] = None,
     children: Optional[list[dict]] = None,
 ) -> None:
-    """One open follow-up per child and topic, matching the existing index."""
+    """Update the open follow-up for this child and topic, including drafts."""
     sb = runtime.get_supabase()
     if not sb or not items:
         return
@@ -944,7 +949,8 @@ async def upsert_follow_ups(
         try:
             def _open_query():
                 query = (sb.table("follow_ups").select("id,due_source")
-                         .eq("user_id", user_id).eq("topic", topic).eq("status", "pending"))
+                         .eq("user_id", user_id).eq("topic", topic)
+                         .in_("status", _OPEN_FOLLOW_UP_STATES))
                 return query.eq("child_id", child_id) if child_id else query.is_("child_id", "null")
             existing = await anyio.to_thread.run_sync(
                 lambda: _open_query().execute()
@@ -960,7 +966,8 @@ async def upsert_follow_ups(
                     patch.update({"due_at": due_at, "due_source": due_source})
                 await anyio.to_thread.run_sync(
                     lambda: sb.table("follow_ups").update(patch)
-                    .eq("id", row_id).eq("user_id", user_id).eq("status", "pending").execute()
+                    .eq("id", row_id).eq("user_id", user_id)
+                    .in_("status", _OPEN_FOLLOW_UP_STATES).execute()
                 )
             else:
                 row = {
@@ -996,7 +1003,19 @@ def _resolved_clauses(text: str):
 
 def resolved_topic(text: str, topic: str) -> bool:
     # “睡眠好了，但吃饭还没好” should not close the food reminder.
-    return bool(topic) and any(topic in clause for clause in _resolved_clauses(text))
+    if not topic:
+        return False
+    # A stored label like 睡眠问题 is often spoken as 睡眠好了. Require the
+    # resolution immediately after the stem, not a related topic like 睡眠环境.
+    stem = topic.removesuffix("问题")
+    for clause in _resolved_clauses(text):
+        if topic in clause:
+            return True
+        if stem != topic and len(stem) >= 2 and re.search(
+            re.escape(stem) + r"(?:已经|现在|目前)?(?:好了|解决了|恢复正常了)[。.\s]*$", clause,
+        ):
+            return True
+    return False
 
 
 def is_explicit_resolution(text: str) -> bool:
@@ -1015,6 +1034,16 @@ def _resolution_time(value: object) -> Optional[datetime]:
         return parsed.astimezone(timezone.utc) if parsed.tzinfo else None
     except (TypeError, ValueError):
         return None
+
+
+async def _asked_within_day(sb: Any, user_id: str) -> bool:
+    cutoff = datetime.now(timezone.utc) - timedelta(days=1)
+    recent = await anyio.to_thread.run_sync(
+        lambda: sb.table("follow_ups").select("id")
+        .eq("user_id", user_id).eq("status", "asked")
+        .gte("asked_at", cutoff.isoformat()).limit(1).execute()
+    )
+    return bool(recent.data)
 
 
 def _recent_resolution_context(prior: Optional[dict], current: dict) -> bool:
@@ -1085,7 +1114,7 @@ async def close_resolved_follow_ups(
     try:
         res = await anyio.to_thread.run_sync(
             lambda: sb.table("follow_ups").select("id,child_id,topic")
-            .eq("user_id", user_id).eq("status", "pending").execute()
+            .eq("user_id", user_id).in_("status", _OPEN_FOLLOW_UP_STATES).execute()
         )
         turns = [m for m in (history or []) if m.get("role") == "user"]
         current = turns[-1] if turns and str(turns[-1].get("text") or "") == parent_text else None
@@ -1097,13 +1126,13 @@ async def close_resolved_follow_ups(
         for row in res.data or []:
             if str(row["id"]) not in matched:
                 continue
-            await anyio.to_thread.run_sync(
+            result = await anyio.to_thread.run_sync(
                 lambda row_id=row["id"]: sb.table("follow_ups")
                 .update({"status": "done", "updated_at": now()})
                 .eq("id", row_id).eq("user_id", user_id)
-                .eq("status", "pending").execute()
+                .in_("status", _OPEN_FOLLOW_UP_STATES).execute()
             )
-            closed += 1
+            closed += int(bool(result.data))
         return closed
     except Exception as e:
         print(f"[warn] close_resolved_follow_ups: {e}")
@@ -1122,13 +1151,16 @@ async def follow_up_still_pending(user_id: str, item: dict) -> bool:
     if not sb:
         return False
     try:
+        expected_status = "dispatching" if item.get("_claimed") else "pending"
         res = await anyio.to_thread.run_sync(
             lambda: sb.table("follow_ups").select("id,child_id,topic,due_at,status,created_at")
             .eq("id", item["id"]).eq("user_id", user_id)
-            .eq("status", "pending").maybe_single().execute()
+            .eq("status", expected_status).maybe_single().execute()
         )
         row = res.data or {}
         if not row or str(row.get("child_id") or "") != str(item.get("child_id") or ""):
+            return False
+        if expected_status == "dispatching" and await _asked_within_day(sb, user_id):
             return False
         if str(row.get("topic") or "") != str(item.get("topic") or ""):
             return False
@@ -1141,12 +1173,16 @@ async def follow_up_still_pending(user_id: str, item: dict) -> bool:
         if not created_at:
             return False
         pending = await anyio.to_thread.run_sync(
-            lambda: sb.table("follow_ups").select("id,child_id,topic,due_at")
-            .eq("user_id", user_id).eq("status", "pending").execute()
+            lambda: sb.table("follow_ups").select("id,child_id,topic,due_at,status")
+            .eq("user_id", user_id).in_("status", _OPEN_FOLLOW_UP_STATES).execute()
         )
         pending_rows = list(pending.data or [])
+        if any(other.get("id") != row["id"] and other.get("child_id") == row.get("child_id")
+               and other.get("topic") == row.get("topic") for other in pending_rows):
+            return False
         refreshed = next((candidate for candidate in pending_rows if
             str(candidate.get("id") or "") == str(row["id"])
+            and candidate.get("status") == expected_status
             and str(candidate.get("child_id") or "") == str(row.get("child_id") or "")
             and str(candidate.get("topic") or "") == str(row.get("topic") or "")
         ), None)
@@ -1191,6 +1227,18 @@ async def follow_up_still_pending(user_id: str, item: dict) -> bool:
                     bound = str(row.get("child_id") or "")
                     if not bound or len(named) != 1 or str(named[0].get("id") or "") == bound:
                         return False
+        if item.get("_claimed"):
+            # The chat/background writer can close or revise the reminder while
+            # we read the sessions. Never send a draft for a different snapshot.
+            latest = await anyio.to_thread.run_sync(
+                lambda: sb.table("follow_ups").select("id,child_id,topic,due_at,note")
+                .eq("user_id", user_id).eq("id", item["id"])
+                .eq("status", "dispatching").maybe_single().execute()
+            )
+            return bool(latest and latest.data and all(
+                latest.data.get(key) == item.get(key)
+                for key in ("id", "child_id", "topic", "due_at", "note")
+            ))
         return True
     except Exception as e:
         print(f"[warn] follow_up_still_pending: {e}")
@@ -1236,7 +1284,7 @@ async def get_follow_up_context(
 
 
 async def take_due_follow_up(user_id: str) -> Optional[dict]:
-    """The single oldest due item for this family, expiring anything stale.
+    """Atomically claim the oldest due item for this family.
 
     One at a time, deliberately. A family can easily have five things due at
     once — sleep, solids, daycare, a check-up — and a digest of all five is a
@@ -1244,7 +1292,7 @@ async def take_due_follow_up(user_id: str) -> Optional[dict]:
     """
     sb = runtime.get_supabase()
     if not sb:
-        return None
+        return {"_suppressed": True}
     cutoff = (datetime.now(timezone.utc) - timedelta(days=FOLLOW_UP_EXPIRE_DAYS)).isoformat()
     try:
         # Aged-out items are retired first, so a long-abandoned topic can't sit
@@ -1253,19 +1301,69 @@ async def take_due_follow_up(user_id: str) -> Optional[dict]:
             lambda: sb.table("follow_ups").update({"status": "expired", "updated_at": now()})
             .eq("user_id", user_id).eq("status", "pending").lt("due_at", cutoff).execute()
         )
+        # A different scheduler may be composing or sending for this account.
+        # Do not take its next due item while that delivery is in flight.
+        busy = await anyio.to_thread.run_sync(
+            lambda: sb.table("follow_ups").select("id")
+            .eq("user_id", user_id).eq("status", "dispatching").limit(1).execute()
+        )
+        if busy.data:
+            return {"_suppressed": True}
+        # Re-running the daily trigger after a completed delivery must not
+        # advance to a second due topic for the same family.
+        if await _asked_within_day(sb, user_id):
+            return {"_suppressed": True}
         res = await anyio.to_thread.run_sync(
             lambda: sb.table("follow_ups").select("id,child_id,topic,note,due_at")
             .eq("user_id", user_id).eq("status", "pending")
-            .lte("due_at", now()).order("due_at").limit(1).execute()
+            .lte("due_at", now()).order("due_at").order("id").limit(1).execute()
         )
         rows = res.data or []
-        return rows[0] if rows else None
+        if not rows:
+            return None
+        candidate = rows[0]
+        # The update predicate is the cross-process claim. A second worker
+        # racing on the same row gets no returned row and must not send.
+        claimed = await anyio.to_thread.run_sync(
+            lambda: sb.table("follow_ups")
+            .update({"status": "dispatching", "updated_at": now()})
+            .eq("id", candidate["id"]).eq("user_id", user_id)
+            .eq("status", "pending").lte("due_at", now())
+            .select("id,child_id,topic,note,due_at,created_at").execute()
+        )
+        if not claimed.data:
+            return {"_suppressed": True}
+        claims = await anyio.to_thread.run_sync(
+            lambda: sb.table("follow_ups").select("id,due_at")
+            .eq("user_id", user_id).eq("status", "dispatching").execute()
+        )
+        winner = min(claims.data or [], key=lambda row: (str(row.get("due_at") or ""), str(row.get("id") or "")), default={})
+        if str(winner.get("id") or "") != str(candidate["id"]):
+            await release_follow_up_claim(candidate["id"], user_id=user_id)
+            return {"_suppressed": True}
+        return {**claimed.data[0], "_claimed": True}
     except Exception as e:
         print(f"[warn] take_due_follow_up {user_id}: {e}")
-        return None
+        return {"_suppressed": True}
 
 
-async def mark_follow_up_asked(follow_up_id: str, *, user_id: str) -> None:
+async def release_follow_up_claim(follow_up_id: str, *, user_id: str) -> None:
+    """Return an unsent claim to pending; never reset a later terminal state."""
+    sb = runtime.get_supabase()
+    if not sb:
+        return
+    try:
+        await anyio.to_thread.run_sync(
+            lambda: sb.table("follow_ups")
+            .update({"status": "pending", "updated_at": now()})
+            .eq("id", follow_up_id).eq("user_id", user_id)
+            .eq("status", "dispatching").execute()
+        )
+    except Exception as e:
+        print(f"[warn] release_follow_up_claim {follow_up_id}: {e}")
+
+
+async def mark_follow_up_asked(follow_up_id: str, *, user_id: str, claimed: bool = False) -> None:
     sb = runtime.get_supabase()
     if not sb:
         return
@@ -1277,7 +1375,8 @@ async def mark_follow_up_asked(follow_up_id: str, *, user_id: str) -> None:
                 "status": "asked", "asked_at": now_iso,
                 "updated_at": now_iso,
             })
-            .eq("id", follow_up_id).eq("user_id", user_id).eq("status", "pending").execute()
+            .eq("id", follow_up_id).eq("user_id", user_id)
+            .eq("status", "dispatching" if claimed else "pending").execute()
         )
     except Exception as e:
         print(f"[warn] mark_follow_up_asked {follow_up_id}: {e}")

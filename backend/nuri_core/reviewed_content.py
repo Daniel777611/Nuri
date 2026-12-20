@@ -12,13 +12,15 @@ import re
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from typing import Any, Callable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 TEST_REF = "kyxnnrmyzmdutqylsxpw"
 _SELECT = """select content_id, version_no, content_type, topic_key, title_zh,
     summary_zh, why_fit_zh, scenario, language_code, audio_language_code,
     subtitle_language_code, age_min_months, age_max_months, region_code,
-    risk_level, valid_from, valid_until, activity_start_at, activity_end_at,
+    risk_level, valid_from, valid_until, activity_city, activity_timezone,
+    activity_start_at, activity_end_at,
     registration_status, registration_closes_at, canonical_url,
     publisher_name, verification_id, verified_at, review_id, reviewed_at
   from nuri_content_pool.available_contents
@@ -190,9 +192,11 @@ def _eligible(row: dict, *, age_months: int | None, language: str,
     if not all(row.get(k) for k in ("content_id", "version_no", "verification_id",
                                     "review_id", "title_zh", "canonical_url")):
         return False
-    if _utc(row.get("verified_at")) is None or _utc(row.get("reviewed_at")) is None:
+    verified_at = _utc(row.get("verified_at"))
+    reviewed_at = _utc(row.get("reviewed_at"))
+    if verified_at is None or reviewed_at is None:
         return False
-    if _utc(row["verified_at"]) > now or _utc(row["reviewed_at"]) > now:
+    if verified_at > now or reviewed_at > now or reviewed_at < verified_at:
         return False
     valid_from, valid_until = _utc(row.get("valid_from")), _utc(row.get("valid_until"))
     if row.get("valid_until") is not None and valid_until is None:
@@ -223,13 +227,24 @@ def _eligible(row: dict, *, age_months: int | None, language: str,
     if item_region and (not region or item_region != region.strip().lower()):
         return False
     if row.get("content_type") == "U6":
-        if not region or row.get("registration_status") != "open":
+        if not item_region or not region or row.get("registration_status") != "open":
             return False
+        if not str(row.get("activity_city") or "").strip():
+            return False
+        timezone_name = str(row.get("activity_timezone") or "").strip()
+        if not timezone_name:
+            return False
+        try:
+            ZoneInfo(timezone_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            return False
+        start = _utc(row.get("activity_start_at"))
         end = _utc(row.get("activity_end_at"))
         close = _utc(row.get("registration_closes_at"))
         if row.get("registration_closes_at") is not None and close is None:
             return False
-        if end is None or end <= now or (close is not None and close <= now):
+        if (start is None or start <= now or end is None or end <= start
+                or (close is not None and close <= now)):
             return False
     return True
 
@@ -255,6 +270,22 @@ def select(rows: list[dict], query: str, *, age_months: int | None,
     return [row for _, row in ranked[:top_k]]
 
 
+def _local_schedule(row: dict) -> str:
+    """Render eligible activity instants in the venue's zone, not the server's."""
+    if row.get("content_type") != "U6":
+        return ""
+    zone = ZoneInfo(row["activity_timezone"].strip())
+
+    def local(key: str) -> str:
+        instant = _utc(row.get(key))
+        return instant.astimezone(zone).isoformat(" ", timespec="minutes") if instant else ""
+
+    start, end = local("activity_start_at"), local("activity_end_at")
+    deadline = local("registration_closes_at")
+    return (f"活动当地时间（{row['activity_city']}，{zone.key}）：{start} 至 {end}\n"
+            + (f"报名截止：{deadline}\n" if deadline else ""))
+
+
 def render(rows: list[dict]) -> str:
     """Only reviewed editorial summaries and original links enter the prompt."""
     if not rows:
@@ -269,6 +300,7 @@ def render(rows: list[dict]) -> str:
             f"{row['title_zh']}｜{row.get('publisher_name') or '原发布者'}\n"
             f"简介：{row.get('summary_zh') or ''}\n"
             f"适合原因：{row.get('why_fit_zh') or ''}\n"
+            f"{_local_schedule(row)}"
             f"原链接：{row['canonical_url']}"
         )
     return "\n\n".join(lines)

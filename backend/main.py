@@ -9344,23 +9344,38 @@ async def admin_trigger_daily_push(_: None = Depends(_require_admin)):
             # takes only the single oldest item — five things due at once is a
             # to-do list, not someone remembering to ask after you.
             follow_up = await core_family_store.take_due_follow_up(uid)
+            if follow_up and follow_up.get("_suppressed"):
+                continue
             if follow_up:
-                nickname = user.get("nickname") or "家长"
-                text = await core_dialogue_reply.compose_follow_up_message(nickname, follow_up)
-                if text:
+                claimed = bool(follow_up.get("_claimed"))
+                send_started = False
+                try:
+                    nickname = user.get("nickname") or "家长"
+                    text = await core_dialogue_reply.compose_follow_up_message(nickname, follow_up)
+                    if not text:
+                        continue
                     if not await _daily_contact_allowed(sb, uid, user["email"]):
                         continue
                     if not await core_family_store.follow_up_still_pending(uid, follow_up):
                         continue
+                    if not await _daily_contact_allowed(sb, uid, user["email"]):
+                        continue
+                    send_started = True
                     await anyio.to_thread.run_sync(
                         lambda _to=user["email"], _b=text:
                         _send_email_smtp(_to, "NURI 想问问你", _b)
                     )
-                    await core_family_store.mark_follow_up_asked(follow_up["id"], user_id=uid)
+                    if claimed:
+                        await core_family_store.mark_follow_up_asked(follow_up["id"], user_id=uid, claimed=True)
+                    else:
+                        await core_family_store.mark_follow_up_asked(follow_up["id"], user_id=uid)
                     sent += 1
                     continue
-                # Do not replace a failed or withdrawn follow-up with an unrelated email.
-                continue
+                finally:
+                    # An SMTP exception can have an unknown delivery outcome.
+                    # Keep that claim for reconciliation rather than resend it.
+                    if claimed and not send_started:
+                        await core_family_store.release_follow_up_claim(follow_up["id"], user_id=uid)
 
             # 1. Collect recent user messages from the last 5 sessions
             sessions_res = await anyio.to_thread.run_sync(
