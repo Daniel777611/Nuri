@@ -493,7 +493,7 @@ private struct ForYouPage: View {
                     history = ForYouHistory.read(userID: userID)
                     for record in records.reversed() { history.apply(record) }
                     history.persist(userID: userID)
-                case .history(let items):
+                case .history(let items, _):
                     remember(items)
                 case .failed:
                     failed = true
@@ -563,14 +563,21 @@ private struct ForYouDetail: View {
     @State private var captions: [String] = []
     private final class MotionClock { var deadline: TimeInterval = 0 }
     @State private var motion = MotionClock()
+    @State private var readerAtTop = true
     @State private var jumpVisible = false
     @State private var editorFocused = false
     @State private var galleryIndex = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showGallery = false
-    @State private var gallery: [URL] = []
+    private enum GalleryPage {
+        case remote(URL)
+        case poster(UIImage)
+    }
+    @State private var gallery: [GalleryPage] = []
+    @State private var resourceModalShown = false
     @State private var showingFeedback = false
     @State private var showingPlayer = false
+    @State private var listeningAlbum: String?
     @State private var recordedOpen = false
     @State private var attempt = 0
     @State private var activityUnavailable = false
@@ -660,6 +667,7 @@ private struct ForYouDetail: View {
         .foregroundStyle(ForYouColor.ink)
         .background { ForYouBackdrop() }
         .navigationBarHidden(true)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("alpha-push-reader")
         .task(id: attempt) {
             // Full-screen covers can re-trigger appearance. Keep the original
@@ -687,7 +695,11 @@ private struct ForYouDetail: View {
         .sheet(isPresented: $showingFeedback) {
             reasonSheet.modifier(PushSheetSize(height: 220, expandsToMedium: true))
         }
-        .fullScreenCover(isPresented: $showGallery) { galleryScreen }
+        .fullScreenCover(isPresented: $showGallery, onDismiss: {
+            gallery = []
+            captions = []
+            galleryIndex = 0
+        }) { galleryScreen }
         .sheet(isPresented: $choosingAlbum) {
             PushShelfPicker(userID: userID, item: article?.item ?? item, service: service,
                             onUnauthorized: onUnauthorized) {
@@ -697,8 +709,8 @@ private struct ForYouDetail: View {
         }
         .fullScreenCover(isPresented: $showingPlayer) {
             if let article, article.item.canListen {
-                ForYouNarrationPlayer(initial: article, today: today, userID: userID, service: service,
-                                     albumID: albumID, albumOldestFirst: albumOldestFirst,
+                ForYouNarrationPlayer(initial: article, today: albumID == nil ? today : [article.item],
+                                     userID: userID, service: service, albumID: listeningAlbum, albumOldestFirst: albumOldestFirst,
                                      onUnauthorized: onUnauthorized) {
                     reflect(ForYouHistory.read(userID: userID))
                     onHistoryChanged()
@@ -706,6 +718,19 @@ private struct ForYouDetail: View {
                 }
             }
         }
+    }
+
+    @MainActor private func listen(to article: ForYouArticle) {
+        // Resolve membership on each presentation. The user can move this item
+        // while the reader remains open. Never substitute the old album's first track.
+        listeningAlbum = nil
+#if !NURI_PUBLIC
+        if let albumID, ShelfStore.tracks(userID: userID, albumID: albumID, oldestFirst: albumOldestFirst)
+            .contains(where: { $0.shelfKey == article.item.shelfKey }) {
+            listeningAlbum = albumID
+        }
+#endif
+        showingPlayer = true
     }
 
     private func exitReader() {
@@ -722,7 +747,7 @@ private struct ForYouDetail: View {
     }
 
     private var covered: Bool {
-        branchActive || activeSources != nil || showGallery || showingPlayer || showingFeedback || choosingAlbum
+        branchActive || activeSources != nil || showGallery || showingPlayer || showingFeedback || choosingAlbum || resourceModalShown
     }
 
     private var canDiscuss: Bool {
@@ -730,14 +755,20 @@ private struct ForYouDetail: View {
     }
 
     private func reader(_ article: ForYouArticle) -> some View {
+        VStack(spacing: 0) {
+            if !article.isReading { readerBack }
+            readerScroll(article)
+        }
+        .background { ForYouBackdrop(asset: "PushUnifiedBackdrop") }
+    }
+
+    private func readerScroll(_ article: ForYouArticle) -> some View {
         GeometryReader { viewport in
             ZStack(alignment: .top) {
                 ScrollView {
                     VStack(spacing: 16) {
                         if article.isReading {
-                            readerHeading(article)
-                        } else {
-                            Color.clear.frame(height: max(64, viewport.safeAreaInsets.top))
+                            readerHeading(article).padding(.top, max(44, viewport.safeAreaInsets.top) + 20)
                         }
                         if !article.sourceAvailable {
                             Text(language.copy("Source unavailable. New feedback and questions are paused.",
@@ -760,13 +791,15 @@ private struct ForYouDetail: View {
                     }
                     .frame(width: max(0, viewport.size.width - NuriMetrics.pageInset * 2))
                     .padding(.horizontal, NuriMetrics.pageInset)
+                    .padding(.top, article.isReading ? 0 : 8)
                     .background(ScrollActivityProbe(memory: readingMemory) { event in
                         guard !covered else { return }
+                        if readerAtTop != event.atTop { readerAtTop = event.atTop }
                         if atEnd != event.atEnd { atEnd = event.atEnd }
                         if event.scrolling { markScrollActivity(touching: event.touching) }
-                    })
+                    }.allowsHitTesting(false).accessibilityHidden(true))
                 }
-                .ignoresSafeArea(.container, edges: .top)
+                .ignoresSafeArea(.container, edges: article.isReading ? .top : [])
                 .accessibilityIdentifier("articleScroll")
                 .modifier(InteractivePushKeyboard())
                 .simultaneousGesture(TapGesture().onEnded { markScrollActivity() })
@@ -786,14 +819,17 @@ private struct ForYouDetail: View {
                 }
             }
             .foregroundColor(NuriTheme.ink).tint(NuriTheme.accent)
-            .background { NuriBackground() }
             .overlay(alignment: .top) {
-                TopFade().frame(height: viewport.safeAreaInsets.top + 36)
-                    .offset(y: -viewport.safeAreaInsets.top)
+                if article.isReading {
+                    TopFade().frame(height: viewport.safeAreaInsets.top + 36)
+                        .offset(y: -viewport.safeAreaInsets.top)
+                }
             }
             .overlay(alignment: .topLeading) {
                 ZStack(alignment: .topLeading) {
-                    if jumpVisible || voiceOver {
+                    if article.isReading && readerAtTop {
+                        readerBack
+                    } else if article.isReading && (jumpVisible || voiceOver) {
                         Button(action: exitReader) {
                             NuriIcon(name: "chevron.left", size: 18)
                                 .frame(width: NuriMetrics.hitSize, height: NuriMetrics.hitSize)
@@ -808,9 +844,23 @@ private struct ForYouDetail: View {
                 }.animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: jumpVisible)
             }
             .accessibilityAction(.escape) { exitReader() }
-            .onAppear { readingMemory.setSuspended(covered); if !covered { readingMemory.restore() } }
-            .onChange(of: covered) { obscured in readingMemory.setSuspended(obscured) }
-            .onChange(of: editorFocused) { if !$0 && !covered { readingMemory.restore() } }
+            .onAppear {
+                readingMemory.setSuspended(covered)
+                if !covered {
+                    readingMemory.restore()
+                    markScrollActivity()
+                }
+            }
+            .onChange(of: covered) { obscured in
+                readingMemory.setSuspended(obscured)
+                if !obscured { markScrollActivity() }
+            }
+            .onChange(of: editorFocused) { focused in
+                if !focused && !covered {
+                    readingMemory.restore()
+                    markScrollActivity()
+                }
+            }
             .onDisappear { readingMemory.setSuspended(true); touching = false }
             .task(id: jumpVisible) {
                 guard jumpVisible else { return }
@@ -875,7 +925,7 @@ private struct ForYouDetail: View {
     }
 
     private func readerHeading(_ article: ForYouArticle) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 0) {
             if article.item.published != nil || article.item.canListen {
                 HStack(spacing: 8) {
                     if let date = article.item.published {
@@ -885,7 +935,7 @@ private struct ForYouDetail: View {
                     }
                     Spacer(minLength: 0)
                     if article.item.canListen {
-                        Button { showingPlayer = true } label: {
+                        Button { listen(to: article) } label: {
                             HStack(spacing: 4) {
                                 NuriIcon(name: "headphones", size: 16, tint: NuriTheme.ink)
                                 Text(language.copy("Listen", "听全文", "聽全文")).lineLimit(1)
@@ -897,7 +947,7 @@ private struct ForYouDetail: View {
                         }.buttonStyle(.plain).accessibilityIdentifier("push-article-listen")
                             .fixedSize()
                     }
-                }
+                }.padding(.trailing, -NuriMetrics.cardInset)
             }
             Text(article.item.title).font(NuriTheme.font(32, bold: true, serif: true))
                 .fixedSize(horizontal: false, vertical: true)
@@ -906,14 +956,16 @@ private struct ForYouDetail: View {
                 .accessibilityAddTraits(.isHeader)
             Text(readingLabel(article))
                 .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+                .padding(.top, 6)
         }
-        .padding(.horizontal, NuriMetrics.cardInset).padding(.top, 64).padding(.bottom, 12)
+        .padding(.horizontal, NuriMetrics.cardInset).padding(.bottom, 12)
     }
 
     @ViewBuilder private func story(_ article: ForYouArticle) -> some View {
         if !article.isReading {
             LabResourceContent(article: article, language: language, showSources: presentSources,
-                               openSource: openArticleLink, showGallery: openGallery)
+                               openSource: openArticleLink, showPoster: openPoster,
+                               presentationChanged: { resourceModalShown = $0 })
         } else if article.item.reference.kind == .dailyVideo || article.item.reference.template == "U3" {
             mediaGuide(article)
         } else if article.item.reference.kind == .dailyPost {
@@ -938,7 +990,7 @@ private struct ForYouDetail: View {
             Button { presentSources(article.links) } label: {
                 HStack(spacing: 8) {
                     Text(language.copy("Compiled by Nuri · \(count) sources", "Nuri整理 · 参考 \(count) 篇内容", "Nuri整理 · 參考 \(count) 篇內容"))
-                    NuriIcon(name: "chevron.right", size: 20)
+                    NuriIcon(name: "chevron.right", size: 16)
                 }.font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary).frame(minHeight: 32)
             }.buttonStyle(StableButtonStyle()).accessibilityIdentifier("openSources")
         } else {
@@ -955,7 +1007,7 @@ private struct ForYouDetail: View {
         if let first = links.first {
             Button { presentSources(links) } label: {
                 HStack(spacing: 6) {
-                    readerSourceThumbnail(first, side: 26)
+                    readerSourceThumbnail(first, side: 20)
                     if links.count > 1 { Text("+\(links.count - 1)").font(NuriTheme.font(12)) }
                 }.padding(.horizontal, 8).padding(.vertical, 6).background(ForYouColor.sourcePaper, in: Capsule())
             }.buttonStyle(StableButtonStyle()).frame(minHeight: 44)
@@ -968,12 +1020,15 @@ private struct ForYouDetail: View {
     }
 
     private func tips(_ article: ForYouArticle) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 20) {
             sourceIntro(article)
             if article.sections.isEmpty, let summary = article.item.summary {
                 paragraph(summary)
             }
-            if article.sections.isEmpty, let cover = article.item.image { images([cover], caption: article.item.title, stack: true) }
+            // A card-level cover does not make the image evidence for the first tip.
+            if let cover = article.item.image, !article.sections.contains(where: { $0.images.contains(cover) }) {
+                images([cover], caption: article.item.title, stack: true)
+            }
             VStack(spacing: 0) {
                 ForEach(Array(article.sections.enumerated()), id: \.offset) { index, point in
                     HStack(alignment: .top, spacing: 12) {
@@ -986,8 +1041,7 @@ private struct ForYouDetail: View {
                             }
                             paragraph(point.body)
                             citation(point.links)
-                            let pictures = index == 0 && point.images.isEmpty ? article.item.image.map { [$0] } ?? [] : point.images
-                            if !pictures.isEmpty { images(pictures, caption: point.title ?? article.item.title, stack: true) }
+                            if !point.images.isEmpty { images(point.images, caption: point.title ?? article.item.title, stack: true) }
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, index == article.sections.count - 1 ? 0 : 24)
                     }.background(alignment: .topLeading) {
                         if index < article.sections.count - 1 {
@@ -1005,13 +1059,17 @@ private struct ForYouDetail: View {
     }
 
     @ViewBuilder private func longArticle(_ article: ForYouArticle) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sourceIntro(article)
+        VStack(alignment: .leading, spacing: 20) {
+            let coverFirst = article.sourceAvailable && article.links.isEmpty &&
+                article.sections.first?.title == nil && article.item.image != nil
+            if !coverFirst { sourceIntro(article) }
+            if coverFirst, let image = article.item.image, article.sections.first?.images.contains(image) != true {
+                images([image], caption: article.item.title)
+            }
             if let first = article.sections.first, first.title == nil {
                 chapterContent(first)
-                    .padding(.bottom, article.item.image == nil ? 0 : 26)
             }
-            if let image = article.item.image, article.sections.first?.images.contains(image) != true {
+            if !coverFirst, let image = article.item.image, article.sections.first?.images.contains(image) != true {
                 images([image], caption: article.item.title)
             }
             VStack(spacing: 0) {
@@ -1083,7 +1141,7 @@ private struct ForYouDetail: View {
                         .fixedSize(horizontal: false, vertical: true)
                 } else { paragraph(text) }
             }
-            if !section.images.isEmpty { images(section.images, caption: section.title ?? item.title) }
+            if !section.images.isEmpty { images(section.images, caption: section.title ?? item.title, chapter: true) }
             if !section.links.isEmpty {
                 HStack(spacing: 6) {
                     if let note = section.citationCaption { paragraph(note).foregroundColor(NuriTheme.secondary) }
@@ -1092,6 +1150,8 @@ private struct ForYouDetail: View {
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
+
+    @ScaledMetric(relativeTo: .body) private var episodeColumnWidth: CGFloat = 144
 
     private func mediaGuide(_ article: ForYouArticle) -> some View {
         let video = article.item.reference.kind == .dailyVideo
@@ -1117,9 +1177,17 @@ private struct ForYouDetail: View {
                 } else {
                     Text(language.copy("Original podcast", "原播客", "原播客"))
                         .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
-                    VStack(alignment: .leading, spacing: 14) {
-                        podcastArtwork(article).aspectRatio(1, contentMode: .fit)
-                        mediaMetadata(article)
+                    if #available(iOS 16, *) {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .top, spacing: 14) {
+                                podcastArtwork(article).frame(width: 128, height: 128)
+                                mediaMetadata(article)
+                                    .frame(idealWidth: episodeColumnWidth, maxWidth: .infinity, alignment: .leading)
+                            }
+                            stackedPodcast(article)
+                        }
+                    } else {
+                        stackedPodcast(article)
                     }
                 }
                 Button { openOriginal(article) } label: {
@@ -1158,11 +1226,19 @@ private struct ForYouDetail: View {
         }.modifier(CardSurface())
     }
 
+    private func stackedPodcast(_ article: ForYouArticle) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            podcastArtwork(article).aspectRatio(1, contentMode: .fit)
+            mediaMetadata(article)
+        }
+    }
+
     private func podcastArtwork(_ article: ForYouArticle) -> some View {
         let link = article.links.first
         let name = link?.publisher ?? link?.title?.split(separator: "\n").first.map(String.init) ?? article.item.title
-        return PushArtwork(primary: article.item.image ?? link?.thumbnail, page: article.item.previewPage,
-                           purpose: .cover, podcastName: name, podcastHost: article.item.source)
+        return PushArtwork(primary: link?.thumbnail ?? article.item.image, page: article.item.previewPage,
+                           purpose: .cover, podcastName: name,
+                           podcastHost: article.item.source == name ? nil : article.item.source)
             .clipShape(RoundedRectangle(cornerRadius: 16))
     }
 
@@ -1240,13 +1316,33 @@ private struct ForYouDetail: View {
                 for url in section.images { labels[url] = section.title }
             }
         }
-        gallery = pages
+        gallery = pages.map(GalleryPage.remote)
         captions = pages.map { article?.imageCaptions[$0] ?? labels[$0] ?? article?.item.title ?? title }
         galleryIndex = pages.firstIndex(of: images[0]) ?? 0
         showGallery = true
     }
 
-    private func images(_ urls: [URL], caption: String, stack: Bool = false) -> some View {
+    private func openPoster(_ image: UIImage) {
+        guard let article, article.sourceAvailable else { return }
+        let extras = article.resourceImages.filter { $0 != article.item.image }
+        gallery = [.poster(image)] + extras.map(GalleryPage.remote)
+        captions = [article.item.image.flatMap { article.imageCaptions[$0] } ?? article.item.title]
+            + extras.map { article.imageCaptions[$0] ?? article.item.title }
+        galleryIndex = 0
+        showGallery = true
+    }
+
+    @ViewBuilder private func galleryPage(_ page: GalleryPage) -> some View {
+        switch page {
+        case .remote(let url):
+            mediaImage(url, radius: 24, fit: true)
+        case .poster(let image):
+            Image(uiImage: image).resizable().scaledToFit()
+                .clipShape(RoundedRectangle(cornerRadius: 24))
+        }
+    }
+
+    private func images(_ urls: [URL], caption: String, stack: Bool = false, chapter: Bool = false) -> some View {
         Button { openGallery(urls, caption) } label: {
             if stack {
                 GeometryReader { geometry in
@@ -1254,17 +1350,19 @@ private struct ForYouDetail: View {
                         ForEach((0..<min(urls.count, 3)).reversed(), id: \.self) { index in
                             mediaImage(urls[index], radius: 16)
                                 .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white, lineWidth: 3))
-                                .frame(width: max(0, geometry.size.width - 35), height: 152)
+                                .frame(width: max(0, geometry.size.width - 30), height: 146)
                                 .rotationEffect(.degrees(index == 0 ? -2 : Double(index * 3)))
-                                .offset(x: CGFloat(index * 18) - 16, y: CGFloat(index * 5) - 14)
+                                .offset(x: CGFloat(index * 10) - 24, y: CGFloat(index * 5) - 14)
                                 .shadow(color: NuriTheme.ink.opacity(0.1), radius: 4, y: 3)
                         }
                         HStack(spacing: 4) {
                             Text(language.copy("\(urls.count) photos", "\(urls.count) 张", "\(urls.count) 張")).font(NuriTheme.font(12))
-                            NuriIcon(name: "chevron.right", size: 20)
+                            NuriIcon(name: "chevron.right", size: 16)
                         }.padding(.horizontal, 10).frame(height: 30).background(.white.opacity(0.95), in: Capsule())
                     }.frame(width: geometry.size.width, height: geometry.size.height)
                 }.frame(height: 170).contentShape(Rectangle())
+            } else if chapter {
+                mediaImage(urls.first, radius: 20).aspectRatio(1.5, contentMode: .fit).contentShape(Rectangle())
             } else {
                 mediaImage(urls.first, radius: 24).frame(height: 251).contentShape(Rectangle())
             }
@@ -1287,8 +1385,9 @@ private struct ForYouDetail: View {
         VStack(spacing: 20) {
             TabView(selection: $galleryIndex) {
                 ForEach(gallery.indices, id: \.self) { index in
-                    mediaImage(gallery[index], radius: 24, fit: true)
+                    galleryPage(gallery[index])
                         .aspectRatio(1.5, contentMode: .fit)
+                        .saturation(article?.item.hasEnded() == true ? 0 : 1)
                         .padding(20).tag(index)
                         .accessibilityLabel(captions.indices.contains(index) ? captions[index] : "")
                 }
@@ -1313,7 +1412,9 @@ private struct ForYouDetail: View {
         }
         .background(Color(red: 1, green: 0.98, blue: 0.95).ignoresSafeArea())
         .foregroundColor(NuriTheme.ink)
-        .navigationTitle(language.copy("Article images", "文章配图", "文章配圖"))
+        .navigationTitle(article?.eventInfo != nil ? language.copy("Event images", "活动配图", "活動配圖") :
+                         article?.recallInfo != nil ? language.copy("Product images", "产品配图", "產品配圖") :
+                         language.copy("Article images", "文章配图", "文章配圖"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
@@ -1546,7 +1647,7 @@ private struct ForYouDetail: View {
             }
             if let next, !recordedOpen {
                 recordedOpen = true
-                showingPlayer = openListening && next.item.canListen
+                if openListening && next.item.canListen { listen(to: next) }
                 Task { await service.record(next.item.reference, event: "card_open") }
             }
         } catch AlphaAPIError.unauthorized {
@@ -1666,10 +1767,11 @@ private struct ForYouListenLabel: View {
     }
 }
 
-private struct ForYouBackdrop: View {
+struct ForYouBackdrop: View {
+    var asset: String = "AlphaPushBackdrop"
     var body: some View {
         GeometryReader { geometry in
-            Image("AlphaPushBackdrop")
+            Image(decorative: asset)
                 .resizable()
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 .clipped()
@@ -1874,6 +1976,7 @@ private struct ForYouItem: Identifiable, Codable, Sendable {
     var endedByServer: Bool?
 #if !NURI_PUBLIC
     var eventSource: AlphaEventTranslations.Source?
+    var shelfMinutes: Int?
 #endif
     func hasEnded(at date: Date = .now) -> Bool {
         reference.kind == .localActivity && (endedByServer == true || (activityEnd.map { date >= $0 } ?? false))
@@ -1907,7 +2010,11 @@ private struct ForYouHistory: Codable {
         if disliked == nil { disliked = [] }
         if reasonSets == nil { reasonSets = [:] }
         revisions?[key] = record.revision
-        let candidate = ([known].compactMap { $0 } + saved + recent).first { $0.reference.link().key == key }
+        var available = [known].compactMap { $0 } + saved + recent
+#if !NURI_PUBLIC
+        available += deliveries ?? []
+#endif
+        let candidate = available.first { $0.reference.link().key == key }
         let item = candidate ?? ForYouItem(reference: ref, title: record.title ?? ref.label(ForYouLanguage(AlphaLanguage.serverCode)))
         hiddenKeys?.removeAll { $0 == item.id }
         let prior = saved.firstIndex { $0.reference.link().key == key }
@@ -1962,6 +2069,9 @@ private struct ForYouHistory: Codable {
                 if item.image == nil { item.image = existing.image }
                 if item.summary == nil { item.summary = existing.summary }
                 if item.source == nil { item.source = existing.source }
+#if !NURI_PUBLIC
+                item.shelfMinutes = item.shelfMinutes ?? existing.shelfMinutes
+#endif
                 item.seenAt = min(item.seenAt, existing.seenAt)
             }
             if item.activityEnd != nil { updateActivityTime(from: item) }
@@ -1976,7 +2086,7 @@ private struct ForYouHistory: Codable {
 
 private struct ForYouArticle: Sendable {
     struct Section: Sendable {
-        let title: String?
+        var title: String?
         let body: String
         var links: [Source] = []
         var images: [URL] = []
@@ -2004,6 +2114,7 @@ private struct ForYouArticle: Sendable {
     var readingMinutes: Int?
     var summarySources: [Source] = []
     var imageCaptions: [URL: String] = [:]
+    var resourceImages: [URL] = []
     var durationLabel: String? {
         guard let seconds = mediaSeconds, seconds > 0 else { return nil }
         return String(format: "%02d:%02d", seconds / 60, seconds % 60)
@@ -2025,7 +2136,7 @@ private struct ForYouArticle: Sendable {
 private enum ForYouRefresh: Sendable {
     case cards(ForYouKind, [ForYouItem], Bool)
     case feedback([PushFeedbackRecord])
-    case history([ForYouItem])
+    case history([ForYouItem], incomplete: Bool = false)
     case failed
     case unauthorized
 }
@@ -2188,19 +2299,28 @@ private struct ForYouService: Sendable {
                 return known == nil || (sent >= cutoff && known?.contains($0.id) != true)
             }.prefix(known == nil ? 12 : limit))
             var items: [ForYouItem] = []
+            var incomplete = false
             for offset in stride(from: 0, to: deliveries.count, by: 6) {
                 guard !Task.isCancelled else { break }
                 let batch = Array(deliveries.dropFirst(offset).prefix(6))
+                // Preserve successful rows even when a sibling request times out.
                 try await withThrowingTaskGroup(of: ForYouItem?.self) { group in
                     for delivery in batch {
                         group.addTask { try await deliveredItem(delivery) }
                     }
-                    for try await item in group {
-                        if let item { items.append(item) }
+                    while let result = await group.nextResult() {
+                        switch result {
+                        case .success(let item):
+                            if let item { items.append(item) }
+                        case .failure(AlphaAPIError.unauthorized):
+                            throw AlphaAPIError.unauthorized
+                        case .failure:
+                            incomplete = true
+                        }
                     }
                 }
             }
-            return .history(items)
+            return .history(items, incomplete: incomplete)
         } catch AlphaAPIError.unauthorized {
             return .unauthorized
         } catch {
@@ -2226,9 +2346,8 @@ private struct ForYouService: Sendable {
                              previewPage: kind == .localActivity && target.event_source_verified == true &&
                                 (target.source_status == nil || target.source_status == "available")
                                 ? officialEventURL(target.source_url) : nil)
-        } catch AlphaAPIError.unauthorized {
-            throw AlphaAPIError.unauthorized
-        } catch {
+        } catch AlphaAPIError.http(404, _), AlphaAPIError.http(410, _) {
+            // Deleted notifications should not keep the retry banner visible.
             return nil
         }
     }
@@ -2316,6 +2435,27 @@ private struct ForYouService: Sendable {
             }
             let assets = Dictionary((card.assets ?? []).map { ($0.asset_id, $0) }, uniquingKeysWith: { first, _ in first })
             var captions: [URL: String] = [:]
+            // A block can bind sources directly or through reviewed citation IDs.
+            // Never substitute whole-article sources when no binding exists.
+            func sourceIDs(for block: ForYouWireCard.Block) -> [String] {
+                let citations = (card.citations ?? []).filter {
+                    block.citation_ids?.contains($0.citation_id) == true &&
+                        ($0.block_id == nil || $0.block_id == block.block_id)
+                }
+                return (block.source_ids ?? []) + citations.map(\.source_id)
+            }
+            func boundLinks(_ ids: [String]) -> [ForYouArticle.Source] {
+                var unique = Set<URL>()
+                return ids.compactMap { indexed[$0] }.filter { unique.insert($0.url).inserted }
+            }
+            if kind == .personalized, let summary = result.item.summary {
+                let matches = (card.blocks ?? []).filter {
+                    $0.kind == "summary" && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == summary
+                }
+                if matches.count == 1, let block = matches.first {
+                    result.summarySources = boundLinks(sourceIDs(for: block))
+                }
+            }
             // Only attach links to a matching, explicitly bound server block.
             for i in result.sections.indices {
                 let section = result.sections[i]
@@ -2327,20 +2467,33 @@ private struct ForYouService: Sendable {
                     return block.kind == "guide" && kind == .personalized
                 }
                 guard matches.count == 1, let block = matches.first else { continue }
-                let citations = (card.citations ?? []).filter { block.citation_ids?.contains($0.citation_id) == true }
-                var unique = Set<URL>()
-                let links = ((block.source_ids ?? []) + citations.map(\.source_id)).compactMap { indexed[$0] }
-                result.sections[i].links = links.filter { unique.insert($0.url).inserted }
+                let ids = sourceIDs(for: block)
+                if section.title == nil { result.sections[i].title = clean(block.title, limit: 360) }
+                result.sections[i].links = boundLinks(ids)
                 let linkedImages = (block.asset_ids ?? []).compactMap { assets[$0] }
                 var seenImages = Set<URL>()
                 result.sections[i].images = linkedImages.compactMap { asset in
-                    guard block.source_ids?.contains(asset.source_id) == true, indexed[asset.source_id] != nil,
+                    guard ids.contains(asset.source_id), indexed[asset.source_id] != nil,
                           let url = safeURL(asset.url), seenImages.insert(url).inserted else { return nil }
                     if let caption = clean(asset.alt, limit: 360) { captions[url] = caption }
                     return url
                 }
             }
             result.imageCaptions = captions
+        }
+        // Resource galleries use the verified event/recall's own photos only.
+        // Never treat a registration page or an unrelated source as its album.
+        if !result.isReading, result.sourceAvailable, let primary = card.primary_source_id,
+           !primary.isEmpty, let source = result.links.first,
+           let index = card.source_index, index.filter({ $0.source_id == primary }).count == 1,
+           let record = index.first(where: { $0.source_id == primary }), safeURL(record.url) == source.url {
+            var seen = Set<URL>()
+            for asset in card.assets ?? [] where asset.source_id == primary {
+                guard let url = safeURL(asset.url), seen.insert(url).inserted else { continue }
+                result.resourceImages.append(url)
+                result.imageCaptions[url] = clean(asset.alt, limit: 360)
+            }
+            if result.item.image == nil { result.item.image = result.resourceImages.first }
         }
         // Use only the validated episode or video, never a secondary citation.
         if result.sourceAvailable, kind == .dailyVideo || result.item.reference.template == "U3" {
@@ -2365,7 +2518,14 @@ private struct ForYouService: Sendable {
             }
         }
         result.mediaSeconds = card.original_media?.duration_seconds?.value ?? card.duration_seconds?.value
-        result.readingMinutes = card.reading_minutes?.value.flatMap { $0 <= 600 ? $0 : nil }
+        result.readingMinutes = card.reading_minutes?.value.flatMap { (1...600).contains($0) ? $0 : nil }
+#if !NURI_PUBLIC
+        result.item.shelfMinutes = result.readingMinutes
+        if result.item.shelfMinutes == nil, result.item.shelfAudio, !result.bodyText.isEmpty {
+            let rate = language.code == "en" ? 1050.0 : 350.0
+            result.item.shelfMinutes = max(1, Int(ceil(Double(result.bodyText.count) / rate)))
+        }
+#endif
         let locales = kind == .personalized ? [card.preferred_locale, card.locale] : [card.locale]
         result.item.contentLanguage = locales.compactMap { $0 }
             .first { ["en", "zh-CN", "zh-TW"].contains($0) }
@@ -2414,7 +2574,7 @@ private struct ForYouService: Sendable {
                 return piece
             }
             if let caution = section(card.caution), !takeaways.isEmpty { takeaways.append(caution) }
-            let fullSections = sections(card.long_form?.sections)
+            let fullSections = sections(card.long_form?.sections ?? card.sections)
             guard !links.isEmpty, summary != nil || !takeaways.isEmpty || !fullSections.isEmpty else { return nil }
             let cover: URL?
             if let origin = dailyPostURL(card.source_url), let host = origin.host?.lowercased() {
@@ -2432,8 +2592,8 @@ private struct ForYouService: Sendable {
             let points = clean(card.key_points)
             let synopsis = clean(card.summary)
             let summary = points ?? synopsis
-            var guide: [ForYouArticle.Section] = []
-            if let synopsis, points != nil, synopsis != points {
+            var guide = sections(card.sections ?? card.long_form?.sections)
+            if guide.isEmpty, let synopsis, points != nil, synopsis != points {
                 guide = [.init(title: nil, body: synopsis)]
             }
             return ForYouArticle(item: ForYouItem(reference: ref, title: title, summary: summary,
@@ -2521,8 +2681,11 @@ private struct ForYouService: Sendable {
         if reference.template == "U3" || card.original_media?.kind == "podcast" {
             if let original = card.original_media, original.kind == "podcast", original.source_verified == true,
                let url = safeURL(original.url), let episode = clean(original.title), let publisher = clean(original.publisher) {
-                source = publisher
-                links = [.init(title: episode, url: url, publisher: source)] + links.filter { $0.url != url }
+                // Keep the host distinct from the show name. Both values must
+                // come from the verified episode, never another citation.
+                source = clean(original.host) ?? clean(original.author) ?? publisher
+                let cover = safeURL(original.cover_url) ?? links.first(where: { $0.url == url })?.thumbnail
+                links = [.init(title: episode, url: url, publisher: publisher, thumbnail: cover)] + links.filter { $0.url != url }
             } else { links = [] }
         }
         if details.isEmpty {
@@ -2731,6 +2894,9 @@ private struct ForYouWireCard: Decodable, Sendable {
         let url: String?
         let title: String?
         let publisher: String?
+        let host: String?
+        let author: String?
+        let cover_url: String?
     }
 
     let id: String?
@@ -2769,6 +2935,7 @@ private struct ForYouWireCard: Decodable, Sendable {
     let prepared_content_set_id: String?
     struct Block: Decodable, Sendable {
         let block_id: String
+        let title: String?
         let kind: String?
         let text: String
         let source_ids: [String]?
@@ -2777,6 +2944,7 @@ private struct ForYouWireCard: Decodable, Sendable {
     }
     struct Citation: Decodable, Sendable {
         let citation_id: String
+        let block_id: String?
         let source_id: String
         let url: String?
         let title: String?
@@ -2867,6 +3035,19 @@ private struct LabEventInfo: Sendable {
         label(start, "HH:mm", language) + "–" + label(end, sameDay ? "HH:mm" : "yyyy.MM.dd HH:mm", language)
     }
 
+    func audience(_ language: ForYouLanguage) -> String? {
+        let seconds = end.timeIntervalSince(start)
+        guard sameDay, seconds > 0, seconds.truncatingRemainder(dividingBy: 60) == 0 else { return age }
+        let minutes = Int(seconds / 60)
+        let duration = language.copy("\(minutes) min", "\(minutes) 分钟", "\(minutes) 分鐘")
+        // Some providers already include a localized duration in the audience field.
+        if let age, age.range(of: #"(?i)(?<![0-9])\#(minutes)\s*(?:分钟|分鐘|min(?:ute)?s?\b)"#,
+                              options: .regularExpression) != nil {
+            return age
+        }
+        return [age, duration].compactMap { $0 }.joined(separator: " · ")
+    }
+
     func timeline(_ language: ForYouLanguage) -> [Step] {
         if !schedule.isEmpty { return schedule }
         return [
@@ -2907,7 +3088,8 @@ private struct LabResourceContent: View {
     let language: ForYouLanguage
     let showSources: ([ForYouArticle.Source]) -> Void
     let openSource: (URL) -> Void
-    let showGallery: ([URL], String) -> Void
+    let showPoster: (UIImage) -> Void
+    let presentationChanged: (Bool) -> Void
     @State private var presenting = false
 
     private var actionURL: URL? {
@@ -2922,6 +3104,7 @@ private struct LabResourceContent: View {
             else if let recall = article.recallInfo { recallCards(recall) }
             else { Text(c("Details unavailable", "详情暂不可用", "詳情暫不可用")).modifier(CardSurface()) }
         }
+        .onChange(of: presenting) { presentationChanged($0) }
         .sheet(isPresented: $presenting) {
             NavigationView {
                 ScrollView {
@@ -2946,10 +3129,9 @@ private struct LabResourceContent: View {
     }
 
     @State private var poster: UIImage?
-    @State private var zoomPoster = false
 
     private func artwork(radius: CGFloat) -> some View {
-        Button { zoomPoster = poster != nil } label: {
+        Button { if let poster { showPoster(poster) } } label: {
             PushArtwork(primary: article.item.image, page: article.item.previewPage, purpose: article.item.artworkPurpose,
                         onImage: { poster = $0 })
                 .saturation(article.item.hasEnded() ? 0 : 1)
@@ -2958,21 +3140,6 @@ private struct LabResourceContent: View {
         .buttonStyle(.plain).disabled(poster == nil)
         .accessibilityLabel(c("View image", "查看配图", "查看配圖"))
         .accessibilityIdentifier("push-poster")
-        .fullScreenCover(isPresented: $zoomPoster) {
-            VStack(spacing: 0) {
-                HStack {
-                    Spacer()
-                    Button { zoomPoster = false } label: {
-                        Text(c("Close", "关闭", "關閉")).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityIdentifier("closePoster")
-                }.padding(.horizontal, 16)
-                if let poster {
-                    Image(uiImage: poster).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .saturation(article.item.hasEnded() ? 0 : 1)
-                }
-            }.background(NuriBackground()).foregroundColor(NuriTheme.ink)
-                .accessibilityAction(.escape) { zoomPoster = false }
-        }
     }
 
     private func eventCards(_ event: LabEventInfo) -> some View {
@@ -2996,7 +3163,7 @@ private struct LabResourceContent: View {
                     Text(article.item.title).font(NuriTheme.font(32, bold: true, serif: true)).foregroundColor(NuriTheme.title)
                         .lineSpacing(0)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text([article.venue?.name, event.age].compactMap { $0 }.joined(separator: "\n"))
+                    Text([article.venue?.name, event.audience(language)].compactMap { $0 }.joined(separator: "\n"))
                         .font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing).foregroundColor(NuriTheme.secondary)
                 }
             } lower: {
@@ -3076,12 +3243,12 @@ private struct LabResourceContent: View {
                     Spacer()
                     Text(recall.updated).font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
                 }
-                Text(article.item.title).font(NuriTheme.font(28, bold: true)).fixedSize(horizontal: false, vertical: true)
+                Text(article.item.title).font(NuriTheme.font(32, bold: true)).fixedSize(horizontal: false, vertical: true)
                 if let risk = article.item.summary {
                     Text(risk).font(NuriTheme.font(16)).lineSpacing(NuriMetrics.bodyLineSpacing).textSelection(.enabled)
                 }
                 HStack(spacing: 16) {
-                    artwork(radius: 12).frame(width: 106, height: 106)
+                    artwork(radius: 12).frame(width: 100, height: 106)
                     VStack(alignment: .leading, spacing: 6) {
                         Text(recall.manufacturer).font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
                         Text(recall.product).font(NuriTheme.font(18, bold: true))
@@ -3534,11 +3701,11 @@ private enum ForYouRepeatMode {
         }
     }
 
-    func cycled(inAlbum: Bool) -> Self {
+    func cycled(inAlbum _: Bool) -> Self {
         switch self {
         case .once: return .playlist
         case .playlist: return .single
-        case .single: return inAlbum ? .playlist : .once
+        case .single: return .once
         }
     }
 
@@ -3602,7 +3769,8 @@ private struct ForYouNarrationPlayer: View {
     @State private var opened: [String: (article: ForYouArticle, date: Date)] = [:]
 #endif
 
-    private var mode: ForYouRepeatMode { modeOverride ?? (albumID == nil ? .once : .playlist) }
+    // A list repeats only after the listener explicitly chooses repeat.
+    private var mode: ForYouRepeatMode { modeOverride ?? .once }
     private var isSaved: Bool { saved.contains(item.reference.link().key) }
     private var repeatLabel: String {
         switch mode {
@@ -3662,6 +3830,7 @@ private struct ForYouNarrationPlayer: View {
     @State private var scrubbing = false
     @State private var scrubTime: Double = 0
     @State private var durations: [String: Double] = [:]
+    @StateObject private var playerMemory = ScrollMemory()
     @State private var showFailure = false
 
     private var elapsed: Double { scrubbing ? scrubTime : playback.position }
@@ -3691,9 +3860,11 @@ private struct ForYouNarrationPlayer: View {
                         playlist
                     }.padding(.horizontal, 24).padding(.bottom, 40)
                 }.frame(width: geometry.size.width)
+                    .background(ScrollActivityProbe(memory: playerMemory) { _ in })
             }
             .ignoresSafeArea(.container, edges: .top)
-            .background(NuriBackground()).foregroundColor(NuriTheme.ink)
+            .background(Color(red: 243 / 255, green: 229 / 255, blue: 214 / 255).ignoresSafeArea())
+            .foregroundColor(NuriTheme.ink)
             .overlay(alignment: .topTrailing) {
                 Button(action: close) {
                     NuriIcon(name: "xmark", size: 16).frame(width: 44, height: 44).background(GlassLens())
@@ -3712,6 +3883,7 @@ private struct ForYouNarrationPlayer: View {
                                         language.copy("Save current post", "收藏当前推文", "收藏目前推文"))
                     .accessibilityIdentifier("savePlaying")
             }
+            .onChange(of: picking?.id) { playerMemory.setSuspended($0 != nil) }
             .sheet(item: $picking, onDismiss: syncShelf) { captured in
                 PushShelfPicker(userID: userID, item: captured, service: service,
                                 onUnauthorized: unauthorized, onChanged: { syncShelf() })
@@ -3724,7 +3896,11 @@ private struct ForYouNarrationPlayer: View {
             .accessibilityAction(.escape, close)
         }
         .accessibilityIdentifier("alpha-push-player")
-        .onAppear(perform: syncShelf)
+        .onAppear {
+            playerMemory.setSuspended(false)
+            playerMemory.restore()
+            syncShelf()
+        }
         .onChange(of: albumOldestFirst) { order in
             currentOldest = order
             syncShelf()
@@ -3764,7 +3940,7 @@ private struct ForYouNarrationPlayer: View {
                   raw == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
             playback.interrupt()
         }
-        .onDisappear { tearDown() }
+        .onDisappear { playerMemory.setSuspended(true); tearDown() }
     }
 
     private func tearDown() {
@@ -3795,6 +3971,7 @@ private struct ForYouNarrationPlayer: View {
 #if !NURI_PUBLIC
         guard let albumID else { return }
         let tracks = ShelfStore.tracks(userID: userID, albumID: albumID, oldestFirst: currentOldest ?? albumOldestFirst)
+            .map { $0.shelfKey == initial.item.shelfKey ? initial.item : $0 }
         let selected = selectionID ?? initial.item.id
         let ids = tracks.map(\.id)
         if albumTracks.map(\.id) != ids {
@@ -3825,7 +4002,6 @@ private struct ForYouNarrationPlayer: View {
     private func playerTitle(_ entry: ForYouItem) -> some View {
         Text(entry.title.replacingOccurrences(of: "\n", with: ""))
             .font(NuriTheme.font(24, bold: true)).multilineTextAlignment(.center)
-            .lineLimit(2).minimumScaleFactor(0.74)
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -4549,6 +4725,7 @@ private struct ReaderSourcesSheet: View {
         .padding(.horizontal, 24).padding(.top, 12)
         .background(ForYouColor.sourcePaper.ignoresSafeArea())
         .foregroundStyle(ForYouColor.ink).tint(ForYouColor.action)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("push-source-sheet")
     }
 }
@@ -5123,6 +5300,37 @@ private extension ForYouItem {
             reference.template != "U6" && (hasNarration != false || canListen)
     }
     var hasArt: Bool { image != nil || previewPage != nil }
+    var shelfTemplate: String {
+        if let template = reference.template { return template }
+        switch reference.kind {
+        case .dailyVideo: return "U4"
+        case .dailyPost: return "U1"
+        case .personalized: return "U2"
+        case .localActivity: return "U6"
+        }
+    }
+    // The Lab uses named fixtures for its three layouts. Select the same
+    // layouts from the live card's metadata without depending on fixture IDs.
+    var shelfExcerpt: String? {
+        guard (!hasArt || shelfTemplate == "U2" || shelfTemplate == "U7"),
+              let text = summary?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty, text != title else { return nil }
+        return String(text.prefix(36))
+    }
+    var shelfPoster: Bool {
+        guard hasArt else { return false }
+        return shelfTemplate == "U4" || (shelfTemplate == "U1" && title.count <= 10 &&
+            summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
+    }
+    func supplementing(from other: ForYouItem) -> ForYouItem {
+        var result = self
+        result.image = image ?? other.image
+        result.previewPage = previewPage ?? other.previewPage
+        result.summary = summary ?? other.summary
+        result.hasNarration = hasNarration ?? other.hasNarration
+        result.shelfMinutes = shelfMinutes ?? other.shelfMinutes
+        return result
+    }
 }
 
 private enum ShelfCover: Equatable, Codable {
@@ -5214,16 +5422,18 @@ private struct ShelfState {
         history = source.deliveries ?? []
         var keys = Set<String>()
         let known = Dictionary((source.recent + (source.deliveries ?? [])).map { ($0.shelfKey, $0) },
-                               uniquingKeysWith: { current, _ in current })
-        entries = source.saved.compactMap { saved in
+                               uniquingKeysWith: { current, next in current.supplementing(from: next) })
+        // Local moves never change savedAt. Retain server order for legacy
+        // bookmarks without a reliable timestamp, including ties.
+        let sorted = source.saved.sorted {
+            (metadata.savedAt[$0.shelfKey] ?? .distantPast) > (metadata.savedAt[$1.shelfKey] ?? .distantPast)
+        }
+        entries = sorted.compactMap { saved in
             let key = saved.shelfKey
             guard keys.insert(key).inserted else { return nil }
             var item = saved
             if let other = known[key] {
-                item.image = item.image ?? other.image
-                item.previewPage = item.previewPage ?? other.previewPage
-                item.summary = item.summary ?? other.summary
-                item.hasNarration = item.hasNarration ?? other.hasNarration
+                item = item.supplementing(from: other)
             }
             let id = metadata.membership[key].flatMap { metadata.contains($0) ? $0 : nil } ?? ShelfAlbum.inbox.id
             return ShelfEntry(content: item, date: metadata.savedAt[key], album: id)
@@ -5302,11 +5512,11 @@ private struct ShelfState {
         let response = await service.delivered(excluding: known)
         guard request == historyID, !Task.isCancelled else { return }
         switch response {
-        case .history(let rows):
+        case .history(let rows, let incomplete):
             var history = ForYouHistory.read(userID: userID)
             history.rememberDeliveries(rows)
             history.persist(userID: userID)
-            staleHistory = false
+            staleHistory = incomplete
             reload()
         case .unauthorized: onUnauthorized()
         default: staleHistory = true
@@ -5327,6 +5537,23 @@ private struct ShelfState {
         return chinese
     }
     func count(_ n: Int) -> String { label("\(n) 篇", n == 1 ? "1 item" : "\(n) items") }
+    func category(_ post: ForYouItem) -> String {
+        switch post.shelfTemplate {
+        case "U1": return label("短读", "Short read")
+        case "U2": return label("长文", "Article")
+        case "U3": return label("播客", "Podcast")
+        case "U4": return label("视频", "Video")
+        case "U6": return label("活动", "Event")
+        default: return post.reference.label(language)
+        }
+    }
+    func subtitle(_ post: ForYouItem) -> String {
+        guard post.shelfAudio, let minutes = post.shelfMinutes else { return category(post) }
+        return category(post) + " · " + label("\(minutes) 分钟", "\(minutes) min")
+    }
+    func caption(_ post: ForYouItem) -> String {
+        (entry(post)?.date.map { dates.day($0) + " · " } ?? "") + category(post)
+    }
     var conflict: String { label("状态已变化，请核对后重新选择。", "Changes detected. Review the latest list and choose again.") }
 
     private func edit(_ action: (inout ShelfMetadata) -> Bool) -> Bool {
@@ -5544,7 +5771,7 @@ private struct ShelfScreen: ViewModifier {
     @EnvironmentObject private var shelf: ShelfStore
     func body(content: Content) -> some View {
         content.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background(NuriBackground()).foregroundColor(NuriTheme.ink)
+            .background(ForYouBackdrop(asset: "PushUnifiedBackdrop")).foregroundColor(NuriTheme.ink)
             .navigationBarBackButtonHidden(true).navigationBarHidden(true)
             .disabled(shelf.busy)
             .overlay { if shelf.busy { ProgressView().padding(18).shelfSurface(18) } }
@@ -5563,7 +5790,7 @@ private struct ShelfDate {
         f.dateFormat = format
         return f.string(from: date)
     }
-    func label(_ date: Date) -> String { string(date, language.code == "en" ? "MMM d" : "M月d日") }
+    func label(_ date: Date) -> String { string(date, language.code == "en" ? "MMM d" : "M 月 d 日") }
     func day(_ date: Date) -> String {
         if Calendar.current.isDateInToday(date) { return language.copy("Today", "今天", "今天") }
         if Calendar.current.isDateInYesterday(date) { return language.copy("Yesterday", "昨天", "昨天") }
@@ -5590,7 +5817,7 @@ private struct ShelfCoverArt: View {
             if case .thumbnail(let key) = art, let item = shelf.state.entries.first(where: { $0.id == key })?.content {
                 ShelfArt(item: item, radius: radius)
             } else if case .preset(let index) = art, (0..<9).contains(index) {
-                Image("PushShelfCover\(index)").resizable().scaledToFill().accessibilityHidden(true)
+                Color.clear.overlay { Image("PushShelfCover\(index)").resizable().scaledToFill() }.clipped().accessibilityHidden(true)
             } else {
                 Color.white.opacity(0.54).overlay(NuriIcon(name: "folder"))
             }
@@ -5599,17 +5826,13 @@ private struct ShelfCoverArt: View {
 }
 
 private extension View {
-    @ViewBuilder func shelfList() -> some View {
-        if #available(iOS 16, *) { scrollContentBackground(.hidden) }
-        else { self }
-    }
     func shelfScreen() -> some View { modifier(ShelfScreen()) }
     func shelfSurface(_ radius: CGFloat = 28) -> some View {
         background {
             RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .fill(Color(red: 1, green: 0.99, blue: 0.98).opacity(0.78))
+                .fill(Color(red: 1, green: 252/255, blue: 250/255).opacity(0.77))
                 .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(.white.opacity(0.56)))
-                .shadow(color: NuriTheme.title.opacity(0.055), radius: 9, y: 4)
+                .shadow(color: Color(red: 89/255, green: 59/255, blue: 82/255).opacity(0.05), radius: 8, y: 4)
         }
     }
 }
@@ -5640,7 +5863,7 @@ private struct ShelfHeader<Trailing: View>: View {
                 .lineLimit(1).minimumScaleFactor(0.65)
             Spacer(minLength: 0)
             HStack(spacing: 0) { trailing() }.font(NuriTheme.font(16)).foregroundColor(NuriTheme.accent)
-        }.padding(.horizontal, 12).padding(.vertical, 5)
+        }.padding(.horizontal, 12).frame(minHeight: 48)
     }
 }
 
@@ -5681,6 +5904,7 @@ private struct ShelfHome: View {
                     }
                     if search { ShelfSearch(query: $query, prompt: shelf.label("搜索收藏和合集", "Search bookmarks and collections")).padding(.horizontal, 20) }
                     heading("folder", shelf.label("合集", "Collections"), shelf.label("编辑", "Edit"), .albums)
+                        .padding(.bottom, -6)
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(alignment: .top, spacing: 10) {
                             ForEach(shelf.albums.filter { shelf.matches($0, query: query) }) { album in
@@ -5688,14 +5912,14 @@ private struct ShelfHome: View {
                                 NavigationLink(destination: ShelfDestination(route: .album(album.id))) {
                                     VStack(alignment: .leading, spacing: 3) {
                                         ShelfAlbumCover(album: album, items: items).frame(width: 114, height: 88)
-                                        Text(shelf.title(album)).font(NuriTheme.font(14, bold: true)).lineLimit(1)
+                                        Text(shelf.title(album)).font(NuriTheme.font(14, bold: true)).lineLimit(1).foregroundColor(NuriTheme.title).padding(.top, 3)
                                         Text(shelf.count(items.count)).font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
                                     }.frame(width: 114, alignment: .leading)
                                 }.buttonStyle(StableButtonStyle()).accessibilityIdentifier("album-" + album.id)
                             }
                         }.padding(.horizontal, 12)
                     }
-                    heading("bookmark", query.isEmpty ? shelf.label("最近收藏", "Recently saved") : shelf.label("搜索结果", "Results"), shelf.label("查看全部", "See all"), .all)
+                    heading("bookmark", query.isEmpty ? shelf.label("最近收藏", "Recently saved") : shelf.label("搜索结果", "Results"), shelf.label("查看全部", "See all"), .all).padding(.bottom, -3)
                     ShelfGrid(entries: results).padding(.horizontal, 12)
                     NavigationLink(destination: ShelfDestination(route: .history)) {
                         HStack(spacing: 10) {
@@ -5706,7 +5930,7 @@ private struct ShelfHome: View {
                             NuriIcon(name: "chevron.right", size: 16)
                         }.padding(.horizontal, 16).frame(minHeight: 58).shelfSurface(24)
                     }.buttonStyle(StableButtonStyle()).padding(.horizontal, 12).accessibilityIdentifier("pushHistory")
-                }.padding(.top, 10).padding(.bottom, 22)
+                }.padding(.top, 12).padding(.bottom, 22)
             }.modifier(InteractivePushKeyboard()).refreshable { await shelf.refreshFeedback() }
         }.shelfScreen().sheet(isPresented: $creating) { ShelfEditor() }
     }
@@ -5765,7 +5989,7 @@ private struct ShelfGrid: View {
     private func column(_ parity: Int) -> some View {
         LazyVStack(spacing: 12) {
             ForEach(entries.enumerated().filter { $0.offset % 2 == parity }.map(\.element)) { item in
-                let full = item.content.hasArt && item.content.reference.kind == .dailyVideo
+                let full = item.content.shelfPoster
                 Button { shelf.reader = ShelfReader(item: item.content) } label: {
                     card(item, full)
                 }.buttonStyle(StableButtonStyle())
@@ -5783,24 +6007,28 @@ private struct ShelfGrid: View {
     }
     @ViewBuilder private func card(_ entry: ShelfEntry, _ full: Bool) -> some View {
         let post = entry.content
-        let date = (entry.date.map { shelf.dates.day($0) + " · " } ?? "") + post.reference.label(shelf.language)
+        let date = (entry.date.map { shelf.dates.day($0) + " · " } ?? "") + shelf.category(post)
         if full {
             VStack(alignment: .leading, spacing: 4) {
                 Spacer(minLength: 68)
                 Text(date).font(NuriTheme.font(12))
-                Text(post.title).font(NuriTheme.font(18, bold: true))
+                Text(post.title).font(NuriTheme.font(18, bold: true)).lineLimit(2).multilineTextAlignment(.leading)
             }.padding(12).frame(maxWidth: .infinity, minHeight: 152, alignment: .bottomLeading)
                 .foregroundColor(.white)
-                .background(LinearGradient(colors: [.clear,.black.opacity(0.48)], startPoint: .center, endPoint: .bottom))
+                .background(LinearGradient(stops: [
+                .init(color: .clear, location: 0),
+                .init(color: Color(red: 0.224, green: 0.106, blue: 0.157).opacity(0.04), location: 0.4),
+                .init(color: Color(red: 0.224, green: 0.106, blue: 0.157).opacity(0.68), location: 1)
+            ], startPoint: .top, endPoint: .bottom))
                 .background(ShelfArt(item: post)).clipShape(RoundedRectangle(cornerRadius: 22))
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 Text(date).font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
                     .padding(.trailing, 24).padding(.top, 6).padding(.horizontal, 5)
-                Text(post.title).font(NuriTheme.font(18, bold: true))
+                Text(post.title).font(NuriTheme.font(18, bold: true)).lineLimit(2)
                     .lineSpacing(2).foregroundColor(NuriTheme.title).padding(.horizontal, 5)
-                if !post.hasArt, let summary = post.summary, !summary.isEmpty {
-                    Text(String(summary.prefix(76)))
+                if let summary = post.shelfExcerpt {
+                    Text(summary).lineLimit(2).frame(minHeight: 42, alignment: .topLeading)
                         .font(NuriTheme.font(14)).lineSpacing(4).foregroundColor(NuriTheme.secondary).padding(5)
                 } else if post.hasArt {
                     ShelfArt(item: post, radius: 16).frame(height: 126)
@@ -5843,7 +6071,7 @@ private struct ShelfAll: View {
                 ShelfSort(ascending: $ascending)
             }.padding(.horizontal, 24)
             ScrollView {
-                ShelfGrid(entries: ascending ? Array(items.reversed()) : items).padding(12)
+                ShelfGrid(entries: ascending ? Array(items.reversed()) : items).padding(.horizontal, 12).padding(.bottom, 20)
             }.modifier(InteractivePushKeyboard())
         }.shelfScreen()
     }
@@ -5855,6 +6083,7 @@ private struct ShelfHistory: View {
     @State private var search = false
     @State private var pick: ForYouItem?
     @State private var fetching = true
+    @Environment(\.scenePhase) private var phase
     var body: some View {
         let rows = shelf.state.history.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) }
         let groups = Dictionary(grouping: rows) { Calendar.current.startOfDay(for: $0.seenAt) }
@@ -5889,7 +6118,11 @@ private struct ShelfHistory: View {
                 }.padding(12)
             }.modifier(InteractivePushKeyboard())
             .refreshable { await shelf.refreshHistory() }
-        }.shelfScreen().task { await shelf.refreshHistory(); fetching = false }
+        }.shelfScreen().task(id: phase) {
+            guard phase == .active else { return }
+            await shelf.refreshHistory()
+            if !Task.isCancelled { fetching = false }
+        }
             .sheet(item: $pick) { ShelfPicker(items: [$0]) }
     }
     private func historyRow(_ p: ForYouItem) -> some View {
@@ -5898,8 +6131,8 @@ private struct ShelfHistory: View {
                 HStack(spacing: 12) {
                     ShelfArt(item: p).frame(width: 60, height: 60)
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(p.title).font(NuriTheme.font(14, bold: true))
-                        Text(shelf.dates.string(p.seenAt, "HH:mm") + " · " + p.reference.label(shelf.language))
+                        Text(p.title).font(NuriTheme.font(14, bold: true)).lineLimit(2)
+                        Text(shelf.dates.string(p.seenAt, "HH:mm") + " · " + shelf.category(p))
                             .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.multilineTextAlignment(.leading).contentShape(Rectangle())
@@ -5938,13 +6171,14 @@ private struct ShelfPicker: View {
     @EnvironmentObject private var shelf: ShelfStore
     @Environment(\.dismiss) private var dismiss
     let items: [ForYouItem]
+    var movingFrom: String? = nil
     var done: () -> Void = {}
     @State private var selection: String?
     @State private var query = ""
     @State private var creating = false
     @State private var created: String?
-    private var saved: Bool { items.count == 1 && shelf.isSaved(items[0]) }
-    private var selected: String? { selection ?? (items.count == 1 ? shelf.entry(items[0])?.album ?? ShelfAlbum.inbox.id : nil) }
+    private var saved: Bool { movingFrom == nil && items.count == 1 && shelf.isSaved(items[0]) }
+    private var selected: String? { selection ?? (movingFrom == nil && items.count == 1 ? shelf.entry(items[0])?.album ?? ShelfAlbum.inbox.id : nil) }
     private func finish(_ id: String) {
         shelf.save(items, to: id) {
             done()
@@ -5954,20 +6188,21 @@ private struct ShelfPicker: View {
     var body: some View {
         VStack(spacing: 12) {
             HStack {
-                Text(items.count > 1 ? shelf.label("移至合集", "Move to collection") : shelf.label("收藏到", "Save to")).font(NuriTheme.font(24, bold: true, serif: true)).foregroundColor(NuriTheme.title)
+                Text(movingFrom != nil || items.count > 1 ? shelf.label("移至合集", "Move to collection") : shelf.label("收藏到", "Save to")).font(NuriTheme.font(24, bold: true, serif: true)).foregroundColor(NuriTheme.title)
                 Spacer()
-                Button(shelf.label("完成", "Done")) { if let id = selected { finish(id) } }
-                    .disabled(selected == nil).frame(minHeight: 44).accessibilityIdentifier("confirmSave")
+                Button(shelf.label("完成", "Done")) { if let id = selected, !items.isEmpty { finish(id) } }
+                    .disabled(selected == nil || items.isEmpty).frame(minHeight: 44).accessibilityIdentifier("confirmSave")
             }.padding(.horizontal, 8)
             ShelfSearch(query: $query, prompt: shelf.label("搜索合集", "Search collections")).padding(.horizontal, 8)
             ScrollView {
                 VStack(spacing: 2) {
-                    ForEach(shelf.albums.filter { shelf.matches($0, query: query) }) { album in
+                    ForEach(shelf.albums.filter { $0.id != movingFrom && shelf.matches($0, query: query) }) { album in
                         let checked = selected == album.id
                         Button { selection = album.id } label: {
                             HStack(spacing: 12) {
                                 AlbumMark(album: album).frame(width: 46, height: 46)
                                 Text(shelf.title(album)).font(NuriTheme.font(16, bold: checked)).lineLimit(2)
+                                .foregroundColor(checked ? NuriTheme.accent : NuriTheme.ink)
                                 Spacer()
                                 SelectionMark(selected: checked)
                             }.padding(.horizontal, 12).frame(minHeight: 60)
@@ -5990,9 +6225,9 @@ private struct ShelfPicker: View {
                 }
             }.frame(minHeight: 44).padding(.horizontal, 12)
         }.font(NuriTheme.font(16)).foregroundColor(NuriTheme.ink)
-            .padding(.horizontal, 12).padding(.top, 24)
+            .padding(.horizontal, 12).padding(.top, 20)
             .background(Color(red: 1, green: 0.97, blue: 0.97).ignoresSafeArea())
-            .tint(NuriTheme.accent).modifier(PushSheetSize(height: saved ? 574 : 564))
+            .tint(NuriTheme.accent).modifier(PushSheetSize(height: 558))
             .interactiveDismissDisabled(shelf.busy)
             .disabled(shelf.busy)
             .overlay { if shelf.busy { ProgressView().padding(18).shelfSurface(18) } }
@@ -6047,7 +6282,7 @@ private struct ShelfEditor: View {
                             ShelfArt(item: p).frame(width: 64, height: 64)
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(p.title).font(NuriTheme.font(16, bold: true))
-                                Text(p.reference.label(shelf.language)).font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary)
+                                Text(shelf.subtitle(p)).font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary)
                             }
                             Spacer()
                         }.padding(12).shelfSurface(22)
@@ -6080,7 +6315,7 @@ private struct ShelfEditor: View {
             }.modifier(InteractivePushKeyboard())
         }.padding(.horizontal, 20).padding(.top, 22).font(NuriTheme.font(16)).foregroundColor(NuriTheme.ink)
             .background(Color(red: 1, green: 0.97, blue: 0.97).ignoresSafeArea())
-            .tint(NuriTheme.accent).modifier(PushSheetSize(height: 480))
+            .tint(NuriTheme.accent).modifier(PushSheetSize(height: 442))
             .sheet(isPresented: $picking) {
                 ScrollView {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 8) {
@@ -6113,39 +6348,110 @@ private struct ShelfManagement: View {
     @Environment(\.dismiss) private var dismiss
     @State private var edit: ShelfAlbum?
     @State private var create = false
+    private struct Reordering {
+        let id: String
+        let translation: CGFloat
+    }
+    @GestureState private var drag: Reordering?
+    @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 100
+    private var albums: [ShelfAlbum] { shelf.state.albums }
+    private func destination(_ index: Int, by distance: CGFloat) -> Int {
+        min(albums.count - 1, max(0, index + Int((distance / rowHeight).rounded())))
+    }
+    private func move(_ album: ShelfAlbum, by distance: CGFloat) {
+        guard let index = albums.firstIndex(where: { $0.id == album.id }) else { return }
+        let target = destination(index, by: distance)
+        guard target != index else { return }
+        withAnimation(.easeOut(duration: 0.16)) {
+            shelf.reorder(IndexSet(integer: index), to: target > index ? target + 1 : target)
+        }
+    }
+    private func offset(_ index: Int) -> CGFloat {
+        guard let drag, let source = albums.firstIndex(where: { $0.id == drag.id }) else { return 0 }
+        if index == source { return drag.translation }
+        let target = destination(source, by: drag.translation)
+        if index > source && index <= target { return -rowHeight }
+        if index < source && index >= target { return rowHeight }
+        return 0
+    }
+    private func handle(_ album: ShelfAlbum) -> some View {
+        VStack(spacing: 3) {
+            ForEach(0..<3, id: \.self) { _ in
+                HStack(spacing: 4) {
+                    Circle().frame(width: 3, height: 3)
+                    Circle().frame(width: 3, height: 3)
+                }
+            }
+        }.foregroundColor(NuriTheme.secondary)
+            .frame(width: 44, height: 44).contentShape(Rectangle())
+            .highPriorityGesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
+                .updating($drag) { value, state, _ in
+                    state = Reordering(id: album.id, translation: value.translation.height)
+                }
+                .onEnded { move(album, by: $0.translation.height) })
+            .accessibilityElement(children: .ignore)
+            .accessibilityIdentifier("reorder-" + album.id)
+            .accessibilityLabel(shelf.label("排序", "Reorder ") + album.name)
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: move(album, by: rowHeight)
+                case .decrement: move(album, by: -rowHeight)
+                @unknown default: break
+                }
+            }
+    }
+    private func row(_ album: ShelfAlbum, at index: Int) -> some View {
+        let lifted = drag?.id == album.id
+        return HStack(spacing: 0) {
+            AlbumMark(album: album).frame(width: 72, height: 72)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(shelf.title(album)).font(NuriTheme.font(18, bold: true)).foregroundColor(NuriTheme.title).lineLimit(2)
+                Text(shelf.count(shelf.state.items(in: album.id).count)).font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary)
+            }.padding(.leading, 12)
+            Spacer(minLength: 2)
+            Button { edit = album } label: { NuriIcon(name: "pencil", size: 18).frame(width: 44, height: 44) }
+                .buttonStyle(.borderless).accessibilityLabel(shelf.label("编辑", "Edit") + album.name)
+            handle(album)
+        }.padding(.leading, 16).padding(.trailing, 8).frame(height: rowHeight)
+            .overlay(alignment: .bottom) {
+                if index + 1 < albums.count && drag == nil {
+                    Rectangle().fill(NuriTheme.accent.opacity(0.12))
+                        .frame(height: 1).padding(.leading, 100).padding(.trailing, 22)
+                        .allowsHitTesting(false)
+                }
+            }
+            .background(Color.white.opacity(lifted ? 0.96 : 0), in: RoundedRectangle(cornerRadius: 18))
+            .offset(y: offset(index)).zIndex(lifted ? 1 : 0)
+    }
     var body: some View {
         VStack(spacing: 0) {
-            ShelfHeader(title: shelf.label("编辑合集", "Edit collection"), close: true) { Button(shelf.label("完成", "Done")) { dismiss() }.padding(.horizontal, 8) }
-            List {
-                Button { create = true } label: {
-                    Label(shelf.label("新建合集", "New collection"), systemImage: "plus").font(NuriTheme.font(16, bold: true)).foregroundColor(NuriTheme.accent)
-                        .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
-                }.listRowBackground(Color.white.opacity(0.76))
-                Section {
-                    HStack {
+            ShelfHeader(title: shelf.label("编辑合集", "Edit collection"), close: true) {
+                Button(shelf.label("完成", "Done")) { dismiss() }.padding(.horizontal, 8)
+            }
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 14) {
+                    Button { create = true } label: {
+                        Label(shelf.label("新建合集", "New collection"), systemImage: "plus")
+                            .font(NuriTheme.font(16, bold: true)).foregroundColor(NuriTheme.accent)
+                            .padding(.horizontal, 20).frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
+                            .shelfSurface(24).contentShape(Rectangle())
+                    }.buttonStyle(StableButtonStyle())
+                    HStack(spacing: 12) {
                         NuriIcon(name: "bookmark")
                         Text(shelf.label("未分类", "Unsorted"))
                         Spacer()
                         Text(shelf.count(shelf.state.items(in: ShelfAlbum.inbox.id).count)).font(NuriTheme.font(14))
                         NuriIcon(name: "lock", size: 16)
-                    }.frame(minHeight: 52).foregroundColor(NuriTheme.secondary)
-                        .listRowBackground(Color.white.opacity(0.56))
-                }
-                Section {
-                    ForEach(shelf.state.albums) { album in
-                        HStack(spacing: 12) {
-                            AlbumMark(album: album).frame(width: 64, height: 64)
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(shelf.title(album)).font(NuriTheme.font(18, bold: true)).lineLimit(2)
-                                Text(shelf.count(shelf.state.items(in: album.id).count)).font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary)
+                    }.padding(.horizontal, 20).frame(minHeight: 60).foregroundColor(NuriTheme.secondary).shelfSurface(24)
+                    if !albums.isEmpty {
+                        VStack(spacing: 0) {
+                            ForEach(Array(albums.enumerated()), id: \.element.id) { index, album in
+                                row(album, at: index)
                             }
-                            Spacer()
-                            Button { edit = album } label: { NuriIcon(name: "pencil").frame(width: 36, height: 44) }
-                                .buttonStyle(.borderless).accessibilityLabel(shelf.label("编辑", "Edit") + album.name)
-                        }.frame(minHeight: 78).listRowBackground(Color.white.opacity(0.77))
-                    }.onMove { from, to in shelf.reorder(from, to: to) }
-                }
-            }.listStyle(.insetGrouped).shelfList().environment(\.editMode, .constant(.active))
+                        }.padding(.vertical, 5).shelfSurface()
+                    }
+                }.padding(.horizontal, 12).padding(.top, 16).padding(.bottom, 24)
+            }
         }.font(NuriTheme.font(16)).shelfScreen()
             .sheet(item: $edit) { ShelfEditor(editing: $0) }
             .sheet(isPresented: $create) { ShelfEditor() }
@@ -6158,7 +6464,7 @@ private struct ShelfDetail: View {
     @StateObject private var playback = ForYouNarrationPlayback()
     @Environment(\.alphaVoice) private var voice
     @State private var playingKey: String?
-    @State private var single = false
+    @State private var repeatMode = ForYouRepeatMode.once
     @State private var loadTask: Task<Void, Never>?
     @State private var resumeAt: Double = 0
     @Environment(\.dismiss) private var dismiss
@@ -6173,7 +6479,7 @@ private struct ShelfDetail: View {
     private var active: ForYouItem? { tracks.first { $0.shelfKey == playingKey } }
     private var selection: [ForYouItem] { items.filter { selected.contains($0.shelfKey) } }
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 0) {
             ShelfHeader(title: shelf.album(id).map { shelf.title($0) } ?? shelf.label("合集", "Collections")) {
                 if organizing {
                     Button(shelf.label("完成", "Done")) { finish() }.padding(.trailing, 6)
@@ -6182,47 +6488,50 @@ private struct ShelfDetail: View {
                 }
             }
             HStack {
-                Text(organizing ? shelf.label("已选 \(selection.count) 篇", "\(selection.count) selected") : shelf.count(items.count)).font(NuriTheme.font(14))
+                Text(organizing ? shelf.label("已选 \(selection.count) 篇", "\(selection.count) selected") : shelf.count(items.count))
+                    .font(NuriTheme.font(organizing ? 16 : 14))
+                    .foregroundColor(organizing ? NuriTheme.ink : NuriTheme.secondary)
                 Spacer()
                 if organizing {
                     Button(selected.count == items.count ? shelf.label("取消全选", "Deselect all") : shelf.label("全选", "Select all")) {
                         selected = selected.count == items.count ? [] : Set(items.map(\.shelfKey))
-                    }
+                    }.font(NuriTheme.font(16)).frame(minHeight: 44).accessibilityIdentifier("shelf-select-all")
                 } else if !items.isEmpty {
                     Button { organizing = true } label: {
                         Label(shelf.label("整理", "Organize"), systemImage: "slider.horizontal.3").font(NuriTheme.font(14))
                             .padding(.horizontal, 12).frame(height: 32).shelfSurface(16)
+                            .frame(minHeight: 44).contentShape(Rectangle())
                     }.accessibilityIdentifier("organize")
                 }
-            }.padding(.horizontal, 24).frame(minHeight: 40).foregroundColor(NuriTheme.accent)
+            }.padding(.horizontal, 24).frame(minHeight: organizing ? 52 : 44).foregroundColor(NuriTheme.accent)
             ScrollView {
-                VStack(spacing: 12) {
+                VStack(spacing: 0) {
                     if !organizing {
                         if let current = active ?? tracks.first {
-                            ShelfPlayer(item: current, playback: playback, single: $single,
+                            ShelfPlayer(item: current, playback: playback, repeatMode: $repeatMode,
                                         toggle: { play(current) }, skip: { skip($0) })
-
                         }
                         HStack {
                             Text(shelf.label("合集内容", "Saved items")).font(NuriTheme.font(20, bold: true)).foregroundColor(NuriTheme.title)
                             Spacer()
                             ShelfSort(ascending: $ascending)
-                        }.padding(.horizontal, 12)
+                        }.padding(.horizontal, 12).frame(minHeight: 58)
                     }
                     if items.isEmpty {
                         Text(shelf.label("还没有收藏的推文", "No bookmarks yet")).font(NuriTheme.font(16)).frame(maxWidth: .infinity, minHeight: 160).shelfSurface()
                     } else {
-                        LazyVStack(spacing: 6) {
+                        LazyVStack(spacing: organizing ? 4 : 6) {
                             ForEach(items) { post in row(post) }
-                        }.padding(organizing ? 8 : 12)
-                            .background(Color.white.opacity(organizing ? 0.7 : 0), in: RoundedRectangle(cornerRadius: 28))
+                        }.padding(.horizontal, organizing ? 9 : 12)
+                            .padding(.vertical, organizing ? 12 : 0)
+                            .background { if organizing { Color.clear.shelfSurface() } }
                     }
-                }.padding(.horizontal, 12).padding(.vertical, 6)
+                }.padding(.horizontal, 12).padding(.top, organizing ? 14 : 6).padding(.bottom, 12)
             }
             if organizing { actions }
         }.shelfScreen()
             .sheet(item: $editor, onDismiss: { if shelf.album(id) == nil { dismiss() } }) { ShelfEditor(editing: $0) }
-            .sheet(isPresented: $moving) { ShelfPicker(items: selection, done: finish) }
+            .sheet(isPresented: $moving) { ShelfPicker(items: selection, movingFrom: id, done: finish) }
             .alert(shelf.label("取消收藏这 \(selection.count) 篇推文？", "Remove \(selection.count) bookmarks?"), isPresented: $removing) {
                 Button(shelf.label("取消", "Cancel"), role: .cancel) {}
                 Button(shelf.label("取消收藏", "Remove bookmark"), role: .destructive) { shelf.remove(selection, done: finish) }
@@ -6254,54 +6563,74 @@ private struct ShelfDetail: View {
     }
     private func finish() { selected = []; organizing = false }
     private var actions: some View {
-        HStack(spacing: 12) {
-            Button { removing = true } label: {
-                Text(shelf.label("取消收藏", "Remove bookmark")).frame(maxWidth: .infinity, minHeight: 48).shelfSurface(24).contentShape(Capsule())
-            }
-            Button { moving = true } label: {
-                Text(shelf.label("移至合集", "Move to collection")).foregroundColor(.white).frame(maxWidth: .infinity, minHeight: 48)
-                    .background(NuriTheme.accent, in: Capsule())
-            }
-        }.font(NuriTheme.font(16)).padding(.horizontal, 24).padding(.bottom, 10)
-            .disabled(selection.isEmpty).opacity(selection.isEmpty ? 0.5 : 1)
+        GeometryReader { bounds in
+            let available = max(0, bounds.size.width - 12)
+            HStack(spacing: 12) {
+                Button { removing = true } label: {
+                    Text(shelf.label("取消收藏", "Remove bookmark"))
+                        .foregroundColor(NuriTheme.accent)
+                        .frame(width: available * 136 / 342, height: 48)
+                        .shelfSurface(24).contentShape(Capsule())
+                }.accessibilityIdentifier("shelf-remove-selected")
+                Button { moving = true } label: {
+                    Text(shelf.label("移至合集", "Move to collection"))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity, minHeight: 48, maxHeight: 48)
+                        .background(NuriTheme.accent, in: Capsule()).contentShape(Capsule())
+                }.accessibilityIdentifier("shelf-move-selected")
+            }.font(NuriTheme.font(16)).lineLimit(2).minimumScaleFactor(0.8)
+        }
+        .frame(height: 48).padding(.horizontal, 24).padding(.bottom, 26)
+        .disabled(selection.isEmpty).opacity(selection.isEmpty ? 0.5 : 1)
     }
+
     private func row(_ post: ForYouItem) -> some View {
         let active = playingKey == post.shelfKey && post.shelfAudio
+        let checked = selected.contains(post.shelfKey)
         return HStack(spacing: 8) {
             if organizing {
                 Button {
                     if !selected.insert(post.shelfKey).inserted { selected.remove(post.shelfKey) }
                 } label: {
                     HStack(spacing: 12) {
-                        SelectionMark(selected: selected.contains(post.shelfKey))
-                        rowTitle(post, size: 60)
-                    }.contentShape(Rectangle())
+                        SelectionMark(selected: checked)
+                        rowTitle(post, size: 64)
+                    }.padding(.horizontal, 16).frame(minHeight: 92).contentShape(Rectangle())
                 }.buttonStyle(StableButtonStyle())
+                    .accessibilityAddTraits(checked ? .isSelected : [])
             } else {
                 Button {
                     stop(reset: false)
                     shelf.reader = ShelfReader(item: post, album: id, ascending: ascending)
                 } label: {
-                    rowTitle(post, size: 52)
+                    rowTitle(post, size: 52).padding(.leading, 12)
+                        .frame(minHeight: 76).contentShape(Rectangle())
                 }.buttonStyle(StableButtonStyle())
                 if post.shelfAudio {
-                    Button {
-                        play(post)
-                    } label: {
-                        NuriIcon(name: active ? (playback.playing ? "waveform" : "pause.fill") : "headphones")
-                            .frame(width: 44, height: 44)
-                    }.accessibilityLabel((active && playback.playing ? shelf.label("暂停", "Pause ") : shelf.label("听", "Listen to ")) + post.title)
+                    Button { play(post) } label: {
+                        NuriIcon(name: active ? (playback.playing ? "waveform" : "pause.fill") : "headphones",
+                                 size: 20, tint: active ? NuriTheme.accent : NuriTheme.ink)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }.padding(.trailing, 6)
+                        .accessibilityLabel((active && playback.playing ? shelf.label("暂停", "Pause ") : shelf.label("听", "Listen to ")) + post.title)
                 }
             }
-        }.padding(12).frame(minHeight: 76)
-            .background(NuriTheme.accent.opacity((organizing ? selected.contains(post.shelfKey) : active) ? 0.15 : 0), in: RoundedRectangle(cornerRadius: 18))
+        }
+        .background {
+            if organizing ? checked : active {
+                RoundedRectangle(cornerRadius: 18).fill(Color(red: 0.91, green: 0.84, blue: 0.94).opacity(0.55))
+            }
+        }
     }
     private func rowTitle(_ post: ForYouItem, size: CGFloat) -> some View {
         HStack(spacing: 12) {
-            ShelfArt(item: post).frame(width: size, height: size)
+            ShelfArt(item: post, radius: organizing ? 16 : 12).frame(width: size, height: size)
             VStack(alignment: .leading, spacing: 5) {
-                Text(post.title).font(NuriTheme.font(organizing ? 16 : 14, bold: true))
-                Text(post.source ?? post.reference.label(shelf.language)).font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
+                Text(post.title.replacingOccurrences(of: "\n", with: ""))
+                    .font(NuriTheme.font(organizing ? 16 : 14, bold: !organizing)).lineLimit(2)
+                    .foregroundColor(!organizing && playingKey == post.shelfKey ? NuriTheme.accent : NuriTheme.ink)
+                Text(organizing ? shelf.caption(post) : shelf.subtitle(post))
+                    .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
             }.frame(maxWidth: .infinity, alignment: .leading)
         }.multilineTextAlignment(.leading).contentShape(Rectangle())
     }
@@ -6339,8 +6668,10 @@ private struct ShelfDetail: View {
             stop(reset: true)
             return
         }
-        if single || queue.count == 1 { playback.restart() }
-        else { start(queue[(index + 1) % queue.count], automatic: true) }
+        guard playingKey == item.shelfKey,
+              let next = repeatMode.nextIndex(after: index, count: queue.count) else { return }
+        if next == index { playback.restart() }
+        else { start(queue[next], automatic: true) }
     }
 
     private func start(_ item: ForYouItem, automatic: Bool) {
@@ -6393,42 +6724,45 @@ private struct ShelfDetail: View {
 private struct ShelfPlayer: View {
     let item: ForYouItem
     @ObservedObject var playback: ForYouNarrationPlayback
-    @Binding var single: Bool
+    @Binding var repeatMode: ForYouRepeatMode
     let toggle: () -> Void
     let skip: (Int) -> Void
     @EnvironmentObject private var shelf: ShelfStore
-    @State private var seek: Double?
-    private func time(_ value: Double) -> String {
-        guard value.isFinite else { return "–:––" }
-        return String(format: "%02d:%02d", Int(value) / 60, Int(value) % 60)
-    }
     private var waiting: Bool { playback.loading && playback.duration <= 0 }
+    private var repeatLabel: String {
+        switch repeatMode {
+        case .once: return shelf.label("顺序播放一次", "Play once")
+        case .playlist: return shelf.label("列表循环", "Repeat collection")
+        case .single: return shelf.label("单集循环", "Repeat one")
+        }
+    }
+    private var playLabel: String {
+        if playback.failed { return shelf.label("重试", "Retry") }
+        if playback.finished { return shelf.label("重新播放", "Replay") }
+        return playback.playing ? shelf.label("暂停", "Pause") : shelf.label("播放合集", "Play collection")
+    }
+
     var body: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 14) {
-                ShelfArt(item: item, radius: 18).frame(width: 100, height: 106)
+        VStack(spacing: 5) {
+            HStack(alignment: .top, spacing: 16) {
+                ShelfArt(item: item, radius: 20).frame(width: 106, height: 106)
                 VStack(alignment: .leading, spacing: 0) {
                     Text(item.title).font(NuriTheme.font(20, bold: true)).lineLimit(2)
-                        .foregroundColor(NuriTheme.title).frame(minHeight: 56, alignment: .topLeading)
-                    Slider(value: Binding(get: { seek ?? playback.position }, set: { seek = $0 }),
-                           in: 0...max(playback.duration, 1), onEditingChanged: { editing in
-                        if !editing, let value = seek { playback.seek(value); seek = nil }
-                    }).tint(NuriTheme.accent).accessibilityLabel(shelf.label("合集朗读进度", "Collection playback progress"))
-                        .disabled(playback.duration <= 0)
-                    HStack {
-                        Text(time(seek ?? playback.position))
-                        Spacer()
-                        Text(playback.duration > 0 && !playback.partial ? time(playback.duration) : "–:––")
-                    }.font(NuriTheme.font(12)).monospacedDigit().foregroundColor(NuriTheme.secondary)
-                }
+                        .lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                        .foregroundColor(NuriTheme.title)
+                        .frame(maxWidth: .infinity, minHeight: 56, alignment: .topLeading)
+                    ShelfScrubber(playback: playback)
+                        .id(item.shelfKey)
+                }.frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack(spacing: 0) {
                 Button(action: playback.changeSpeed) {
-                    Text(String(format: "%g×", playback.rate)).font(NuriTheme.font(16)).frame(width: 52, height: 44)
+                    Text(String(format: "%g×", playback.rate)).font(NuriTheme.font(16)).frame(width: 44, height: 44)
                 }.accessibilityLabel(shelf.label("切换倍速", "Playback speed"))
+                    .accessibilityValue(String(format: "%g×", playback.rate))
                 Spacer(minLength: 0)
                 Button { skip(-1) } label: {
-                    NuriIcon(name: "backward.end.fill", size: 22).frame(width: 44, height: 44)
+                    NuriIcon(name: "backward.end", size: 20, tint: NuriTheme.title).frame(width: 44, height: 44)
                 }.accessibilityLabel(shelf.label("上一篇", "Previous"))
                 Spacer(minLength: 0)
                 Button(action: toggle) {
@@ -6441,20 +6775,83 @@ private struct ShelfPlayer: View {
                         }
                     }.frame(width: 72, height: 72)
                 }.disabled(waiting)
-                    .accessibilityLabel(playback.playing ? shelf.label("暂停", "Pause") : shelf.label("播放合集", "Play collection"))
+                    .accessibilityLabel(playLabel).accessibilityIdentifier("shelf-play")
                 Spacer(minLength: 0)
                 Button { skip(1) } label: {
-                    NuriIcon(name: "forward.end.fill", size: 22).frame(width: 44, height: 44)
+                    NuriIcon(name: "forward.end", size: 20, tint: NuriTheme.title).frame(width: 44, height: 44)
                 }.accessibilityLabel(shelf.label("下一篇", "Next"))
                 Spacer(minLength: 0)
-                Button { single.toggle() } label: {
-                    NuriIcon(name: single ? "repeat.1" : "repeat", size: 24).frame(width: 44, height: 44)
-                }.accessibilityLabel(single ? shelf.label("单集循环", "Repeat one") : shelf.label("列表循环", "Repeat collection"))
+                Button { repeatMode = repeatMode.cycled(inAlbum: true) } label: {
+                    NuriIcon(name: repeatMode.symbol, size: 24, tint: NuriTheme.ink).frame(width: 44, height: 44)
+                }.accessibilityLabel(repeatLabel)
+                    .accessibilityHint(shelf.label("点按切换", "Tap to change"))
+                    .accessibilityIdentifier("shelf-repeat")
             }.buttonStyle(StableButtonStyle())
             if playback.failed {
                 Text(shelf.label("无法播放，请重试。", "Unable to play. Try again.")).font(NuriTheme.font(14))
             }
-        }.padding(18).shelfSurface().onChange(of: item.shelfKey) { _ in seek = nil }
+        }.padding(.horizontal, 20).padding(.top, 20).padding(.bottom, 9)
+            .frame(minHeight: 212).shelfSurface()
+    }
+}
+
+private struct ShelfScrubber: View {
+    @ObservedObject var playback: ForYouNarrationPlayback
+    @EnvironmentObject private var shelf: ShelfStore
+    @GestureState private var scrubTime: Double?
+    private var position: Double { scrubTime ?? playback.position }
+    private var duration: Double { playback.duration }
+    private var canSeek: Bool { duration.isFinite && duration > 0 }
+    private var totalLabel: String { canSeek && !playback.partial ? time(duration) : "–:––" }
+
+    private func time(_ value: Double) -> String {
+        guard value.isFinite, value >= 0 else { return "–:––" }
+        return String(format: "%02d:%02d", Int(value) / 60, Int(value) % 60)
+    }
+
+    private func target(_ x: CGFloat, width: CGFloat) -> Double {
+        guard canSeek, width > 0 else { return 0 }
+        return min(1, max(0, Double(x / width))) * duration
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            let fill = canSeek ? width * CGFloat(min(1, max(0, position / duration))) : 0
+            VStack(spacing: 0) {
+                ZStack(alignment: .leading) {
+                    Capsule().fill(NuriTheme.accent.opacity(0.22)).frame(height: 4)
+                    Capsule().fill(NuriTheme.accent).frame(width: fill, height: 4)
+                    Circle().fill(NuriTheme.accent).frame(width: 12, height: 12)
+                        .offset(x: max(0, min(width - 12, fill - 6)))
+                }.frame(height: 24)
+                HStack {
+                    Text(time(position))
+                    Spacer()
+                    Text(totalLabel)
+                }.font(NuriTheme.font(12)).monospacedDigit().foregroundColor(NuriTheme.secondary)
+            }
+            .frame(width: width, height: 44, alignment: .top)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($scrubTime) { value, state, _ in
+                    state = target(value.location.x, width: width)
+                }
+                .onEnded { value in
+                    guard canSeek else { return }
+                    playback.seek(target(value.location.x, width: width))
+                })
+        }
+        .frame(height: 44)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(shelf.label("合集朗读进度", "Collection playback progress"))
+        .accessibilityValue(time(position) + " / " + totalLabel)
+        .accessibilityAdjustableAction { direction in
+            guard canSeek else { return }
+            playback.seek(position + (direction == .increment ? 15 : -15))
+        }
+        .accessibilityIdentifier("shelf-playback-progress")
+        .disabled(!canSeek)
     }
 }
 #endif

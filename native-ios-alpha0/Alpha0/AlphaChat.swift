@@ -152,7 +152,7 @@ struct AlphaChat: View {
 #endif
             .coordinateSpace(name: "alpha0-chat")
         }
-        .background { if push != nil { NuriBackground() } else { backdrop } }
+        .background { if push != nil { ForYouBackdrop(asset: "PushUnifiedBackdrop") } else { backdrop } }
         .navigationBarHidden(onBack != nil || push != nil)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -242,6 +242,9 @@ struct AlphaChat: View {
     private var voiceBusy: Bool { recording != nil || recordingRequest != nil || transcribeID != nil }
 
     private var branchPresented: Bool { push != nil && (push?.reader == nil || chatting) }
+    private var branchCanScroll: Bool {
+        branchPresented && !showingOrigin && visibleSources == nil && pushFeedback == nil
+    }
 
     // The reader and its scroll view remain mounted below the branch. There is
     // exactly one editor, including while picking a photo, dictating or sending.
@@ -260,7 +263,7 @@ struct AlphaChat: View {
                 }
                 .padding(.bottom, aiAllowed && model.sessionID != nil ? pushComposerHeight : 0)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .background(NuriBackground())
+                .background(ForYouBackdrop(asset: "PushUnifiedBackdrop"))
                 .opacity(branchPresented ? 1 : 0)
                 .allowsHitTesting(branchPresented)
                 .accessibilityHidden(!branchPresented)
@@ -409,8 +412,8 @@ struct AlphaChat: View {
                         }
                     }
             }
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .overlay(alignment: .bottom) { pushComposerActions.padding(.horizontal, 2) }
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .overlay(alignment: .bottom) { pushComposerActions.padding(.horizontal, 4).padding(.bottom, 2) }
             .buttonStyle(StableButtonStyle())
             .background(.white, in: RoundedRectangle(cornerRadius: 24))
             .shadow(color: .black.opacity(0.08), radius: 4)
@@ -647,23 +650,23 @@ struct AlphaChat: View {
                 .background {
                     if push != nil {
                         ScrollActivityProbe(memory: branchMemory) { movement in
-                            if movement.scrolling { followingBranchEnd = movement.atEnd || branchMemory.atEnd }
+                            if branchCanScroll && movement.scrolling { followingBranchEnd = movement.atEnd || branchMemory.atEnd }
                         }
                     }
                 }
             }
             .modifier(PushTranscriptKeyboard(enabled: push != nil))
-            .onChange(of: branchPresented) { active in
+            .onChange(of: branchCanScroll) { active in
                 if push != nil {
                     branchMemory.setSuspended(!active)
                     if active && followingBranchEnd { branchMemory.jump(toEnd: true) }
                 }
             }
             .onChange(of: pushComposerHeight) { _ in
-                if branchPresented && followingBranchEnd { branchMemory.jump(toEnd: true) }
+                if branchCanScroll && followingBranchEnd { branchMemory.jump(toEnd: true) }
             }
             .onChange(of: editorFocused) { _ in
-                if branchPresented && followingBranchEnd { branchMemory.jump(toEnd: true) }
+                if branchCanScroll && followingBranchEnd { branchMemory.jump(toEnd: true) }
             }
             .task(id: model.loading && model.messages.isEmpty) {
                 showLoadingIndicator = false
@@ -677,12 +680,12 @@ struct AlphaChat: View {
             .refreshable { await model.refresh() }
             .onChange(of: [model.sessionID, model.latestID]) { _ in
                 if push == nil { scroll.scrollTo("chat-bottom", anchor: .bottom) }
-                else if followingBranchEnd { branchMemory.jump(toEnd: true) }
+                else if branchCanScroll && followingBranchEnd { branchMemory.jump(toEnd: true) }
             }
             .onChange(of: model.partial) { value in
                 guard !value.isEmpty else { return }
                 if push == nil { scroll.scrollTo("chat-bottom", anchor: .bottom) }
-                else if followingBranchEnd && branchPresented { branchMemory.jump(toEnd: true) }
+                else if branchCanScroll && followingBranchEnd { branchMemory.jump(toEnd: true) }
             }
             .onChange(of: model.isSending) { sending in
                 guard sending else { return }
@@ -821,7 +824,7 @@ struct AlphaChat: View {
 
     private func pushAnswer<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            pushAvatar("N")
+            avatar(size: 40)
             VStack(alignment: .leading, spacing: 12, content: content)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(16)
                 .background(ChatStyle.cream, in: RoundedRectangle(cornerRadius: 18))
@@ -1216,6 +1219,11 @@ struct AlphaChat: View {
         .accessibilityIdentifier("alpha0-chat-composer-row")
     }
 
+    // Match the TextEditor when measuring CJK and mixed-language line breaks.
+    private var editorFont: UIFont {
+        push == nil ? ChatComposerFont.platform(size: composerFontSize, language: chatLanguage) : NuriTheme.platformFont()
+    }
+
     private func measuredDraftLines(width: CGFloat, lineLimit: Int) -> Int {
         let draft = push == nil ? self.draft : model.pending?.text ?? self.draft
         guard !draft.isEmpty, width > 0, lineLimit > 1 else { return 1 }
@@ -1227,15 +1235,15 @@ struct AlphaChat: View {
         let bounds = (text as NSString).boundingRect(
             with: CGSize(width: width, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: ChatComposerFont.platform(size: composerFontSize, language: chatLanguage), .paragraphStyle: paragraph],
+            attributes: [.font: editorFont, .paragraphStyle: paragraph],
             context: nil
         )
         return max(1, min(lineLimit, Int(ceil(bounds.height / line))))
     }
 
     private func textInput(expanded: Bool) -> some View {
-        let font = ChatComposerFont.platform(size: composerFontSize, language: chatLanguage)
-        let styledFont = push == nil ? Font(font as CTFont) : NuriTheme.font()
+        let font = editorFont
+        let styledFont = push == nil ? Font(font as CTFont) : Font(font)
         return TextEditor(text: $composerText.text)
             .font(styledFont)
             .lineSpacing(max(0, ceil(composerLineHeight) - font.lineHeight))

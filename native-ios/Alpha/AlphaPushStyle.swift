@@ -10,11 +10,14 @@ enum NuriTheme {
     static let title = Color(red: 0.286, green: 0.129, blue: 0.216)
     static let secondary = Color(red: 0.439, green: 0.416, blue: 0.455)
     static func font(_ size: CGFloat = 16, bold: Bool = false, serif: Bool = false) -> Font {
+        Font(platformFont(size, bold: bold, serif: serif))
+    }
+    static func platformFont(_ size: CGFloat = 16, bold: Bool = false, serif: Bool = false) -> UIFont {
         let name = serif ? "NotoSerifSC-ExtraLight" : "NotoSansSC-Thin"
         let descriptor = UIFontDescriptor(name: name, size: size).addingAttributes([
             UIFontDescriptor.AttributeName(rawValue: kCTFontVariationAttribute as String): [NSNumber(value: 2003265652): NSNumber(value: bold ? 700 : 400)]
         ])
-        return Font(UIFontMetrics(forTextStyle: .body).scaledFont(for: UIFont(descriptor: descriptor, size: size)))
+        return UIFontMetrics(forTextStyle: .body).scaledFont(for: UIFont(descriptor: descriptor, size: size))
     }
 }
 
@@ -263,6 +266,7 @@ final class ScrollMemory: ObservableObject {
 }
 
 struct ScrollActivity {
+    let atTop: Bool
     let touching: Bool
     let atEnd: Bool
     let scrolling: Bool
@@ -373,6 +377,7 @@ struct ScrollActivityProbe: UIViewRepresentable {
         private func report(scrolling: Bool, touching: Bool? = nil) {
             guard let sv = scroll else { return }
             let event = ScrollActivity(
+                atTop: sv.contentOffset.y + sv.adjustedContentInset.top <= 1,
                 touching: touching ?? (sv.isTracking || sv.isDragging),
                 atEnd: ReadingPosition.isAtEnd(offset: Double(sv.contentOffset.y), contentHeight: Double(sv.contentSize.height), viewportHeight: Double(sv.bounds.height), topInset: Double(sv.adjustedContentInset.top), bottomInset: Double(sv.adjustedContentInset.bottom)),
                 scrolling: scrolling)
