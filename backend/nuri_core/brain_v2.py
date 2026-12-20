@@ -79,12 +79,33 @@ _SCHEDULE = re.compile(
 )
 
 
+_DELIVERABLE = re.compile(
+    r"(?:请|帮我|希望你|能否|具体|直接).{0,8}(?:列|写|讲|说[明一下]|给|告诉|建议|比较|分析)|"
+    r"(?:比较表|对比表|清单|计划表|评估表|作息表)|"
+    r"\b(?:give me|list the|help me (?:write|make)|compare the)\b", re.I,
+)
+_NOT_LISTEN = re.compile(
+    r"(?:不是|不止|不只是|并非|并不|不光)只?(?:是)?想|"
+    r"\b(?:don't|do not|not)\s+just (?:listen|want|need)\b", re.I,
+)
+
+
+def conversation_mode(text: str) -> str:
+    """Choose the response contract, not the answer or the parent's reason."""
+    if _DELIVERABLE.search(text) or _ONE_LINE.search(text):
+        return ""
+    if _LISTEN.search(text) and not _NOT_LISTEN.search(text):
+        return "listen"
+    return "decision" if _DECIDE.search(text) else ""
+
+
 def reply_focus(text: str) -> str:
     """Flag turns where advice, a follow-up or invented context would distract."""
     hints = []
-    if _LISTEN.search(text):
+    mode = conversation_mode(text)
+    if mode == "listen":
         hints.append("若此刻只想倾诉，简短陪伴即可；不代述情绪，不总结矛盾，不建议、不追问。")
-    elif _DECIDE.search(text):
+    elif mode == "decision":
         hints.append(
             "若家长在考虑改变，先看家长自己有没有说出动因（你的猜测、先前选项和被否定的理由都不算）。"
             "缺动因且影响判断时，整条回复只用一个自然的开放问题问缘由；不列可能动因，不给例子、分析或倾向。"

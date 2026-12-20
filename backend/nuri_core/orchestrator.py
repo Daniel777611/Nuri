@@ -172,6 +172,7 @@ async def run_turn_context(
                 1 for m in history if (m or {}).get("role") == "user"
             ),
             turn_instruction=grounding.instruction() + focus,
+            reply_mode=brain_v2.conversation_mode(user_text) if focus else "",
             suppress_proactive=(
                 bool(focus) or grounding.ambiguous or grounding.corrected or grounding.direct_task
                 or family_store.is_explicit_resolution(user_text)

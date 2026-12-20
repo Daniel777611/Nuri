@@ -2053,11 +2053,17 @@ def test_missing_privacy_row_defaults_to_history_personalization_enabled(
     monkeypatch, empty_data
 ):
     class EmptyPrivacyTable:
+        def __init__(self, name):
+            self.name = name
+
         def select(self, *_args, **_kwargs):
             return self
 
         def eq(self, field, _value):
-            assert field == "key"
+            if self.name == "users":
+                assert (field, _value) == ("id", "parent-1")
+            else:
+                assert field == "key"
             return self
 
         def maybe_single(self):
@@ -2068,12 +2074,15 @@ def test_missing_privacy_row_defaults_to_history_personalization_enabled(
             return self
 
         def execute(self):
+            if self.name == "users":
+                # The account exists and has the original database defaults.
+                return _Result([{"id": "parent-1", "allow_history_training": True, "daily_push": True}])
             return _Result(empty_data)
 
     class EmptyPrivacySupabase:
         def table(self, name):
-            assert name == "app_settings"
-            return EmptyPrivacyTable()
+            assert name in ("app_settings", "users")
+            return EmptyPrivacyTable(name)
 
     monkeypatch.setattr(runtime, "get_supabase", lambda: EmptyPrivacySupabase())
     monkeypatch.setattr(memstore, "privacy", {})

@@ -288,6 +288,7 @@ def plan(
     history_window: int = context_budget.RECENT_MESSAGES,
     turn_count: int = 0,
     turn_instruction: str = "",
+    reply_mode: str = "",
     suppress_proactive: bool = False,
 ) -> DialoguePlan:
     """Assemble the turn. Pure — every input is already resolved.
@@ -329,7 +330,9 @@ def plan(
     # Only the advisory buckets are capped. The conditional must-follow bucket
     # carries the outcome model's negative-topic gate, and a gate that a busy
     # turn can push off the end of a list is not a gate either.
-    advisory = (
+    if verdict.tier != "none":
+        reply_mode = ""
+    advisory = [] if reply_mode else (
         advisory_always[:ALWAYS_ADVISORY_LIMIT]
         + advisory_cond[:CONDITIONAL_ADVISORY_LIMIT]
     )
@@ -347,7 +350,7 @@ def plan(
     # A due follow-up is a nicety. Raising 副食品 in the middle of a medical
     # question reads as not having listened, so the proactive channel closes
     # as soon as the turn carries any risk at all.
-    proactive = family.follow_up_block if verdict.tier == "none" and not suppress_proactive else ""
+    proactive = family.follow_up_block if verdict.tier == "none" and not (suppress_proactive or reply_mode) else ""
 
     memory = family.memory_block
     if proactive:
@@ -388,6 +391,7 @@ def plan(
         sections=tuple((h, b) for h, b in sections if b),
         directives=tuple(always + conditional + advisory + safety_directives),
         proactive=proactive,
+        reply_mode=reply_mode,
         history_window=history_window,
         # always + profile + standing + state: everything above `memory` in
         # the list, counted after empty sections drop out of `sections`.

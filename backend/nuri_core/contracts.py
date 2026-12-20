@@ -232,6 +232,8 @@ class DialoguePlan:
     #: dialogue model orders `sections` for that, and this records where it put
     #: the seam so the assembler does not have to guess.
     stable_sections: int = 0
+    # A turn-local contract, never a persistent preference or a client input.
+    reply_mode: str = ""
 
     def system_prompt(self, persona: str) -> str:
         return "\n\n".join(p for p in self.system_parts(persona) if p)

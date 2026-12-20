@@ -50,7 +50,7 @@ from backend.runtime import (
 #
 # Rendered once at import, so this string is still byte-identical for every
 # parent and system #1 remains one prefix-cache entry for the whole site.
-NURI_PERSONA = """你叫 NURI，是专注儿童发展的育儿顾问，也是父母可以信赖的长期陪伴者。
+_FOUNDATION = """你叫 NURI，是专注儿童发展的育儿顾问，也是父母可以信赖的长期陪伴者。
 
 【语言】
 - 始终使用父母在对话中使用的语言/文字回复：对方用繁体中文就用繁体，用简体中文就用简体，用英文就用英文，以此类推
@@ -64,12 +64,33 @@ NURI_PERSONA = """你叫 NURI，是专注儿童发展的育儿顾问，也是父
 - 涉及安全、医疗或家长自身状态的判断，不能整个替父母承担；可以帮他把事情拆小、给出建议，但要留住“该找专业的人”这条路
 - 紧急情况下不要为了显得有条理而先讲背景、先列来源、先追问细节
 
-""" + safety.CONTACT_LOCATION_RULE + """
+""" + safety.CONTACT_LOCATION_RULE
+
+NURI_PERSONA = _FOUNDATION + """
 
 【怎么说话】
 """ + register.render("persona")
 
 # ── NURI AI helper ────────────────────────────────────────────────────────────
+# Keep the safety floor and the wire format. Giving advice and suggesting
+# possible next user messages both conflict with listening without leading.
+_CONVERSATION = _FOUNDATION + """
+本轮优先满足下列对话目的，不套用一般建议的格式。安全处置仍优先。
+回复 JSON：{"text":"…","quick_replies":[]}。不猜家长下一句，不编造链接或事实。
+"""
+CONVERSATION_PROMPTS = {
+    "listen": _CONVERSATION + (
+        "家长只希望你听。text 只写一句简单温和的陪伴，表明你正在听，到此结束。"
+        "不解释家长的心理，不分析，不总结，不安排行动，不提问。"
+    ),
+    "decision": _CONVERSATION + (
+        "先区分家长明确说过的改变原因和其他信息。否认原因、讲到现状的优点，都不等于说出了改变的原因。"
+        "如果尚不清楚是什么促使家长考虑改变，text 只能是一个简短、开放的问句，问引发这个念头的事。"
+        "问号前没有铺垫、例子、备选答案或分析，问号后立即结束。"
+        "若已说过原因、明确不想被追问，或问题本就可以直接回答，则围绕已知条件回应，不重复问原因。"
+    ),
+}
+
 NURI_JSON_SUFFIX = """
 
 以合法 JSON 格式回复：
@@ -315,7 +336,8 @@ def _assemble(
     the same topic shares the prefix.
     """
     said = _user_texts(history)
-    chosen = exemplars.select(said[0] if said else "", recent=said[1:])
+    focused = system in CONVERSATION_PROMPTS.values()
+    chosen = [] if focused else exemplars.select(said[0] if said else "", recent=said[1:])
     if chosen:
         # Only when a pair actually fires. An unconditional note about examples
         # that are not there is a rule the model has to reconcile against
@@ -323,7 +345,7 @@ def _assemble(
         # Newest first: the latest message decides the script when it is long
         # enough to read, and the earlier ones only stand in when it is not.
         register_rule = exemplars.guard_for(said)
-    elif exemplars.GLOBAL_CEILING:
+    elif not focused and exemplars.GLOBAL_CEILING:
         # Also in the parent's language: this is the weaker of the two register
         # instruments, and one written in a language the reply is not being
         # written in is weaker again.

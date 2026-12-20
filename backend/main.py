@@ -6081,7 +6081,9 @@ def _plan_prompt(rc: _ReplyContext) -> tuple[Optional[str], Optional[int]]:
     """
     if rc.plan is None:
         return None, None
-    persona = core_dialogue_reply.NURI_PERSONA + core_dialogue_reply.NURI_JSON_SUFFIX
+    persona = core_dialogue_reply.CONVERSATION_PROMPTS.get(
+        rc.plan.reply_mode, core_dialogue_reply.NURI_PERSONA + core_dialogue_reply.NURI_JSON_SUFFIX,
+    )
     return (
         core_dialogue_reply.CACHE_SEAM.join(rc.plan.system_parts(persona)),
         rc.plan.history_window,
@@ -6243,6 +6245,7 @@ def _prompt_version(rules_fingerprint: str = "") -> str:
     material = "|".join((
         core_dialogue_reply.NURI_PERSONA,
         core_dialogue_reply.NURI_JSON_SUFFIX,
+        *core_dialogue_reply.CONVERSATION_PROMPTS.values(),
         rules_fingerprint or "",
     ))
     return "p_" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:12]

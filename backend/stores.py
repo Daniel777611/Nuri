@@ -150,9 +150,8 @@ def privacy_storage_key(uid: str) -> str:
 async def get_privacy(uid: Optional[str], fail_closed: bool = False) -> dict:
     """Load per-user privacy settings from the existing app_settings table.
 
-    Namespaced keys avoid a new migration while still surviving Vercel cold
-    starts. If storage is temporarily unavailable and no warm cache exists,
-    conversation personalization fails closed.
+    A missing key may be a legacy account with training or push disabled.
+    A failed read is not permission to use a stale default.
     """
 
     key = uid or "singleton"
@@ -172,29 +171,44 @@ async def get_privacy(uid: Optional[str], fail_closed: bool = False) -> dict:
                 stored_value = rows[0].get("value")
                 if isinstance(stored_value, str):
                     stored_value = json.loads(stored_value)
+                if not isinstance(stored_value, dict) or not isinstance(
+                    stored_value.get("allow_history_training"), bool
+                ):
+                    raise ValueError("Invalid stored privacy choice")
                 settings = normalized_privacy_settings(stored_value)
                 memstore.privacy[key] = settings
                 return settings
 
-            # A successful query with no row means this user has never changed
-            # the default.  It is not a storage failure and must not be
-            # presented as an explicit privacy opt-out.  The database is the
-            # source of truth, so also replace any stale process-local value.
+            # Only an absent key can fall back to the old per-account columns.
+            # Never import broader sharing or external research permissions.
+            legacy = await anyio.to_thread.run_sync(
+                lambda: sb.table("users").select("id,allow_history_training,daily_push")
+                .eq("id", uid).limit(1).execute()
+            )
+            rows = list(legacy.data or [])
+            if len(rows) != 1 or rows[0].get("id") != uid:
+                raise ValueError("Missing account privacy choices")
             settings = dict(DEFAULT_PRIVACY)
+            for name in ("allow_history_training", "daily_push"):
+                if not isinstance(rows[0].get(name), bool):
+                    raise ValueError("Invalid legacy privacy choice")
+                settings[name] = rows[0][name]
             memstore.privacy[key] = settings
             return settings
         except Exception as exc:
-            print(f"[warn] get_privacy: {exc}")
-            if fail_closed:
+            print(f"[warn] get_privacy: {type(exc).__name__}")
+            if fail_closed or uid:
                 return {
                     **DEFAULT_PRIVACY,
                     "allow_history_training": False,
+                    "daily_push": False,
                     PRIVACY_STORAGE_UNAVAILABLE: True,
                 }
     elif uid and fail_closed:
         return {
             **DEFAULT_PRIVACY,
             "allow_history_training": False,
+            "daily_push": False,
             PRIVACY_STORAGE_UNAVAILABLE: True,
         }
     return normalized_privacy_settings(cached)
