@@ -1,8 +1,6 @@
 import AVFoundation
 import CoreText
-#if !NURI_PUBLIC
 import CryptoKit
-#endif
 import MediaPlayer
 import SwiftUI
 import UIKit
@@ -192,6 +190,9 @@ private struct ForYouPage: View {
     let onUnauthorized: () -> Void
 
     @State private var today: [ForYouItem] = []
+    @State private var historyLimit = ForYouHistory.pageSize
+    @State private var incompleteHistory = false
+    @State private var feedDay = Calendar.current.startOfDay(for: .now)
     @State private var history = ForYouHistory()
     @State private var showingSaved = false
     @State private var loading = true
@@ -221,7 +222,7 @@ private struct ForYouPage: View {
         return formatter.string(from: .now)
     }
     private var visibleToday: [ForYouItem] {
-        today.filter { !history.isHidden($0.id) && !$0.hasEnded(at: activityClock) }
+        history.picks(today, at: activityClock)
     }
 
     private var nextActivityEnd: Date? {
@@ -229,8 +230,7 @@ private struct ForYouPage: View {
     }
 
     private var collection: [ForYouItem] {
-        let visible = Set(visibleToday.map(\.id))
-        return history.recent.filter { !visible.contains($0.id) && !history.isHidden($0.id) }
+        history.recommendations(excluding: visibleToday, now: activityClock)
     }
 
     var body: some View {
@@ -262,17 +262,15 @@ private struct ForYouPage: View {
         .fullScreenCover(item: $selected) { route in
             detail(route.item, listen: route.listen)
         }
-        .task(id: service.token) { await refresh() }
+        .task(id: [service.token, String(feedDay.timeIntervalSince1970)]) { await refresh() }
 #if !NURI_PUBLIC
         .task(id: eventRequest) { [request = eventRequest] in
             await eventText.load(request) { eventText = $0 }
         }
 #endif
-        .onAppear { history = ForYouHistory.read(userID: userID); activityClock = .now }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            history = ForYouHistory.read(userID: userID)
-            activityClock = .now
-        }
+        .onAppear { checkDay() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in checkDay() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in checkDay() }
         .task(id: nextActivityEnd) {
             guard let end = nextActivityEnd else { return }
             await waitForActivityEnd(end)
@@ -280,8 +278,21 @@ private struct ForYouPage: View {
         }
     }
 
+    private func checkDay() {
+        history = ForYouHistory.read(userID: userID)
+        activityClock = .now
+        let day = Calendar.current.startOfDay(for: activityClock)
+        if day != feedDay {
+            loadID = nil
+            today = []
+            feedDay = day
+            historyLimit = ForYouHistory.pageSize
+        }
+    }
+
     private var content: some View {
-        LazyVStack(alignment: .leading, spacing: 0) {
+        let rows = collection
+        return LazyVStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(dateLabel)
                     .font(.system(size: 12))
@@ -314,19 +325,33 @@ private struct ForYouPage: View {
             .padding(.horizontal, 12)
             .padding(.top, 9)
 
-            if collection.isEmpty {
+            if incompleteHistory {
+                Button(language.copy("Some history couldn’t load. Retry", "部分历史记录未能同步，点击重试", "部分歷史記錄未能同步，點擊重試")) {
+                    Task { await refresh() }
+                }.disabled(loading).padding(12).accessibilityIdentifier("push-history-retry")
+            }
+            if rows.isEmpty && loading {
+                ProgressView().padding()
+            } else if rows.isEmpty && !incompleteHistory {
                 ForYouFont.text(language.copy("Earlier recommendations will appear here.", "之前推送给你的内容会在这里显示。", "之前推薦給你的內容會在這裡顯示。"),
                     size: 14, lineHeight: 22)
                     .foregroundStyle(ForYouColor.quiet)
                     .padding(.leading, 8)
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(collection) { item in
+            } else if !rows.isEmpty {
+                LazyVStack(spacing: 0) {
+                    ForEach(rows.prefix(historyLimit), id: \.historyRowID) { item in
                         Button { selected = ReaderRoute(item: item, listen: false) } label: {
                             historyRow(item)
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("push-history-item")
+                    }
+                    if rows.count > historyLimit {
+                        Button(language.copy("Show more", "查看更多", "查看更多")) {
+                            historyLimit += ForYouHistory.pageSize
+                        }
+                        .frame(maxWidth: .infinity, minHeight: NuriMetrics.hitSize)
+                        .accessibilityIdentifier("push-history-more")
                     }
                 }
                 .padding(12)
@@ -467,11 +492,19 @@ private struct ForYouPage: View {
 #else
         let kinds: [ForYouKind] = service.aiAllowed ? ForYouKind.allCases : [.localActivity]
 #endif
+        let known = history.knownDeliveries
+        // While refreshing, keep previously loaded lanes until each one succeeds.
+        var groups = Dictionary(grouping: today, by: { $0.reference.kind })
         await withTaskGroup(of: ForYouRefresh.self) { group in
             for kind in kinds {
                 group.addTask { await service.fetch(kind) }
             }
-            group.addTask { await service.delivered() }
+            group.addTask {
+                await service.delivered(excluding: known) { batch in
+                    guard loadID == generation, !Task.isCancelled else { return }
+                    remember(batch)
+                }
+            }
 #if !NURI_PUBLIC
             group.addTask {
                 do { return .feedback(try await PushFeedbackClient(token: service.token).all()) }
@@ -479,13 +512,11 @@ private struct ForYouPage: View {
                 catch { return .feedback([]) } // Keep the user cache offline or against a legacy API.
             }
 #endif
-            var groups: [ForYouKind: [ForYouItem]] = [:]
             for await result in group {
                 guard loadID == generation, !Task.isCancelled else { return }
                 switch result {
                 case .cards(let kind, let items, let preparing):
-                    var seen = Set<String>()
-                    groups[kind] = items.filter { seen.insert($0.id).inserted }
+                    groups[kind] = items
                     pending = pending || preparing
                     today = kinds.flatMap { groups[$0] ?? [] }
                     remember(items)
@@ -493,8 +524,9 @@ private struct ForYouPage: View {
                     history = ForYouHistory.read(userID: userID)
                     for record in records.reversed() { history.apply(record) }
                     history.persist(userID: userID)
-                case .history(let items, _):
-                    remember(items)
+                case .history(let items, let incomplete, let conversations):
+                    remember(items, conversations: conversations)
+                    incompleteHistory = incomplete
                 case .failed:
                     failed = true
                 case .unauthorized:
@@ -508,10 +540,11 @@ private struct ForYouPage: View {
         loading = false
     }
 
-    @MainActor private func remember(_ items: [ForYouItem]) {
-        guard !items.isEmpty else { return }
+    @MainActor private func remember(_ items: [ForYouItem], conversations: [String] = []) {
+        guard !items.isEmpty || !conversations.isEmpty else { return }
         history = ForYouHistory.read(userID: userID)
-        history.remember(items)
+        history.rememberConversations(conversations)
+        if !items.isEmpty { history.remember(items) }
         history.persist(userID: userID)
     }
 
@@ -1971,6 +2004,8 @@ private struct ForYouItem: Identifiable, Codable, Sendable {
     var hasNarration: Bool?
     var seenAt: Date = .now
     var deliveryID: String?
+    var contentFingerprint: String?
+    var historyRowID: String { deliveryID.map { "delivery:" + $0 } ?? id }
     var previewPage: URL?
     var activityEnd: Date?
     var endedByServer: Bool?
@@ -1989,7 +2024,121 @@ private struct ForYouItem: Identifiable, Codable, Sendable {
     }
 }
 
+// Presentation identity is separate from the exact server link used by
+// feedback, deep links and albums. Never collapse on the headline or publisher.
+private extension ForYouItem {
+    static func fingerprint(reference: ForYouReference, sourceURL: URL?, summary: String?, body: String) -> String? {
+        guard reference.kind != .localActivity, reference.template != "U7" else { return nil }
+        func normalize(_ value: String) -> String {
+            let folded = value.folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            return folded.unicodeScalars.filter {
+                CharacterSet.alphanumerics.contains($0) || "+-./%".unicodeScalars.contains($0)
+            }.map(String.init).joined().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        }
+        func digest(_ text: String) -> String {
+            Data(SHA256.hash(data: Data(text.utf8))).base64EncodedString()
+        }
+        let prose = normalize(body)
+        // The same full text may be republished under a different title or ID.
+        if prose.count >= 32 { return digest("text|" + prose) }
+        var origin = reference.kind.rawValue + ":" + reference.itemID
+        if let url = sourceURL, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let host = parts.host?.lowercased() {
+            parts.host = host
+            parts.fragment = nil
+            let params = (parts.queryItems ?? []).filter {
+                let name = $0.name.lowercased()
+                return !name.hasPrefix("utm_") && !["gclid", "fbclid"].contains(name)
+            }.sorted { $0.name < $1.name }
+            parts.queryItems = params.isEmpty ? nil : params
+            if parts.path.count > 1 || !params.isEmpty { origin = parts.string ?? origin }
+        }
+        let synopsis = normalize(summary ?? "")
+        guard !prose.isEmpty || synopsis.count >= 8 || reference.kind == .dailyVideo else { return nil }
+        return digest("source|\(origin)|\(prose)|\(synopsis)")
+    }
+}
+
 private struct ForYouHistory: Codable {
+    static let pageSize = 12
+    // Some older care alerts also point to a real post. Only cache an
+    // explicit non-article response, never a timeout or a missing detail.
+    var conversationOnly: [String]?
+
+    mutating func rememberConversations(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        var seen = Set<String>()
+        conversationOnly = Array((ids + (conversationOnly ?? [])).filter { seen.insert($0).inserted }.prefix(100))
+    }
+
+    var knownDeliveries: Set<String> {
+#if !NURI_PUBLIC
+        Set((deliveries ?? []).compactMap(\.deliveryID)).union(conversationOnly ?? [])
+#else
+        []
+#endif
+    }
+
+    // Keep stable lane order. If equivalent cards coexist, show the one whose
+    // exact reference is already saved. Never redirect a write to a different ID.
+    func picks(_ items: [ForYouItem], at now: Date) -> [ForYouItem] {
+        let bookmarks = Set(saved.map { $0.reference.link().key })
+        var visible: [ForYouItem] = []
+        var seen = Set<String>(), slots = [String: Int]()
+        for item in items where !isHidden(item.id) && !item.hasEnded(at: now) && seen.insert(item.id).inserted {
+            let key = item.contentFingerprint ?? item.id
+            if let index = slots[key] {
+                if bookmarks.contains(item.reference.link().key),
+                   !bookmarks.contains(visible[index].reference.link().key) { visible[index] = item }
+            } else {
+                slots[key] = visible.count
+                visible.append(item)
+            }
+        }
+        return visible
+    }
+
+    func recommendations(excluding current: [ForYouItem], now: Date, calendar: Calendar = .current) -> [ForYouItem] {
+        var rows: [ForYouItem] = []
+#if !NURI_PUBLIC
+        rows = deliveries ?? []
+#endif
+        // The delivery log is authoritative. The first-seen cache fills gaps
+        // but is never itself proof that an alert was sent.
+        let sources = current + rows
+        let ids = Set(sources.map(\.id)), keys = Set(sources.compactMap(\.contentFingerprint))
+        rows += recent.filter { item in
+            item.deliveryID == nil && !ids.contains(item.id) && !isHidden(item.id) &&
+            !(item.contentFingerprint.map(keys.contains) ?? false)
+        }
+        // A notification may refer to the base article without a lane ID.
+        // Exclude this alias only on the same day and with the same synopsis.
+        let eligible = rows.filter { item in
+            if isHidden(item.id) { return false }
+            guard item.reference.kind == .personalized, item.reference.recommendationID == nil,
+                  item.reference.category == nil, let summary = item.summary, !summary.isEmpty,
+                  calendar.isDate(item.seenAt, inSameDayAs: now) else { return true }
+            return !current.contains { $0.reference.kind == .personalized &&
+                $0.reference.itemID == item.reference.itemID && $0.summary == summary }
+        }
+        return Self.distinctDays(eligible, excluding: current, now: now, calendar: calendar)
+    }
+
+    static func distinctDays(_ items: [ForYouItem], excluding current: [ForYouItem] = [],
+                             now: Date = .now, calendar: Calendar = .current) -> [ForYouItem] {
+        let day = calendar.startOfDay(for: now)
+        var ids = [day: Set(current.map(\.id))]
+        var content = [day: Set(current.compactMap(\.contentFingerprint))]
+        return items.sorted {
+            $0.seenAt == $1.seenAt ? $0.historyRowID < $1.historyRowID : $0.seenAt > $1.seenAt
+        }.filter { item in
+            let date = calendar.startOfDay(for: item.seenAt)
+            guard ids[date, default: []].insert(item.id).inserted else { return false }
+            guard let key = item.contentFingerprint else { return true }
+            return content[date, default: []].insert(key).inserted
+        }
+    }
+
     var recent: [ForYouItem] = []
     var saved: [ForYouItem] = []
     var hiddenKeys: [String]?
@@ -2037,7 +2186,13 @@ private struct ForYouHistory: Codable {
               let data = UserDefaults.standard.data(forKey: "nuri.swiftAlpha.push.history.v1.\(userID)"),
               var history = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
 #if !NURI_PUBLIC
-        if history.pruneDeliveries(), Thread.isMainThread { history.persist(userID: userID) }
+        let legacy = history.recent.filter { $0.deliveryID != nil }
+        if !legacy.isEmpty {
+            history.rememberDeliveries(legacy)
+            history.recent.removeAll { $0.deliveryID != nil }
+        }
+        let pruned = history.pruneDeliveries()
+        if (pruned || !legacy.isEmpty) && Thread.isMainThread { history.persist(userID: userID) }
 #endif
         return history
     }
@@ -2061,10 +2216,13 @@ private struct ForYouHistory: Codable {
 
     mutating func remember(_ items: [ForYouItem]) {
 #if !NURI_PUBLIC
-        if items.contains(where: { $0.deliveryID != nil }) { rememberDeliveries(items) }
+        if items.contains(where: { $0.deliveryID != nil }) {
+            rememberDeliveries(items)
+            if items.allSatisfy({ $0.deliveryID != nil }) { return }
+        }
 #endif
         var previous = Dictionary(recent.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        for var item in items.reversed() where !isHidden(item.id) {
+        for var item in items.reversed() where !isHidden(item.id) && item.deliveryID == nil {
             if let existing = previous[item.id] {
                 if item.image == nil { item.image = existing.image }
                 if item.summary == nil { item.summary = existing.summary }
@@ -2072,14 +2230,15 @@ private struct ForYouHistory: Codable {
 #if !NURI_PUBLIC
                 item.shelfMinutes = item.shelfMinutes ?? existing.shelfMinutes
 #endif
-                item.seenAt = min(item.seenAt, existing.seenAt)
+                if item.contentFingerprint == nil && item.summary == existing.summary {
+                    item.contentFingerprint = existing.contentFingerprint
+                }
+                if existing.deliveryID == nil { item.seenAt = min(item.seenAt, existing.seenAt) }
             }
             if item.activityEnd != nil { updateActivityTime(from: item) }
             previous[item.id] = item
         }
-        recent = Array(previous.values.sorted {
-            $0.seenAt == $1.seenAt ? $0.id < $1.id : $0.seenAt > $1.seenAt
-        }.prefix(50))
+        recent = Array(Self.distinctDays(previous.values.filter { $0.deliveryID == nil }).prefix(100))
     }
 
 }
@@ -2136,7 +2295,7 @@ private struct ForYouArticle: Sendable {
 private enum ForYouRefresh: Sendable {
     case cards(ForYouKind, [ForYouItem], Bool)
     case feedback([PushFeedbackRecord])
-    case history([ForYouItem], incomplete: Bool = false)
+    case history([ForYouItem], incomplete: Bool = false, conversations: [String] = [])
     case failed
     case unauthorized
 }
@@ -2251,7 +2410,11 @@ private struct ForYouService: Sendable {
             case .personalized:
                 let path = query(kind.endpoint, [("count", "3"), ("presentation", "category_cards")])
                 let response: ForYouEnvelope = try await AlphaAPI().get(path, token: token)
-                let cards = response.items?.prefix(6).compactMap { article($0, kind: kind)?.item } ?? []
+                let cards = response.items?.prefix(6).compactMap { card -> ForYouItem? in
+                    var ref = reference(card, kind: kind, id: card.id ?? "")
+                    if ref.feedRequestID == nil { ref.feedRequestID = ForYouReference.optionalID(response.feed_request_id) }
+                    return article(card, kind: kind, context: ref)?.item
+                } ?? []
                 return .cards(kind, cards, response.publication_state == "preparing")
 #if NURI_PUBLIC
             case .localActivity: return .cards(kind, [], false)
@@ -2282,36 +2445,43 @@ private struct ForYouService: Sendable {
             return kinds.flatMap { groups[$0] ?? [] }
         }
         let history = ForYouHistory.read(userID: userID)
-        return found.filter { $0.canListen && !history.isHidden($0.id) }
+        return history.picks(found.filter { $0.canListen }, at: .now)
     }
 
-    func delivered(excluding known: Set<String>? = nil) async -> ForYouRefresh {
+    func delivered(excluding known: Set<String>? = nil,
+                   progress: (@MainActor @Sendable ([ForYouItem]) -> Void)? = nil) async -> ForYouRefresh {
         do {
-            // The hub keeps its small refresh. History backfills the server's
-            // supported page, skipping already resolved notification IDs.
-            let limit = known == nil ? 50 : 100
-            let response: ForYouDeliveryList = try await AlphaAPI().get("/notifications?limit=\(limit)", token: token)
+            // This endpoint has a single capped window and no offset or cursor.
+            let response: ForYouDeliveryList = try await AlphaAPI().get("/notifications?limit=100", token: token)
             let calendar = Calendar.current
-            let cutoff = calendar.date(byAdding: .day, value: -14, to: calendar.startOfDay(for: Date())) ?? .distantPast
-            let deliveries = Array(response.items.filter {
-                guard ForYouKind(rawValue: $0.kind ?? "") != nil, ForYouReference.validID($0.id),
-                      let sent = Self.stamp($0.sent_at) else { return false }
-                return known == nil || (sent >= cutoff && known?.contains($0.id) != true)
-            }.prefix(known == nil ? 12 : limit))
+            let now = Date()
+            let cutoff = calendar.date(byAdding: .day, value: -14, to: calendar.startOfDay(for: now)) ?? .distantPast
+            var seen = known ?? []
+            var incomplete = response.malformed
+            var conversations: [String] = []
+            let deliveries = response.items.prefix(100).filter { row in
+                guard ForYouKind(rawValue: row.kind ?? "") != nil || row.kind == "follow_up" || row.kind == "care" else { return false }
+                guard ForYouReference.validID(row.id), let sent = Self.stamp(row.sent_at) else {
+                    incomplete = true
+                    return false
+                }
+                return sent >= cutoff && sent <= now && seen.insert(row.id).inserted
+            }
             var items: [ForYouItem] = []
-            var incomplete = false
             for offset in stride(from: 0, to: deliveries.count, by: 6) {
                 guard !Task.isCancelled else { break }
                 let batch = Array(deliveries.dropFirst(offset).prefix(6))
+                let start = items.count
                 // Preserve successful rows even when a sibling request times out.
-                try await withThrowingTaskGroup(of: ForYouItem?.self) { group in
+                try await withThrowingTaskGroup(of: DeliveryResult.self) { group in
                     for delivery in batch {
                         group.addTask { try await deliveredItem(delivery) }
                     }
                     while let result = await group.nextResult() {
                         switch result {
-                        case .success(let item):
-                            if let item { items.append(item) }
+                        case .success(.article(let item)): items.append(item)
+                        case .success(.conversation(let id)): conversations.append(id)
+                        case .success(.skip): break
                         case .failure(AlphaAPIError.unauthorized):
                             throw AlphaAPIError.unauthorized
                         case .failure:
@@ -2319,36 +2489,53 @@ private struct ForYouService: Sendable {
                         }
                     }
                 }
+                if let progress, items.count > start, !Task.isCancelled {
+                    await progress(Array(items[start...]))
+                }
             }
-            return .history(items, incomplete: incomplete)
+            return .history(progress == nil ? items : [], incomplete: incomplete, conversations: conversations)
         } catch AlphaAPIError.unauthorized {
             return .unauthorized
         } catch {
-            return known == nil ? .history([]) : .failed
+            return progress == nil ? .failed : .history([], incomplete: true)
         }
     }
 
-    private func deliveredItem(_ delivery: ForYouDelivery) async throws -> ForYouItem? {
+    private enum DeliveryResult: Sendable {
+        case article(ForYouItem)
+        case conversation(String)
+        case skip
+    }
+
+    private func deliveredItem(_ delivery: ForYouDelivery) async throws -> DeliveryResult {
         do {
             let detail: ForYouDelivery = try await AlphaAPI().get("/notifications/\(delivery.id)", token: token)
-            guard detail.id == delivery.id, let target = detail.target,
-                  target.kind == delivery.kind, let kind = target.kind.flatMap(ForYouKind.init(rawValue:)),
+            guard detail.id == delivery.id, let target = detail.target else { return .skip }
+            if delivery.kind == "care", target.id == nil, target.kind == "care" || target.kind == "follow_up" {
+                return .conversation(delivery.id)
+            }
+            guard target.kind == delivery.kind || delivery.kind == "follow_up" ||
+                  (delivery.kind == "care" && target.kind == ForYouKind.dailyPost.rawValue),
+                  let kind = target.kind.flatMap(ForYouKind.init(rawValue:)),
                   let id = ForYouReference.optionalID(target.id), let sent = Self.stamp(delivery.sent_at),
-                  let title = clean(target.title, limit: 360) ?? (kind == .localActivity ? clean(delivery.title, limit: 360) : nil)
-            else { return nil }
+                  let title = clean(target.title, limit: 360) ?? clean(delivery.title, limit: 360)
+            else { return .skip }
 #if NURI_PUBLIC
-            guard kind != .localActivity else { return nil }
+            guard kind != .localActivity else { return .skip }
 #endif
-            return ForYouItem(reference: reference(target, kind: kind, id: id), title: title,
+            let ref = reference(target, kind: kind, id: id)
+            let summary = clean(target.summary, limit: 1100)
+            let key = ForYouItem.fingerprint(reference: ref, sourceURL: safeURL(target.source_url), summary: summary, body: "")
+            return .article(ForYouItem(reference: ref, title: title, summary: summary,
                              image: target.source_status == nil || target.source_status == "available"
                                 ? safeURL(target.image_url) ?? safeURL(target.thumbnail_url) : nil,
-                             source: clean(target.source_label), seenAt: sent, deliveryID: delivery.id,
+                             source: clean(target.source_label), seenAt: sent, deliveryID: delivery.id, contentFingerprint: key,
                              previewPage: kind == .localActivity && target.event_source_verified == true &&
                                 (target.source_status == nil || target.source_status == "available")
-                                ? officialEventURL(target.source_url) : nil)
+                                ? officialEventURL(target.source_url) : nil))
         } catch AlphaAPIError.http(404, _), AlphaAPIError.http(410, _) {
             // Deleted notifications should not keep the retry banner visible.
-            return nil
+            return .skip
         }
     }
 
@@ -2529,7 +2716,17 @@ private struct ForYouService: Sendable {
         let locales = kind == .personalized ? [card.preferred_locale, card.locale] : [card.locale]
         result.item.contentLanguage = locales.compactMap { $0 }
             .first { ["en", "zh-CN", "zh-TW"].contains($0) }
-        let day = Self.dateOnly(card.day ?? "") ? Self.stamp(card.day.map { $0 + "T00:00:00Z" }) : nil
+        let origin = result.originalURL ?? result.links.first?.url
+        let prose = result.sections.map(\.body).joined(separator: "\n")
+        result.item.contentFingerprint = ForYouItem.fingerprint(reference: result.item.reference, sourceURL: origin,
+                                                               summary: result.item.summary, body: prose)
+        let day: Date? = card.day.flatMap { value in
+            guard Self.dateOnly(value) else { return nil }
+            let parser = ISO8601DateFormatter()
+            parser.formatOptions = [.withFullDate]
+            parser.timeZone = .current
+            return parser.date(from: value)
+        }
         result.item.published = Self.stamp(card.push_published_at) ?? day ?? result.item.published
         result.item.hasNarration = result.narrationText != nil
         if result.sourceAvailable {
@@ -2818,6 +3015,7 @@ private struct ForYouService: Sendable {
 }
 
 private struct ForYouEnvelope: Decodable {
+    let feed_request_id: String?
     let state: String?
     let card: ForYouWireCard?
     let items: [ForYouWireCard]?
@@ -2833,7 +3031,18 @@ private struct ForYouDelivery: Decodable, Sendable {
 }
 
 private struct ForYouDeliveryList: Decodable {
+    private struct Row: Decodable {
+        let value: ForYouDelivery?
+        init(from decoder: Decoder) { value = try? ForYouDelivery(from: decoder) }
+    }
     let items: [ForYouDelivery]
+    let malformed: Bool
+    private enum CodingKeys: CodingKey { case items }
+    init(from decoder: Decoder) throws {
+        let rows = try decoder.container(keyedBy: CodingKeys.self).decode([Row].self, forKey: .items)
+        items = rows.compactMap(\.value)
+        malformed = items.count != rows.count
+    }
 }
 
 private struct ForYouWireSection: Decodable, Sendable {
@@ -5395,10 +5604,10 @@ private extension ForYouHistory {
         let combined = ((deliveries ?? []) + items).filter { $0.deliveryID != nil }.sorted {
             $0.seenAt == $1.seenAt ? ($0.deliveryID ?? "") < ($1.deliveryID ?? "") : $0.seenAt > $1.seenAt
         }
-        var ids = Set<String>(), keys = Set<String>()
+        var ids = Set<String>()
         deliveries = combined.filter { item in
-            guard let id = item.deliveryID, ids.insert(id).inserted else { return false }
-            return keys.insert(item.shelfKey).inserted
+            guard let id = item.deliveryID else { return false }
+            return ids.insert(id).inserted
         }
         pruneDeliveries(now: now, calendar: calendar)
     }
@@ -5419,7 +5628,7 @@ private struct ShelfState {
     init(_ source: ForYouHistory) {
         let metadata = source.shelf ?? ShelfMetadata()
         albums = metadata.albums
-        history = source.deliveries ?? []
+        history = ForYouHistory.distinctDays(source.deliveries ?? [])
         var keys = Set<String>()
         let known = Dictionary((source.recent + (source.deliveries ?? [])).map { ($0.shelfKey, $0) },
                                uniquingKeysWith: { current, next in current.supplementing(from: next) })
@@ -5508,12 +5717,13 @@ private struct ShelfState {
         let request = UUID()
         historyID = request
         reload()
-        let known = Set(state.history.compactMap(\.deliveryID))
+        let known = ForYouHistory.read(userID: userID).knownDeliveries
         let response = await service.delivered(excluding: known)
         guard request == historyID, !Task.isCancelled else { return }
         switch response {
-        case .history(let rows, let incomplete):
+        case .history(let rows, let incomplete, let conversations):
             var history = ForYouHistory.read(userID: userID)
+            history.rememberConversations(conversations)
             history.rememberDeliveries(rows)
             history.persist(userID: userID)
             staleHistory = incomplete
@@ -6108,7 +6318,7 @@ private struct ShelfHistory: View {
                                 }
                             }.padding(.leading, 12)
                             VStack(spacing: 0) {
-                                ForEach(groups[date] ?? []) { record in
+                                ForEach(groups[date] ?? [], id: \.historyRowID) { record in
                                     if record.id != groups[date]?.first?.id { Divider().padding(.leading, 84).padding(.trailing, 16) }
                                     historyRow(record)
                                 }

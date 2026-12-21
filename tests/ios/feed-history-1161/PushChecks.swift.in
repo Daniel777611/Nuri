@@ -1,0 +1,267 @@
+import Foundation
+import CryptoKit
+
+enum AlphaLanguage { static let serverCode = "zh-CN" }
+enum AlphaEventTranslations { struct Source: Codable, Sendable {} }
+enum PushMediaPurpose { case event, cover }
+
+// INSERT_MODELS
+
+private func tests() throws {
+    var count = 0
+    func check(_ result: Bool, _ test: String) {
+        precondition(result, test)
+        print("OK", test)
+        count += 1
+    }
+    let art = URL(string: "https://example.invalid/a.png")!
+    func item(_ template: String, _ title: String, _ text: String? = nil) -> ForYouItem {
+        let kind: ForYouKind =
+            template == "U1"
+            ? .dailyPost : template == "U4" ? .dailyVideo : template == "U6" ? .localActivity : .personalized
+        return ForYouItem(
+            reference: .init(kind: kind, itemID: template, template: template), title: title, summary: text,
+            image: art)
+    }
+    let tip = item("U1", "一起做个小风车")
+    check(tip.shelfPoster, "F01 image poster")
+    check(!item("U1", "南瓜", "速读").shelfPoster, "F01 tip with summary has thumbnail")
+    check(item("U2", "晚安", "  摘要  ").shelfExcerpt == "摘要", "F01 article text")
+    check(item("U2", "晚安").shelfExcerpt == nil, "F02 article thumbnail")
+    check(item("U2", "晚安", String(repeating: "a", count: 64)).shelfExcerpt?.count == 36, "F02 excerpt bound")
+    check(
+        !item("U7", "recall", "why").shelfAudio && !item("U6", "event", "details").shelfAudio,
+        "F03 omit events and alerts")
+    let article = item("U2", "深度")
+    var extra = article
+    extra.shelfMinutes = 3
+    check(article.supplementing(from: extra).shelfMinutes == 3, "Use resolved duration")
+    var store = ForYouHistory()
+    let name = ShelfAlbum(id: "album", name: "Kids")
+    var metadata = ShelfMetadata(albums: [name])
+    for invalid in ["", "   ", "未分类", "未分類", "Unsorted", "kids", " KIDS ", String(repeating: "字", count: 25)]
+    {
+        check(!metadata.valid(invalid, editing: nil), "F06 rejects invalid names")
+    }
+    check(metadata.valid(String(repeating: "字", count: 24), editing: nil), "F06 24 chars")
+    check(metadata.valid("Kids", editing: "album"), "F07 edit own name")
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(identifier: "America/Chicago")!
+    let now = cal.date(from: .init(year: 2026, month: 3, day: 16, hour: 0, minute: 1))!
+    let start = cal.date(byAdding: .day, value: -14, to: cal.startOfDay(for: now))!
+    metadata.membership = [article.shelfKey: "album", tip.shelfKey: "album"]
+    metadata.savedAt = [article.shelfKey: now, tip.shelfKey: start]
+    store.shelf = metadata
+    store.saved = [tip, article, tip]
+    store.recent = [extra]
+    let state = ShelfState(store)
+    check(state.entries.map(\.id) == [article.shelfKey, tip.shelfKey], "F02 newest deduplicated")
+    check(state.tracks(in: "album", oldestFirst: true).map(\.id) == [tip.id, article.id], "F03 audio order")
+    store.shelf?.delete("album")
+    check(ShelfState(store).items(in: "inbox").map(\.id) == [article.id, tip.id], "F07 return to inbox")
+    check(store.shelf?.savedAt == metadata.savedAt, "F07 retain savedAt")
+    store.shelf?.delete("inbox")
+    check(store.shelf?.contains("inbox") == true, "F07 inbox protected")
+    let serialized = try JSONEncoder().encode(store)
+    let restored = try JSONDecoder().decode(ForYouHistory.self, from: serialized)
+    check(ShelfState(restored).entries.first?.content.shelfMinutes == 3, "F03 reload metadata")
+    var old = tip
+    var new = tip
+    var older = article
+    old.seenAt = start
+    old.deliveryID = "x1"
+    new.seenAt = now
+    new.deliveryID = "x2"
+    older.seenAt = start.addingTimeInterval(-1)
+    older.deliveryID = "x3"
+    store.rememberDeliveries([old, older], now: now, calendar: cal)
+    check(store.deliveries?.map(\.deliveryID) == ["x1"], "F04 15 calendar days including spring DST")
+    store.rememberDeliveries([old, new, new], now: now, calendar: cal)
+    check(store.deliveries?.map(\.deliveryID) == ["x2", "x1"], "F04 same content on two different days")
+    let expired = cal.date(byAdding: .day, value: 15, to: now)!
+    store.pruneDeliveries(now: expired, calendar: cal)
+    check(
+        store.deliveries?.isEmpty == true && ShelfState(store).entries.count == 2,
+        "F04 expiry does not clear bookmarks")
+    let modes: [ForYouRepeatMode] = [.once, .playlist, .single]
+    for mode in modes {
+        check(mode.nextIndex(after: 0, count: 0) == nil, "empty queue")
+        check(
+            mode.nextIndex(after: 1, count: 2) == (mode == .once ? nil : mode == .playlist ? 0 : 1),
+            "F03 / U5 mode at end")
+    }
+    check(ForYouRepeatMode.once.nextIndex(after: 0, count: 1) == nil, "one track stops")
+    check(ForYouRepeatMode.afterEdit(current: "X", trackIDs: ["Y"]) == .wait("Y"), "F08 moved active")
+    check(ForYouRepeatMode.afterEdit(current: "X", trackIDs: ["X"]) == .keep, "F08 moved other")
+    func audience(_ age: String?, lang: String = "zh-CN", offset: TimeInterval = 5400) -> String? {
+        let start = Date(timeIntervalSince1970: 8 * 3600)
+        let event = LabEventInfo(
+            start: start, end: start.addingTimeInterval(offset), zone: TimeZone(secondsFromGMT: 0)!,
+            cost: nil, age: age, details: "", attendance: nil, needsRegistration: nil, cutoff: nil,
+            schedule: [])
+        return event.audience(ForYouLanguage(lang))
+    }
+    check(audience("4–8 岁儿童与家长 · 90 分钟") == "4–8 岁儿童与家长 · 90 分钟", "U6 deduplicate duration")
+    check(audience("4–8 歲 · 90分鐘", lang: "zh-TW") == "4–8 歲 · 90分鐘", "U6 traditional duration")
+    check(audience("Family · 90 minutes", lang: "en") == "Family · 90 minutes", "U6 English duration")
+    check(audience("Ages 4–8", lang: "en") == "Ages 4–8 · 90 min", "U6 preserve ages")
+    check(audience("3–7岁") == "3–7岁 · 90 分钟", "U6 localized duration")
+    check(audience(nil, lang: "zh-TW") == "90 分鐘", "U6 missing age")
+    check(audience("1–3岁", offset: 86400) == "1–3岁", "U6 multiple days")
+    check(audience("1–3岁", offset: 0) == "1–3岁", "U6 invalid interval")
+    check(audience("1–3岁", offset: 123) == "1–3岁", "U6 no guessed minutes")
+    check(audience("4–8岁", offset: 60) == "4–8岁 · 1 分钟", "U6 one minute")
+    check(ForYouRepeatMode.once.nextIndex(after: 0, count: 2) == 1, "F03 / U5 once advances")
+    check(ForYouRepeatMode.afterEdit(current: "X", trackIDs: []) == .close, "F08 empty album closes")
+    check(state.items(in: "album").count == 2, "F03 saved count")
+    check(state.items(in: "album", oldestFirst: true).map(\.id) == [tip.id, article.id], "F03 old to new")
+    check(state.items(in: "inbox").isEmpty, "F07 items moved out of inbox")
+    precondition(count == 50, "Unexpected assertion count")
+    print("PASS", count)
+
+    let prose = "Find a sunny window and record the growth of each bean every morning."
+    func guide(_ id: String, _ title: String, body: String = "", summary: String = "Daily bean diary",
+               url: String = "https://example.invalid/lesson?id=42") -> ForYouItem {
+        let ref = ForYouReference(kind: .personalized, itemID: "garden", recommendationID: id)
+        let key = ForYouItem.fingerprint(reference: ref, sourceURL: URL(string: url), summary: summary, body: body)
+        return ForYouItem(reference: ref, title: title, summary: summary, seenAt: now, contentFingerprint: key)
+    }
+    let a = guide("a", "Window", body: prose)
+    let b = guide("b", "Seeds", body: prose.uppercased().replacingOccurrences(of: " ", with: "  "))
+    let c = guide("c", "Window", body: "Measure rainfall in your backyard and compare the totals each weekend.")
+    let d = guide("d", "Diary")
+    let e = guide("e", "Plan", url: "https://EXAMPLE.invalid/lesson?utm_source=book&id=42#read")
+    let f = guide("f", "Diary", url: "https://example.invalid/lesson?id=43")
+    var feed = ForYouHistory()
+    check(feed.picks([a,b,c], at: now).map(\.id) == [a.id,c.id], "Renamed, normalized body and distinct article")
+    check(feed.picks([d,e,f], at: now).map(\.id) == [d.id,f.id], "Source tracking ignored, different resource retained")
+    let saved = try JSONDecoder().decode(PushFeedbackRecord.self, from: Data(#"{"kind":"learning_card","item_id":"garden","recommendation_id":"b","saved":true,"disliked":false,"revision":1}"#.utf8))
+    feed.apply(saved, known: b)
+    check(feed.picks([a,b,c], at: now).map(\.id) == [b.id,c.id], "Exact saved variant selected")
+    check(ShelfState(feed).entries.map(\.id) == [b.shelfKey], "Original bookmark key unchanged")
+    feed.hiddenKeys = [b.id]
+    check(feed.picks([a,b], at: now).map(\.id) == [a.id], "Hidden variant excluded before folding")
+    feed.hiddenKeys = []
+    let alert = ForYouReference(kind: .personalized, itemID: "notice", template: "U7")
+    check(ForYouItem.fingerprint(reference: alert, sourceURL: art, summary: nil, body: prose) == nil, "Never merge safety notices by text")
+    check(ForYouItem.fingerprint(reference: item("U6","event").reference, sourceURL: art, summary: nil, body: prose) == nil, "Never merge different local activities")
+    var current = a
+    current.deliveryID = "delivery1"
+    var alias = b
+    alias.deliveryID = "delivery2"
+    var yesterday = a
+    yesterday.seenAt = now.addingTimeInterval(-120)
+    yesterday.deliveryID = "delivery3"
+    feed.rememberDeliveries([alias,current,yesterday,current], now: now, calendar: cal)
+    check(feed.knownDeliveries.count == 3, "Skip all previously resolved IDs, even folded ones")
+    check(ForYouHistory.distinctDays(feed.deliveries!, now: now, calendar: cal).count == 2, "Local midnight preserves both days")
+    feed.recent = [a, c, b]
+    let merged = feed.recommendations(excluding: [b], now: now, calendar: cal)
+    check(merged.map(\.historyRowID) == [c.id, yesterday.historyRowID], "Today, recent and shelf-only backfill merge")
+    let decoded = try JSONDecoder().decode(ForYouHistory.self, from: JSONEncoder().encode(feed))
+    check(decoded.recommendations(excluding: [b], now: now, calendar: cal).map(\.historyRowID) == merged.map(\.historyRowID), "Offline round trip")
+    var paged = ForYouHistory()
+    let batch: [ForYouItem] = (1...35).map { n in
+        var row = guide("unique\(n)", "Example \(n)", summary: "Article number \(n)")
+        row.deliveryID = "d\(n)"
+        row.seenAt = now.addingTimeInterval(-Double(n * 60))
+        return row
+    }
+    paged.rememberDeliveries(batch.reversed(), now: now, calendar: cal)
+    paged.rememberDeliveries(batch, now: now, calendar: cal)
+    let rows = paged.recommendations(excluding: [], now: now, calendar: cal)
+    check(rows.count == 35 && rows.map(\.historyRowID) == batch.map(\.historyRowID), "Idempotent refresh with 35 ordered rows")
+    check(rows.prefix(ForYouHistory.pageSize).count == 12 && rows.dropFirst(12).first?.deliveryID == "d13", "Second page is reachable")
+    let list = try JSONDecoder().decode(ForYouDeliveryList.self, from: Data(#"{"items":[{"id":"one"},{"id":1},{"id":"two"}]}"#.utf8))
+    check(list.malformed && list.items.map(\.id) == ["one","two"], "One damaged row does not erase the rest")
+    print("PASS feed regression",count - 50)
+}
+
+enum AlphaAPIError: Error {
+    case timeout, unauthorized
+    case http(status: Int, code: String?)
+}
+private enum ForYouRefresh {
+    case unauthorized, failed
+    case history([ForYouItem], incomplete: Bool = false, conversations: [String] = [])
+}
+private struct ForYouDelivery: Sendable, Decodable {
+    var id: String
+    var kind: String? { id.hasPrefix("care") ? "care" : "daily_post" }
+    var sent_at: String? = ISO8601DateFormatter().string(from: Date())
+    var title: String? { "row" }
+    var target: Target? { id == "careonly" ? Target(id: nil, kind: "care") : Target(id: id) }
+    struct Target {
+        var id: String?
+        let summary: String? = "Synthetic delivery"
+        var kind: String? = "daily_post"
+        let title: String? = "row"
+        let source_status: String? = nil, image_url: String? = nil, thumbnail_url: String? = nil,
+            source_label: String? = nil, source_url: String? = nil
+        let event_source_verified: Bool? = nil
+    }
+}
+// INSERT_LIST
+// Dispatch by synthetic scenario name. This test never contacts a server.
+private struct AlphaAPI {
+    func get<T>(_ path: String, token: String) async throws -> T {
+        if path.hasPrefix("/notifications?") {
+            if token == "listFailed" { throw AlphaAPIError.timeout }
+            precondition(path == "/notifications?limit=100")
+            let date = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-10))
+            let ids = token == "legacy" ? ["careonly","carepost"] : ["ok", "slow", "gone", "missing", "busy", "unavailable"]
+            let rows = ids.map { ["id":$0, "sent_at":date] }
+            return try JSONDecoder().decode(ForYouDeliveryList.self, from: JSONSerialization.data(withJSONObject: ["items":rows])) as! T
+        }
+        let key = String(path.split(separator: "/").last!)
+        switch (key, token) {
+        case ("ok", "retry"): fatalError("previously successful row fetched again")
+        case ("gone", _): throw AlphaAPIError.http(status: 410, code: nil)
+        case ("missing", _): throw AlphaAPIError.http(status: 404, code: nil)
+        case ("slow", "partial"): throw AlphaAPIError.timeout
+        case ("busy", "partial"): throw AlphaAPIError.http(status: 429, code: nil)
+        case ("unavailable", "partial"): throw AlphaAPIError.http(status: 503, code: nil)
+        case ("busy", "expired"): throw AlphaAPIError.unauthorized
+        default: return ForYouDelivery(id: key) as! T
+        }
+    }
+}
+private struct Service {
+    let token: String
+    func clean(_ s: String?, limit: Int = 0) -> String? { s }
+    func safeURL(_ s: String?) -> URL? { nil }
+    func officialEventURL(_ s: String?) -> URL? { nil }
+    func reference(_ t: ForYouDelivery.Target, kind: ForYouKind, id: String) -> ForYouReference {
+        .init(kind: kind, itemID: id)
+    }
+    // INSERT_HISTORY
+}
+
+@main struct Verify {
+    static func main() async throws {
+        try tests()
+        guard case .history(let posts, false, let chats) = await Service(token: "legacy").delivered(excluding: []),
+              posts.map({ $0.deliveryID }) == ["carepost"], chats == ["careonly"] else { fatalError("care split") }
+        var cache = ForYouHistory()
+        cache.rememberConversations(chats)
+        cache.remember(posts)
+        precondition(cache.knownDeliveries == ["carepost","careonly"] && cache.deliveries?.count == 1)
+        print("PASS legacy care with post only, skip conversation")
+        guard case .history(let partial, true, _) = await Service(token: "partial").delivered(excluding: []),
+            partial.map({ $0.deliveryID }) == ["ok"]
+        else { fatalError("partial results") }
+        print("PASS F04 partial results survive 429, 503 and timeout")
+        guard case .history(let retry, false, _) = await Service(token: "retry").delivered(excluding: ["ok"]),
+            retry.compactMap({ $0.deliveryID }).sorted() == ["busy", "slow", "unavailable"]
+        else { fatalError("retry") }
+        print("PASS F04 retry skips known success and clears banner, 404 and 410 ignored")
+        guard case .unauthorized = await Service(token: "expired").delivered(excluding: []) else {
+            fatalError("auth")
+        }
+        print("PASS F04 unauthorized propagated")
+        guard case .failed = await Service(token: "listFailed").delivered(excluding: []) else {
+            fatalError("offline")
+        }
+        print("PASS F04 offline list reports failure")
+    }
+}
