@@ -137,10 +137,11 @@ async def run_turn_context(
         # recalled prose for the correction and its immediate follow-up.
         enriched = replace(enriched, memory_block="", follow_up_block="")
         state_block = ""
-    elif len(children) <= 1:
+    elif not skip_recall:
         # A later turn may read a family cache filled before the correction.
         # Never mutate that shared object, mix siblings, or trim standing rules.
-        claims = summary_facts.recent_claims(parent_history)
+        claims = (summary_facts.recent_claims(parent_history) if len(children) <= 1
+                  else summary_facts.recent_child_claims(parent_history, children).get(target_id, {}))
         if claims:
             state_block = summary_facts.compatible_summary(state_block, claims)
             enriched = replace(

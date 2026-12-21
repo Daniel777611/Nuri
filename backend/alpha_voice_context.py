@@ -53,8 +53,17 @@ async def _recent_text(sb, session_id: str) -> list[dict]:
     return rows
 
 
-async def _recall(uid: str, query: str, children: list[dict]) -> tuple[str, str]:
+async def _recall(
+    uid: str, query: str, children: list[dict], *,
+    child_claims: dict[str, dict[str, bool]] | None = None,
+) -> tuple[str, str]:
     rows = family_store.voice_memory_rows(await family_store.load_known_memories(uid), children)
+    if child_claims:
+        # Check before ranking and before stripping IDs. Two siblings may
+        # have identical notes; the household's own rows are independent.
+        rows = [row for row in rows if summary_facts.compatible_summary(
+            row["value"], child_claims.get(row.get("child_id"), {}),
+        )]
     facts = [
         {"text": str(row.get("value") or ""), "category": row.get("category", "fact")}
         for row in rows
@@ -77,14 +86,14 @@ def _profile_text(profile: dict, children: list[dict]) -> str:
         "parent_role", "top_concerns", "concern_other", "help_preference", "info_source",
     )}
     child_facts = []
-    for child in children:
+    for index, child in enumerate(children, 1):
         age = family_store.stage_label(str(child.get("birth_date") or ""))
         facts = family_store.profile_ctx({}, [{
             "gender": child.get("gender"), "allergies": child.get("allergies"),
             "notes": child.get("notes"),
         }])
         if age or facts:
-            child_facts.append(f"孩子 {len(child_facts) + 1}：{'；'.join(filter(None, (age, facts)))}")
+            child_facts.append(f"孩子 {index}：{'；'.join(filter(None, (age, facts)))}")
     return _private_text("；".join(filter(None, (family_store.profile_ctx(safe_profile), *child_facts))),
                          children, _PROFILE_CHARS)
 
@@ -130,9 +139,12 @@ def _confirmed_profile(profile: dict, children: list[dict]) -> dict:
                 facts["allergies"] = values
         if notes := _private_text(child.get("notes"), children, 180):
             facts["notes"] = notes
-        if facts:
-            profiles.append(facts)
+        # Preserve empty slots between siblings so "child 2" still refers
+        # to the second record in the confirmed profile.
+        profiles.append(facts)
 
+    while profiles and not profiles[-1]:
+        profiles.pop()
     return {key: value for key, value in (("caregiver", caregiver), ("children", profiles)) if value}
 
 
@@ -180,9 +192,15 @@ async def _history_context(sb, uid: str, session_id: str | None, children: list[
         # Match typed chat while extraction is pending: preserve the correction
         # itself and current constraints, not the prose it just contradicted.
         rows = rows[correction:]
+    if correction is not None:
+        recalled = asyncio.sleep(0, result=("", ""))
+    elif len(children) > 1:
+        recalled = _recall(uid, query, children, child_claims=summary_facts.recent_child_claims(rows, children))
+    else:
+        recalled = _recall(uid, query, children)
     standing, (related, general), summary = await asyncio.gather(
         family_store.voice_standing_context(uid, children),
-        _recall(uid, query, children) if correction is None else asyncio.sleep(0, result=("", "")),
+        recalled,
         _compatible_summary(sb, uid, session_id, children, truncated)
         if not boundary and correction is None else asyncio.sleep(0, result=""),
     )
@@ -242,7 +260,13 @@ async def load_context(
                     else:
                         profile, children = await family_store.load_profile(uid, include_child_ids=True)
                         context["confirmed_profile"] = _profile_text(profile, children)
-                    context["child_stage"] = family_store.safe_child_recommendation_context(children)["child_age_context"]
+                    if len(children) > 1:
+                        context["child_stage"] = "；".join(
+                            f"孩子{i}：{age}" for i, child in enumerate(children[:3], 1)
+                            if (age := family_store.stage_label(str(child.get("birth_date") or "")[:10]))
+                        )
+                    else:
+                        context["child_stage"] = family_store.safe_child_recommendation_context(children)["child_age_context"]
                     context.update(await _history_context(sb, uid, session_id, children))
                     if receipt is not None:
                         receipt["roster_context"] = family_plans.roster_stamp(uid, children)

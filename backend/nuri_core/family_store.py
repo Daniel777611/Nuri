@@ -1644,8 +1644,11 @@ def voice_memory_rows(rows: list[dict], children: list[dict]) -> list[dict]:
             mentioned = child_mentions(str(item.get("value") or ""), roster)
             if any(child.get("id") != child_id for child in mentioned):
                 continue
-            if len(indexes) > 1:
-                item["value"] = f"孩子{index}：{item['value']}"
+            if len(roster) > 1:
+                # Keep the slot attached to the whole row. The voice
+                # renderer otherwise splits semicolons into unlabelled facts.
+                value = " ".join(str(item["value"]).splitlines()).replace("；", "，")
+                item["value"] = f"孩子{index}：{value}"
         else:
             text = f"{item.get('key') or ''} {item['value']}"
             if (item.get("category") in {"child_state", "concern"}

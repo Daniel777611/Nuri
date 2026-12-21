@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Sequence
 
+from backend.nuri_core import family_store
+
 # These are short, explicit alternatives, not general natural language inference.
 # Keep spaces inside English terms and match the *whole* replacement.
 _TERM = r"[^，,。.；;？?！!\n]{1,48}"
@@ -110,7 +112,7 @@ def accepts_update(transcript: str, summary: str) -> bool:
     return True
 
 
-def recent_claims(rows: Sequence[dict]) -> dict[str, bool]:
+def _recent_parents(rows: Sequence[dict], *, whole: bool = False) -> Iterable[str]:
     # Short exchanges can push a correction out of the reply window long
     # before a summary refresh is due. Use only the already scoped rows.
     remaining = _RECENT_PARENT_CHARS
@@ -118,12 +120,61 @@ def recent_claims(rows: Sequence[dict]) -> dict[str, bool]:
     for row in reversed(rows):
         if row.get("role") != "user":
             continue
-        text = (row.get("text") or "")[-remaining:]
+        raw = row.get("text") or ""
+        if whole and len(raw) > remaining:
+            # Cropping can drop a second subject or shorten an overlapping name.
+            break
+        text = raw[-remaining:]
         parents.append(text)
         remaining -= len(text)
         if not remaining:
             break
-    return _claims(reversed(parents))
+    return reversed(parents)
+
+
+def recent_claims(rows: Sequence[dict]) -> dict[str, bool]:
+    return _claims(_recent_parents(rows))
+
+
+_SUBJECT_PREFIX = re.compile(
+    r"\s*(?:(?:关于|關於|说到|說到|至于|至於|更正|纠正|更準確地說|for|about|regarding|correction)"
+    r"[\s:：,，]*)?", re.I,
+)
+_SUBJECT_GAP = re.compile(r"^[\s:：,，]*(?:其实也|其实|其實|现在|現在|最近|已经|已經|也|这次|這次|is |was )?\s*")
+
+
+def recent_child_claims(rows: Sequence[dict], children: list[dict]) -> dict[str, dict[str, bool]]:
+    """Bind a correction to a unique, explicit subject, never to a sibling by inference."""
+    ids = [child.get("id") for child in children]
+    by_child: dict[str, dict[str, bool]] = {}
+    for text in _recent_parents(rows, whole=True):
+        for sentence in re.findall(r"[^。.!！?？;；\n]+[?？]?", text):
+            if sentence.endswith(("?", "？")):
+                continue
+            normalized = _normalize(sentence)
+            if not any(p.search(normalized) for p in (_DENIAL, _EN_PAIR, _EN_REVERSE)):
+                continue
+            spans = family_store._child_mention_spans(sentence, children)
+            if len({index for _, _, index in spans}) != 1:
+                continue
+            start, end, index = spans[0]
+            key = ids[index]
+            if not isinstance(key, str) or not key or ids.count(key) != 1:
+                continue
+            if not _SUBJECT_PREFIX.fullmatch(sentence[:start]):
+                continue
+            # Bind just the first predicate. A caregiver may switch to
+            # their own plans after a comma within the same sentence.
+            subject_text = _SUBJECT_GAP.sub("", _normalize(sentence[end:]))
+            for pattern in (_CN_PAIR, _EN_PAIR, _EN_REVERSE, _DENIAL):
+                matched = pattern.match(subject_text)
+                if not matched:
+                    continue
+                claims = _claims([matched[0]])
+                if claims:
+                    by_child.setdefault(key, {}).update(claims)
+                break
+    return by_child
 
 
 def compatible_summary(summary: str, claims: dict[str, bool]) -> str:
@@ -137,4 +188,17 @@ def compatible_memories(block: str, claims: dict[str, bool]) -> str:
     """Only for independently rendered recall rows, never standing constraints."""
     if not block or not claims:
         return block
-    return "\n".join(line for line in block.splitlines() if compatible_summary(line, claims))
+    # Ranked rows are rendered as "category：fact；fact". Keep the heading
+    # with surviving entries, but don't turn an arbitrary discarded prefix
+    # into a new label (it may itself contain the contradicted term).
+    lines = []
+    for line in block.splitlines():
+        heading, separator, body = line.partition("：")
+        if separator and heading in family_store.MEMORY_CATEGORY_LABELS.values():
+            prefix = heading + separator
+        else:
+            prefix, body = "", line
+        kept = [item for item in body.split("；") if compatible_summary(item, claims)]
+        if kept:
+            lines.append(prefix + "；".join(kept))
+    return "\n".join(lines)
