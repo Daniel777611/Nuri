@@ -43,6 +43,7 @@ from backend.nuri_core import (
     knowledge,
     outcome,
     safety,
+    summary_facts,
     temporal,
 )
 from backend.nuri_core.contracts import (
@@ -136,6 +137,17 @@ async def run_turn_context(
         # recalled prose for the correction and its immediate follow-up.
         enriched = replace(enriched, memory_block="", follow_up_block="")
         state_block = ""
+    elif len(children) <= 1:
+        # A later turn may read a family cache filled before the correction.
+        # Never mutate that shared object, mix siblings, or trim standing rules.
+        claims = summary_facts.recent_claims(parent_history)
+        if claims:
+            state_block = summary_facts.compatible_summary(state_block, claims)
+            enriched = replace(
+                enriched,
+                memory_block=summary_facts.compatible_memories(enriched.memory_block, claims),
+                follow_up_block=summary_facts.compatible_summary(enriched.follow_up_block, claims),
+            )
     state_block = family_store.reconcile_context_with_child_profile(
         state_block, list(core.child_profiles),
     )

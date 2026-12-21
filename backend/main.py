@@ -87,6 +87,7 @@ from backend.nuri_core.turn_receipt import (
     summary_scope_matches as _summary_scope_matches,
 )
 from backend.nuri_core import state_store as core_state_store
+from backend.nuri_core import summary_facts
 from backend.nuri_core import temporal as core_temporal
 from backend.router import NO_ROUTE, TurnRoute, route_metrics, route_turn
 from backend.websearch import (
@@ -6119,6 +6120,7 @@ async def _reply_context(
     )
     route, results = routed
     state_summary, _covered = state
+    state_summary = summary_facts.compatible_summary(state_summary, summary_facts.recent_claims(turn.msgs))
     memory_ctx = core_family_store.reconcile_context_with_child_profile(
         memory_ctx, children,
     )

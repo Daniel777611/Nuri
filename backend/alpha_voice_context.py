@@ -8,7 +8,7 @@ import anyio
 from fastapi import HTTPException
 
 from backend import family_plans, stores
-from backend.nuri_core import brain_v2, context_budget, family_store, state_store, turn_receipt
+from backend.nuri_core import brain_v2, context_budget, family_store, state_store, summary_facts, turn_receipt
 
 _MESSAGE_LIMIT = 16
 _MESSAGE_CHARS = 220
@@ -186,6 +186,11 @@ async def _history_context(sb, uid: str, session_id: str | None, children: list[
         _compatible_summary(sb, uid, session_id, children, truncated)
         if not boundary and correction is None else asyncio.sleep(0, result=""),
     )
+    if len(children) <= 1:
+        claims = summary_facts.recent_claims(rows)
+        summary = summary_facts.compatible_summary(summary, claims)
+        related = summary_facts.compatible_memories(related, claims)
+        general = summary_facts.compatible_memories(general, claims)
     history = []
     for row in rows:
         role = row.get("role")

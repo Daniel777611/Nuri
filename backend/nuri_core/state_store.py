@@ -22,7 +22,7 @@ from typing import Optional
 
 import anyio
 
-from backend.nuri_core import context_budget, temporal
+from backend.nuri_core import context_budget, summary_facts, temporal
 from backend import llm_usage, runtime
 from backend.runtime import OPENAI_FAST_TIMEOUT_S, oai
 
@@ -50,11 +50,6 @@ _PROMPT = """把下面这段育儿对话压缩成一份「对话状态」，供 
 #: the same line for every message in every session.
 _warned = False
 SUMMARY_INPUT_TOKEN_LIMIT = 4000
-_CORRECTION = re.compile(
-    r"(?:(?<!是)不是|并非)\s*([^，,。；;？?\n]{1,30})[，,]\s*(?:而?是|实际(?:是|为)|应(?:该)?为)\s*"
-    r"([^，,。；;？?\n]{1,30})"
-)
-_DENIAL = re.compile(r"(?:(?<!有)没有|并非|(?<!是)不是|不再)\s*([^，,。；;？?\n]{2,30})")
 _RELATIVE_DATE = re.compile(r"今天|昨天|明天|刚才|前几天|\b(?:today|yesterday|tomorrow)\b", re.I)
 
 
@@ -144,27 +139,8 @@ def summarize_sync(transcript: str, previous: str = "") -> str:
     # Do not persist a plausible-sounding old fact if an explicit correction
     # from the parent was omitted by the summarizer. This is conservative:
     # a paraphrase may be rejected, leaving the current stored state intact.
-    parent = "\n".join(
-        block for block in re.split(r"(?m)^(?=家长：|NURI：)", transcript)
-        if not block.startswith("NURI：")
-    )
-    # A -> B -> C: require C, not both B and C. Assistant suggestions
-    # and yes/no questions are not corrections supplied by the parent.
-    replacements = set()
-    for old, new in _CORRECTION.findall(parent):
-        replacements.discard(old.strip())
-        replacements.add(new.strip())
-    for corrected in replacements:
-        if corrected not in text:
-            return previous
-    for denied in _DENIAL.findall(parent):
-        if not denied.strip() or denied.strip() in replacements:
-            continue
-        for occurrence in re.finditer(re.escape(denied.strip()), text):
-            before = text[max(0, occurrence.start() - 8):occurrence.start()]
-            clause = re.split(r"[，,。；;！？!?\n]", before)[-1]
-            if not re.search(r"没有|并非|不是|不再|否认|旧|误", clause):
-                return previous
+    if not summary_facts.accepts_update(transcript, text):
+        return previous
     if _RELATIVE_DATE.search(text):
         return previous
     # The correction and date checks run on the exact capped text we persist.
@@ -208,10 +184,11 @@ async def refresh_if_needed(
         end += max(1, context_budget.estimate_tokens(raw))
         if end <= covered or not raw.strip():
             continue
-        rendered = (
-            f"{'家长' if message.get('role') == 'user' else 'NURI'}："
-            f"{temporal.annotate_message(raw, message.get('created_at'), temporal_context) if temporal_context else raw}"
-        )
+        body = temporal.annotate_message(raw, message.get("created_at"), temporal_context) if temporal_context else raw
+        # Only the stored role can begin a new speaker block. In particular
+        # an example dialogue in an AI message cannot correct the parent.
+        body = re.sub(r"(?m)^(?=家[长長]：|NURI：)", " ", body)
+        rendered = f"{'家长' if message.get('role') == 'user' else 'NURI'}：{body}"
         # Rounding each line separately undercounts separators and can
         # repeatedly produce a batch the summarizer refuses as oversized.
         chars += len(rendered) + int(bool(lines))
