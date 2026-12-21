@@ -165,11 +165,20 @@ async def _compatible_summary(sb, uid, session_id, children, truncated):
         try:
             result = await anyio.to_thread.run_sync(
                 lambda: sb.table("chat_messages").select("id")
-                .eq("session_id", session_id).eq("role", "ai")
+                .eq("session_id", session_id)
                 .neq(f"{_RECEIPT}->>roster_context", current).limit(1).execute(),
                 abandon_on_cancel=True,
             )
             if result.data != []:
+                return ""
+            # Parent-only and pre-receipt calls have no assistant marker.
+            missing = await anyio.to_thread.run_sync(
+                lambda: sb.table("chat_messages").select("id").eq("session_id", session_id)
+                .eq("transition->>kind", "realtime_voice")
+                .is_(f"{_RECEIPT}->>roster_context", "null").limit(1).execute(),
+                abandon_on_cancel=True,
+            )
+            if missing.data != []:
                 return ""
         except Exception:
             return ""
@@ -222,6 +231,7 @@ async def _history_context(sb, uid: str, session_id: str | None, children: list[
 async def load_context(
     sb, uid: str, session_id: str | None, load_owned_session, *,
     share_profile: bool = False, share_context: bool = True, budget_seconds: float = 2.25,
+    receipt: dict | None = None,
 ) -> str:
     if sb is None or (session_id and load_owned_session is None):
         return ""
@@ -251,6 +261,8 @@ async def load_context(
                         context["confirmed_profile"] = _profile_text(profile, children)
                     context["child_stage"] = family_store.safe_child_recommendation_context(children)["child_age_context"]
                     context.update(await _history_context(sb, uid, session_id, children))
+                    if receipt is not None:
+                        receipt["roster_context"] = family_plans.roster_stamp(uid, children)
     except HTTPException as exc:
         if exc.status_code == 404:
             raise

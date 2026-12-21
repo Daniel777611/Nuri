@@ -114,7 +114,16 @@ def test_authenticated_create_and_owner_bound_hangup(monkeypatch, selection, exp
     asyncio.run(scenario())
 
 
-def test_call_transcript_is_ordered_durable_owner_bound_and_retriable(monkeypatch):
+@pytest.mark.parametrize("mode", ["off", "scoped", "cold"])
+def test_call_transcript_is_ordered_durable_owner_bound_and_retriable(monkeypatch, mode):
+    monkeypatch.setattr(voice, "_call_rosters", voice.OrderedDict())
+    roster = "family:private-synthetic-marker"
+
+    async def context(*args, receipt, **kwargs):
+        receipt["roster_context"] = roster
+        return "synthetic-context"
+
+    monkeypatch.setattr(voice.alpha_voice_context, "load_context", context)
     session_id = "f01caa79-8c50-4c4b-bf50-22c4012c889f"
     other_session = "b01caa79-8c50-4c4b-bf50-22c4012c889f"
     account = {"x-fake-account": "owner"}
@@ -161,6 +170,7 @@ def test_call_transcript_is_ordered_durable_owner_bound_and_retriable(monkeypatc
 
     def provider(request):
         config = request.content.decode()
+        assert roster not in config
         assert '"transcription": {"model": "gpt-4o-mini-transcribe"}' in config
         assert '"max_output_tokens": "inf"' in config
         assert "start with specific empathy" not in config
@@ -171,6 +181,7 @@ def test_call_transcript_is_ordered_durable_owner_bound_and_retriable(monkeypatc
     async def scenario():
         async with _install(monkeypatch, provider, sb=sb, load_owned_session=ownership) as client:
             offer = {"locale": "zh-CN", "sdp": _AUDIO_OFFER, "save_transcript": True}
+            offer["share_context"] = mode != "off"
             no_chat = await client.post(_CALL, headers=account, json=offer)
             assert no_chat.status_code == 422
             wrong_chat = await client.post(_CALL, headers=account, json={**offer, "session_id": other_session})
@@ -178,6 +189,10 @@ def test_call_transcript_is_ordered_durable_owner_bound_and_retriable(monkeypatc
             call_result = await client.post(_CALL, headers=account, json={**offer, "session_id": session_id})
             assert call_result.status_code == 200
             call = call_result.json()
+            assert roster not in call_result.text
+            assert len(call["transcript"]["proof"]) == 64
+            if mode == "cold":
+                voice._call_rosters.clear()
             assert call["transcript"]["expires"] > time.time() + 900
             entries = [
                 {"item_id": "item_ai", "role": "ai", "text": "可以先试一次。", "order": 1},
@@ -202,6 +217,8 @@ def test_call_transcript_is_ordered_durable_owner_bound_and_retriable(monkeypatc
             assert messages[0]["created_at"] < messages[1]["created_at"]
             assert messages[1] == partial.json()["messages"][0]
             assert all(msg["transition"] == {"kind": "realtime_voice"} for msg in messages)
+            assert all((roster in str(row)) == (mode == "scoped") for row in rows.values())
+            voice._call_rosters.clear()
             assert (await client.post(_TRANSCRIPT, headers=account, json=body)).json()["messages"] == messages
             tampered = [{**entries[0], "text": "A different transcript"}, entries[1]]
             assert (await client.post(_TRANSCRIPT, headers=account, json={**body, "entries": tampered})).status_code == 409

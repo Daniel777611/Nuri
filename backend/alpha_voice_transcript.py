@@ -9,6 +9,8 @@ import anyio
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, StrictInt, field_validator, model_validator
 
+from backend.nuri_core.turn_receipt import OWNER_KEY
+
 PROOF_TTL = 3600
 _log = logging.getLogger(__name__)
 
@@ -70,8 +72,13 @@ def _message_rows(transcript: Transcript) -> list[dict]:
 
 
 def _confirm(stored: dict, expected: dict) -> None:
-    comparable = ("session_id", "role", "text", "transition")
-    if any(stored.get(field) != expected[field] for field in comparable):
+    comparable = ("session_id", "role", "text")
+    # The first successful insert owns the private receipt even if a retry
+    # lands on a different worker. It is never part of the client payload.
+    transition = stored.get("transition")
+    if (any(stored.get(field) != expected[field] for field in comparable)
+            or not isinstance(transition, dict)
+            or {k: v for k, v in transition.items() if k != OWNER_KEY} != {"kind": "realtime_voice"}):
         raise HTTPException(409, "Voice transcript item was already saved with different content")
     try:
         timestamp = datetime.fromisoformat(stored["created_at"].replace("Z", "+00:00"))
@@ -81,9 +88,12 @@ def _confirm(stored: dict, expected: dict) -> None:
         raise HTTPException(409, "Voice transcript item was already saved in a different position")
 
 
-async def save(sb, transcript: Transcript) -> list[dict]:
+async def save(sb, transcript: Transcript, *, roster: str | None = None) -> list[dict]:
     """Insert once and return only rows durably written to the authorized chat."""
     rows = _message_rows(transcript)
+    if roster:
+        for row in rows:
+            row["transition"][OWNER_KEY] = {"metadata": {"roster_context": roster}}
     session_id = str(transcript.session_id)
     ids = [row["id"] for row in rows]
 
@@ -108,7 +118,7 @@ async def save(sb, transcript: Transcript) -> list[dict]:
             raise HTTPException(503, "Voice transcript could not be confirmed")
         for row in rows:
             _confirm(existing[row["id"]], row)
-        return [existing[row["id"]] for row in rows]
+        return [{**existing[row["id"]], "transition": {"kind": "realtime_voice"}} for row in rows]
 
     try:
         return await anyio.to_thread.run_sync(persist)

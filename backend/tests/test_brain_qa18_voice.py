@@ -52,14 +52,20 @@ class ChatStore:
         assert value == family_plans.roster_stamp(UID, NOW)
         return self
 
+    def is_(self, key, value):
+        assert key == f"{voice._RECEIPT}->>roster_context" and value == "null"
+        return self
+
     def execute(self):
         assert self.filters["session_id"] == SESSION
         if self.columns == "id":
-            assert self.filters["role"] == "ai" and self.n == 1
+            assert self.n == 1
             self.checks += 1
+            if self.filters.get("transition->>kind") == "realtime_voice":
+                return SimpleNamespace(data=[{"id": "early"}] if self.mismatch == "legacy" else [])
             if self.mismatch == "error":
                 raise RuntimeError("offline")
-            return SimpleNamespace(data=self.mismatch)
+            return SimpleNamespace(data=[] if self.mismatch == "legacy" else self.mismatch)
         assert self.n == 17
         assert "transition" not in self.columns.split(",")
         assert "roster_context:" in self.columns and "plan_context:" in self.columns
@@ -80,7 +86,9 @@ def context(monkeypatch, store, children=NOW, share=False):
     ])
     use(voice.family_store, "voice_standing_context", "ACTIVE_CONSTRAINT")
     use(voice.state_store, "load", ("SUMMARY_MARKER", 22))
-    result = asyncio.run(voice.load_context(store, UID, SESSION, AsyncMock(), share_profile=share))
+    receipt = {}
+    result = asyncio.run(voice.load_context(store, UID, SESSION, AsyncMock(), share_profile=share, receipt=receipt))
+    assert receipt == {"roster_context": family_plans.roster_stamp(UID, children)}
     for private in ("old-key", "new-key", "REMOVED_MEMORY", "family:", turn_receipt.OWNER_KEY):
         assert private not in result
     assert "ACTIVE_CONSTRAINT" in result
@@ -107,13 +115,13 @@ def test_replacement_even_with_same_name_and_birthday_or_removal(monkeypatch, sh
     voice.state_store.load.assert_not_awaited()
 
 
-@pytest.mark.parametrize("older", [[], [{"id": "prior"}], None, "error"])
+@pytest.mark.parametrize("older", [[], [{"id": "prior"}], None, "error", "legacy"])
 def test_long_session_probes_only_for_an_older_change_or_withholds_summary(monkeypatch, older):
     rows = [{"role": "ai", "id": str(i), "text": f"note {i}",
              "roster_context": family_plans.roster_stamp(UID, NOW)} for i in range(20)]
     store = ChatStore(rows, older)
     out = context(monkeypatch, store)
-    assert store.checks == 1
+    assert store.checks == (2 if older == [] or older == "legacy" else 1)
     assert len(out["recent_chat"]) == 16 and out["recent_chat"][0]["text"] == "note 4"
     assert out["chat_summary"] == ("SUMMARY_MARKER" if older == [] else "")
 
@@ -142,3 +150,16 @@ def test_legacy_plan_receipt_can_prove_a_change_without_roster_stamp(monkeypatch
              "plan_context": family_plans.roster_stamp(UID, BEFORE)}]
     out = context(monkeypatch, ChatStore(rows))
     assert out["recent_chat"] == [] and not out["chat_summary"]
+
+
+@pytest.mark.parametrize("role", ["user", "ai"])
+@pytest.mark.parametrize("prior", [None, BEFORE, NOW])
+def test_voice_only_history_needs_a_matching_call_receipt_even_without_reply(monkeypatch, role, prior):
+    stamp = family_plans.roster_stamp(UID, prior) if prior else None
+    rows = [{"role": role, "id": "v", "text": "VOICE_ONLY",
+             "transition_kind": "realtime_voice", "roster_context": stamp},
+            {"role": "user", "id": "q", "text": "NEW_CHAT"}]
+    out = context(monkeypatch, ChatStore(rows))
+    assert out["recent_chat"][-1]["text"] == "NEW_CHAT"
+    assert ("VOICE_ONLY" in str(out)) == (prior == NOW)
+    assert bool(out["chat_summary"]) == (prior == NOW)

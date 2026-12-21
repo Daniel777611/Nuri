@@ -6,7 +6,7 @@ and the provider over WebRTC; Alpha's server only negotiates and ends a call.
 
 import asyncio
 import base64
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 import hashlib
 import hmac
 import json
@@ -606,7 +606,26 @@ async def _load_voice_style(sb) -> str:
     )
 
 
-async def _load_call_context(offer: _Offer, sb, uid: str, load_owned_session) -> str:
+# Older Alpha clients round-trip only a fixed-format proof and expiration.
+# A cache miss (including a cold worker) must still allow durable saving, but
+# never grant model reuse by guessing from a potentially changed profile.
+_call_rosters: OrderedDict[bytes, tuple[int, str]] = OrderedDict()
+
+
+def _call_roster(proof: str, expires: int, roster: str | None = None) -> str | None:
+    key = hashlib.sha256(proof.encode()).digest()
+    now = time.time()
+    while _call_rosters and next(iter(_call_rosters.values()))[0] < now:
+        _call_rosters.popitem(last=False)
+    if roster and expires >= now:
+        _call_rosters[key] = (expires, roster)
+        while len(_call_rosters) > 1024:
+            _call_rosters.popitem(last=False)
+    saved = _call_rosters.get(key)
+    return saved[1] if saved and saved[0] == expires and expires >= now else None
+
+
+async def _load_call_context(offer: _Offer, sb, uid: str, load_owned_session, receipt: dict) -> str:
     # Profile and history disclosures authorize separate sources for this call.
     if not (offer.share_context or offer.share_profile):
         return ""
@@ -616,6 +635,7 @@ async def _load_call_context(offer: _Offer, sb, uid: str, load_owned_session) ->
                 sb, uid, str(offer.session_id) if offer.session_id else None, load_owned_session,
                 share_profile=offer.share_profile, share_context=offer.share_context,
                 budget_seconds=_CONTEXT_TIMEOUT_SECONDS * 0.9,
+                **({"receipt": receipt} if offer.save_transcript and offer.share_context else {}),
             )
     except TimeoutError:
         return ""
@@ -662,9 +682,10 @@ async def _exchange(uid: str, offer: _Offer, sb, load_owned_session) -> dict:
         "OpenAI-Safety-Identifier": _sign("nuri-realtime-user", uid),
     }
     _reserve_attempt(uid)
+    receipt = {}
     try:
         context, style = await asyncio.gather(
-            _load_call_context(offer, sb, uid, load_owned_session),
+            _load_call_context(offer, sb, uid, load_owned_session, receipt),
             _load_voice_style(sb),
         )
         config = _session(
@@ -710,6 +731,8 @@ async def _exchange(uid: str, offer: _Offer, sb, load_owned_session) -> dict:
         result["transcript"] = {"expires": expires, "proof": _sign(
             "nuri-realtime-transcript", uid, str(offer.session_id), call, str(expires),
         )}
+        if receipt.get("roster_context"):
+            _call_roster(result["transcript"]["proof"], expires, receipt["roster_context"])
     return result
 
 
@@ -745,7 +768,8 @@ def build_router(require_user, *, load_owned_session=None) -> APIRouter:
         if sb is None or load_owned_session is None:
             raise HTTPException(503, "Chat storage is unavailable")
         await load_owned_session(str(body.session_id), uid, sb)
-        return JSONResponse({"messages": await alpha_voice_transcript.save(sb, body)}, headers=_HEADERS)
+        roster = _call_roster(body.proof, body.expires)
+        return JSONResponse({"messages": await alpha_voice_transcript.save(sb, body, roster=roster)}, headers=_HEADERS)
 
     @router.delete("/chat/realtime/call")
     async def end_call(connection: _EndCall, uid: str = Depends(require_user)):
