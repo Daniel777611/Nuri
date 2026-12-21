@@ -197,6 +197,10 @@ def _variants(text, topic):
     return "", "", ""
 
 
+def sleep_signal(t: str) -> bool:
+    return bool(re.search(r"睡眠问题|睡不|夜醒|入睡难|哄睡难|夜奶|断奶|戒奶|夜間醒|睡眠困|睡眠倒退|睡不好|小睡.{0,4}(难|短)|并觉|併覺|夜里醒|半夜醒|失眠|(?:需要|想要|请给).{0,6}睡眠(?:建议|帮助|方案)|sleep (issues?|problems?|regression|help|training|advice)|can.t sleep|won.t sleep|night wak|night feeds?|wean|nap transition", t, re.I))
+
+
 def personalize(plan, uid, children, rows, texts, standing, state, day, ignore):
     from backend.feed import daily_post as dp
 
@@ -230,7 +234,7 @@ def personalize(plan, uid, children, rows, texts, standing, state, day, ignore):
     if topic in PROBLEM_ONLY and topic not in evidence and plan.reason != "behavior":
         return False
     if topic in SLEEP and not any(
-        re.search(r"睡眠问题|睡不|夜醒|入睡难|哄睡难|夜奶|断奶|戒奶|夜間醒|睡眠困|睡眠倒退|睡不好|小睡.{0,4}(难|短)|并觉|併覺|夜里醒|半夜醒|失眠|(?:需要|想要|请给).{0,6}睡眠(?:建议|帮助|方案)|sleep (issues?|problems?|regression|help|training|advice)|can.t sleep|won.t sleep|night wak|night feeds?|wean|nap transition", t, re.I)
+        sleep_signal(t)
         for t in [*local, *(str(r.get("value") or "") for r in memories if r.get("category") in {"concern", "child_state"})]
     ) and plan.reason != "behavior":
         return False

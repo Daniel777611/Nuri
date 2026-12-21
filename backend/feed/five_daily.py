@@ -6,6 +6,8 @@ conversation starters. They share the same family policy as the article/video.
 from __future__ import annotations
 
 import asyncio
+import re
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 
@@ -104,7 +106,7 @@ async def idea_plans(uid, day, now, locale):
     return [p for p in plans if p.need_id in IDEAS]
 
 
-async def idea(uid, slot, now, privacy, previous):
+async def idea(uid, slot, now, privacy, previous, rows=()):
     from backend import push_service as service
     locale = locales.normalize_preferred_locale(privacy.get("language"))
     lang = {"zh-CN": 0, "zh-TW": 1, "en": 2}[locale]
@@ -113,9 +115,11 @@ async def idea(uid, slot, now, privacy, previous):
         body = IDEAS[topic][lang]
         if topic in previous or not policy.eligible_text(plan, body):
             continue
-        return service._event_row(uid, care.KIND_CARE, TITLE[lang], body, slot.date().isoformat(),
-                                  slot, body, {"idea": topic, "context": plan.decision["context"],
-                                               "personal": plan.decision["personal"], "locale": locale})
+        candidate = service._event_row(uid, care.KIND_CARE, TITLE[lang], body, slot.date().isoformat(),
+                                       slot, body, {"idea": topic, "context": plan.decision["context"],
+                                                    "personal": plan.decision["personal"], "locale": locale})
+        if not content_conflict(candidate, rows, now):
+            return candidate
     return None
 
 
@@ -133,10 +137,10 @@ async def current_idea(uid, data, event, day, now, privacy):
 
 def latest(sb, uid, now):
     rows = sb.table("notification_events").select(
-        "data,dedupe_key,status,updated_at,scheduled_at"
+        "id,data,dedupe_key,status,updated_at,scheduled_at,body,full_content"
     ).eq("user_id", uid).eq("type", "follow_up").gte(
         "scheduled_at", (now - timedelta(days=3)).isoformat()
-    ).order("scheduled_at", desc=True).limit(64).execute().data
+    ).order("scheduled_at", desc=True).limit(256).execute().data
     if not isinstance(rows, list):
         raise ValueError("push history unavailable")
     return rows
@@ -146,6 +150,32 @@ def previous(rows, now):
     return {(row.get("data") or {}).get("idea") for row in rows
             if row.get("status") in {"queued", "processing", "sent", "partial"}
             and policy.moment(row.get("scheduled_at")) >= now - timedelta(hours=44)}
+
+
+def _content_text(value):
+    return re.sub(r"\W+", "", unicodedata.normalize("NFKC", str(value or "")).casefold())
+
+
+def content_conflict(item, rows, now):
+    """Check recent active material by target or visible text, not its slot title."""
+    data = item.get("data") or {}
+    text = {_content_text(item.get(field)) for field in ("body", "full_content")}
+    text.discard("")
+    for row in rows:
+        if row.get("status") not in {"queued", "processing", "sent", "partial"}:
+            continue
+        if item.get("id") and row.get("id") == item["id"]:
+            continue
+        scheduled = policy.moment(row.get("scheduled_at"))
+        if scheduled is None or scheduled < now - timedelta(hours=44):
+            continue
+        old = row.get("data") or {}
+        if any(data.get(field) and data.get(field) == old.get(field)
+               for field in ("daily_post_id", "daily_video_id", "idea")):
+            return True
+        if any(_content_text(row.get(field)) in text for field in ("body", "full_content")):
+            return True
+    return False
 
 
 def too_close(rows, now):
@@ -194,8 +224,10 @@ async def prepare(sb, uid, prefs, now):
                                       slot, video.get("intro") or "", {"daily_video_id": video["id"]})
     elif index == 4:
         item = await service.generate_care_event(sb, uid, now=now, scheduled_at=slot, compose_only=True)
+    if item and content_conflict(item, rows, now):
+        item = None
     if not item:
-        item = await idea(uid, slot, now, privacy, previous(rows, now))
+        item = await idea(uid, slot, now, privacy, previous(rows, now), rows)
     if not item:
         return False
     return bool(await service._queue(sb, stamp(item, uid, index, slot)))
@@ -279,7 +311,8 @@ async def delivery_allowed(sb, uid, prefs, event, now):
     if not privacy:
         return False
     sent = await anyio.to_thread.run_sync(lambda: service._sent_today(sb, uid, prefs, now, strict=True))
-    if sent >= cap(prefs) or too_close(await anyio.to_thread.run_sync(latest, sb, uid, now), now):
+    rows = await anyio.to_thread.run_sync(latest, sb, uid, now)
+    if sent >= cap(prefs) or too_close(rows, now) or content_conflict(event, rows, now):
         return False
     if data.get("idea"):
         return await current_idea(uid, data, event, day, now, privacy)

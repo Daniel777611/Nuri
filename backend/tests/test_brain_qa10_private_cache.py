@@ -12,6 +12,8 @@ def _private(response):
 
 
 @pytest.mark.parametrize("path", [
+    "/api/notifications?limit=50", "/api/notifications/00000000-0000-4000-8000-000000000016",
+    "/api/push/feedback", "/api/feed/personalized?count=3&presentation=category_cards",
     "/api/memories", "/api/children", "/api/auth/me", "/api/privacy",
     "/api/community/v1/me/inbox",
     "/api/community/v1/conversations/00000000-0000-4000-8000-000000000010/ai-participation",

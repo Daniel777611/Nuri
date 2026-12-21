@@ -401,6 +401,11 @@ async def attach_child_recommendation_context(uid: str, context: dict) -> dict:
     """
 
     profile, children = await load_profile(uid)
+    return attach_loaded_recommendation_context(context, profile, children)
+
+
+def attach_loaded_recommendation_context(context: dict, profile: dict, children: list[dict]) -> dict:
+    """Apply a single profile snapshot without putting child identifiers in the feed."""
     # Feed ranking and web research work on this copy, never on the durable
     # chat transcript.  Remove exact child identifiers before any topic/title/
     # recommendation-focus text can be derived from the conversation.

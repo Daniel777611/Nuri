@@ -75,6 +75,7 @@ from backend.feed import activity_translation, push_content, push_feedback
 from backend.feed import delivery as feed_delivery
 from backend.feed import local_activity_service as local_activities
 from backend.feed import signals as feed_signals
+from backend.feed import alpha_shelf
 from backend.nuri_core import dialogue_reply as core_dialogue_reply
 from backend.nuri_core import knowledge_store as core_knowledge_store
 from backend.nuri_core import outcome as core_outcome
@@ -433,6 +434,7 @@ async def _protect_personalized_feed_cache(request: Request, call_next):
     # response after a login, nor a previous family's successful response.
     is_private_family = any(path == root or path.startswith(root + "/") for root in (
         "/api/auth/me", "/api/children", "/api/memories", "/api/privacy",
+        "/api/notifications", "/api/push/feedback",
     ))
     is_private_community = path.startswith(community.PREFIX + "/") and not path.startswith(
         community.PREFIX + community.alpha_community_avatars.PORTRAIT_ROUTE + "/"
@@ -2033,10 +2035,15 @@ async def get_personalized_feed(
 ):
     """Return learning topics tied to this parent's real main conversation."""
 
+    shelf = presentation == "category_cards" and runtime.alpha_features_available()
+    children = []
     context = await feed_signals.load_recent_main_chat(uid)
     # A failed privacy/history lookup must stay a generic feed. Do not fetch
     # more family data from the unavailable store or personalize the fallback.
-    if context.get("state") != "unavailable":
+    if shelf and context.get("state") != "unavailable":
+        profile, children = await core_family_store.load_profile(uid, include_child_ids=True)
+        core_family_store.attach_loaded_recommendation_context(context, profile, children)
+    elif context.get("state") != "unavailable":
         await core_family_store.attach_child_recommendation_context(uid, context)
     has_profile_category_context = bool(
         context.get("help_preference") or context.get("info_source")
@@ -2067,22 +2074,25 @@ async def get_personalized_feed(
         category_mix,
     )
     requested_count = max(1, min(count, 3 if presentation == "category_cards" else 6))
+    rank_count = requested_count
+    if presentation == "category_cards":
+        rank_count = len(LEARNING_CONTENT_BY_ID) + 1 if shelf else 1
     items, used_conversation = feed_signals.rank_learning_content(
         context.get("messages") or [],
-        count=1 if presentation == "category_cards" else requested_count,
+        count=rank_count,
         session_id=context.get("session_id"),
         context_created_at=context.get("context_created_at"),
         context_state=context.get("state", "no_history"),
         preferred_locale=context.get("preferred_locale"),
         behavior_events=behavior_events,
     )
-    first_match = next(
-        (item for item in items if item.get("is_conversation_match")),
-        None,
-    )
+    if shelf:
+        items = await alpha_shelf.select(
+            uid, context, children, items, requested_count, initial_content_category,
+        )
     preferred_locale = str(context.get("preferred_locale") or "zh-CN")
-    if presentation == "category_cards" and items:
-        primary = dict(first_match or items[0])
+    if not shelf and presentation == "category_cards" and items:
+        primary = dict(next((i for i in items if i.get("is_conversation_match")), items[0]))
         if context.get("child_age_context"):
             # The card title/summary and reviewed pair are constructed below,
             # so derived age context must be present before that work happens.
@@ -2104,17 +2114,6 @@ async def get_personalized_feed(
             item["is_primary_exposure_category"] = (
                 item_category == initial_content_category
             )
-    if context.get("state") == "privacy_off":
-        mode = "default_privacy"
-    elif used_conversation:
-        mode = "conversation"
-    elif context.get("help_preference") or context.get("info_source"):
-        mode = "profile"
-    elif context.get("state") == "unavailable":
-        mode = "default_unavailable"
-    else:
-        mode = "default"
-    feed_delivery.log_personalized_feed_decision(uid, context, items)
     urgent_suppressed = feed_delivery.context_requires_urgent_handoff(context)
     for item in items:
         if context.get("child_age_context"):
@@ -2199,6 +2198,26 @@ async def get_personalized_feed(
             item["resource_readiness"] = "retryable"
         item["prepared_content_set_id"] = None
     await feed_delivery.attach_recommendation_snapshots(uid, items, context)
+    if shelf:
+        items = alpha_shelf.final_cards(items, children)
+        if items:
+            initial_content_category = items[0]["content_category"]
+        for index, item in enumerate(items):
+            item["category_preference_weight"] = int(category_mix.get(item["content_category"], 0))
+            item["is_primary_exposure_category"] = index == 0
+        used_conversation = any(item.get("is_conversation_match") for item in items)
+    first_match = next((i for i in items if i.get("is_conversation_match")), None)
+    if context.get("state") == "privacy_off":
+        mode = "default_privacy"
+    elif used_conversation:
+        mode = "conversation"
+    elif context.get("help_preference") or context.get("info_source"):
+        mode = "profile"
+    elif context.get("state") == "unavailable":
+        mode = "default_unavailable"
+    else:
+        mode = "default"
+    feed_delivery.log_personalized_feed_decision(uid, context, items)
     feed_request_id = str(uuid.uuid4())
     for rank, item in enumerate(items, start=1):
         item["rank"] = rank
@@ -2206,6 +2225,7 @@ async def get_personalized_feed(
         "items": items,
         "feed_request_id": feed_request_id,
         "model_version": (
+            alpha_shelf.VERSION if shelf else
             "questionnaire-behavior-category-pairs-v2"
             if presentation == "category_cards"
             else "conversation-quality-child-age-cn-repair-v4"
