@@ -1,0 +1,34 @@
+import AVFoundation
+import Foundation
+
+// @MODEL@
+// @OFFER@
+
+private enum AlphaAPI {
+    static let aiConsentVersion = "synthetic"
+}
+private func preview(_ voice: AlphaVoice, locale: String) throws -> Data {
+    // @PREVIEW@
+    return try JSONEncoder().encode(Payload(voice: voice, locale: locale))
+}
+private func narration(_ voice: AlphaVoice, locale: String) throws -> Data {
+    // @NARRATION@
+    return try JSONEncoder().encode(Payload(text: "Synthetic", locale: locale, voice: voice, part: 0))
+}
+
+precondition(AlphaVoice.allCases.map(\.rawValue) == ["marin"])
+let fixed = AlphaVoice.marin
+precondition(fixed.deviceGender == .female)
+for old in ["coral", "cedar", "echo", "", "unknown"] {
+    precondition(AlphaVoice(rawValue: old) == nil)
+}
+for (lang, expected) in [("zh-CN", "女声 · 温柔"), ("zh-TW", "女聲 · 溫柔"), ("en", "Woman · Gentle")] {
+    precondition(fixed.label(locale: lang) == expected)
+    let offer = VoiceOffer(sdp: "test", locale: lang, voice: fixed, sessionID: "test", manualTurns: false)
+    for data in try [preview(fixed, locale: lang), narration(fixed, locale: lang), JSONEncoder().encode(offer)] {
+        let request = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        precondition(request["voice"] as? String == "marin")
+        precondition(request["locale"] as? String == lang)
+    }
+}
+print("PASS model, removed voice IDs, locale labels, device preference and nine encoded payloads")

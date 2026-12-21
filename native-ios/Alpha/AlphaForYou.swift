@@ -3989,7 +3989,7 @@ private struct ForYouNarrationPlayer: View {
         }
     }
 
-    @Environment(\.alphaVoice) private var preferredVoice
+    private let preferredVoice = AlphaVoice.marin
     @StateObject private var playback = ForYouNarrationPlayback()
     @State private var discovered: [ForYouItem] = []
     @State private var selectionID: String?
@@ -4609,9 +4609,8 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
                 if $0.quality != $1.quality { return $0.quality.rawValue > $1.quality.rawValue }
                 return $0.identifier < $1.identifier
             }
-        let matching = voices.filter { $0.gender == choice.deviceGender }
-        if choice.prefersAlternateDeviceVoice, matching.count > 1 { return matching[1] }
-        return matching.first ?? voices.first ?? AVSpeechSynthesisVoice(language: preferredLanguage)
+        return voices.first { $0.gender == choice.deviceGender }
+            ?? voices.first ?? AVSpeechSynthesisVoice(language: preferredLanguage)
     }
 
     private func install(_ url: URL, title: String, allowBackground: Bool) {
@@ -6672,7 +6671,7 @@ private struct ShelfDetail: View {
     let id: String
     @EnvironmentObject private var shelf: ShelfStore
     @StateObject private var playback = ForYouNarrationPlayback()
-    @Environment(\.alphaVoice) private var voice
+    private let voice = AlphaVoice.marin
     @State private var playingKey: String?
     @State private var repeatMode = ForYouRepeatMode.once
     @State private var loadTask: Task<Void, Never>?

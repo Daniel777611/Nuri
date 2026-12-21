@@ -33,55 +33,20 @@ enum AlphaSettingsLanguage: String, CaseIterable {
     private static func key(_ userID: String) -> String { "nuri.swiftAlpha.settings.language.\(userID)" }
 }
 
+// Nuri has one voice across preview, calls, chat and narration. Older per-account
+// preferences are intentionally ignored, even before Settings is first opened.
 enum AlphaVoice: String, CaseIterable, Encodable, Sendable {
-    case marin, coral, cedar, echo
-
-    static let revisionKey = "nuri.swiftAlpha.settings.voiceRevision"
-
-    static func selected(for userID: String) -> Self {
-        UserDefaults.standard.string(forKey: key(userID)).flatMap(Self.init(rawValue:)) ?? .marin
-    }
-
-    func save(for userID: String) {
-        guard Self.selected(for: userID) != self else { return }
-        let defaults = UserDefaults.standard
-        defaults.set(rawValue, forKey: Self.key(userID))
-        defaults.set(defaults.integer(forKey: Self.revisionKey) &+ 1, forKey: Self.revisionKey)
-    }
+    case marin
 
     func label(locale: String) -> String {
-        let copy: (simplified: String, traditional: String, english: String)
-        switch self {
-        case .marin: copy = ("女声 · 温柔", "女聲 · 溫柔", "Woman · Gentle")
-        case .coral: copy = ("女声 · 清亮", "女聲 · 清亮", "Woman · Bright")
-        case .cedar: copy = ("男声 · 温和", "男聲 · 溫和", "Man · Warm")
-        case .echo: copy = ("男声 · 沉稳", "男聲 · 沉穩", "Man · Calm")
-        }
         switch locale {
-        case "zh-CN": return copy.simplified
-        case "zh-TW": return copy.traditional
-        default: return copy.english
+        case "zh-CN": return "女声 · 温柔"
+        case "zh-TW": return "女聲 · 溫柔"
+        default: return "Woman · Gentle"
         }
     }
 
-    var deviceGender: AVSpeechSynthesisVoiceGender {
-        self == .marin || self == .coral ? .female : .male
-    }
-
-    var prefersAlternateDeviceVoice: Bool { self == .coral || self == .echo }
-
-    private static func key(_ userID: String) -> String { "nuri.swiftAlpha.settings.voice.\(userID)" }
-}
-
-private struct AlphaVoiceKey: EnvironmentKey {
-    static let defaultValue = AlphaVoice.marin
-}
-
-extension EnvironmentValues {
-    var alphaVoice: AlphaVoice {
-        get { self[AlphaVoiceKey.self] }
-        set { self[AlphaVoiceKey.self] = newValue }
-    }
+    var deviceGender: AVSpeechSynthesisVoiceGender { .female }
 }
 
 @MainActor
@@ -121,7 +86,6 @@ struct AlphaSettings: View {
     @State private var status: String?
     @State private var failed = false
     @State private var choice: AlphaSettingsLanguage = .system
-    @State private var voiceChoice: AlphaVoice = .marin
     @State private var previewing: AlphaVoice?
     @State private var previewTask: Task<Void, Never>?
     #if !NURI_PUBLIC
@@ -381,11 +345,9 @@ struct AlphaSettings: View {
             }
             note(text("页面与 Nuri 的内容会使用你选择的语言。", "頁面與 Nuri 的內容會使用你選擇的語言。", "Pages and Nuri content use your selected language when cloud sync is confirmed."))
         case .voice:
-            ForEach(AlphaVoice.allCases, id: \.self) { voice in
-                voiceRow(voice)
-            }
+            voiceRow
             if !aiAllowed {
-                note(text("允许 AI 后可试听。", "允許 AI 後可試聽。", "Allow AI to preview a voice."))
+                note(text("允许 AI 后可试听。", "允許 AI 後可試聽。", "Allow AI to preview Nuri’s voice."))
             }
         case .privacy:
             privacyRows
@@ -440,26 +402,19 @@ struct AlphaSettings: View {
     }
     #endif
 
-    private func voiceRow(_ voice: AlphaVoice) -> some View {
+    private var voiceRow: some View {
+        let voice = AlphaVoice.marin
         let label = voice.label(locale: locale)
         return HStack(spacing: 8) {
-            Button {
-                if previewing != voice { stopVoicePreview() }
-                voice.save(for: user.id)
-                voiceChoice = voice
-            } label: {
-                HStack {
-                    Text(label)
-                    Spacer()
-                    if voiceChoice == voice {
-                        Image(systemName: "checkmark").foregroundStyle(Alpha0Style.plum)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-                .contentShape(Rectangle())
+            HStack {
+                Text(label)
+                Spacer()
+                Image(systemName: "checkmark").foregroundStyle(Alpha0Style.plum)
+                    .accessibilityHidden(true)
             }
-            .accessibilityAddTraits(voiceChoice == voice ? .isSelected : [])
+            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isSelected)
             .accessibilityIdentifier("alpha0-voice-\(voice.rawValue)")
             Button { previewVoice(voice) } label: {
                 if loadingPreview(voice) {
@@ -742,7 +697,6 @@ struct AlphaSettings: View {
 
     private func show(_ next: Page) {
         if page == .voice { stopVoicePreview() }
-        if next == .voice { voiceChoice = AlphaVoice.selected(for: user.id) }
         page = next
         status = nil
     }

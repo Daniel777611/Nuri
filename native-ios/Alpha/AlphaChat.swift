@@ -30,7 +30,7 @@ struct PushChatEntry: Identifiable {
 struct AlphaChat: View {
     @Environment(\.locale) private var locale
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.alphaVoice) private var preferredVoice
+    private let preferredVoice = AlphaVoice.marin
     @StateObject private var model: AlphaChatModel
 
     private let userID: String
@@ -200,7 +200,6 @@ struct AlphaChat: View {
             if phase != .active { stopReading() }
             if phase == .background { cancelRecording() }
         }
-        .onChange(of: preferredVoice) { _ in stopReading() }
         .onChange(of: editorFocused) { focused in push?.onEditorFocus?(focused) }
         .onDisappear {
             if showingOrigin || openedBranch != nil { return }

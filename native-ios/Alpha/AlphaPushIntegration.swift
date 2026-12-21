@@ -16,24 +16,14 @@ enum AlphaLocalSpeech {
                 if $0.quality != $1.quality { return $0.quality.rawValue > $1.quality.rawValue }
                 return $0.identifier < $1.identifier
             }
-        let matches = available.filter { $0.gender == voice.deviceGender }
-        let index = voice.prefersAlternateDeviceVoice && matches.count > 1 ? 1 : 0
-        let selected = matches.isEmpty ? available.first : matches[index]
+        let selected = available.first { $0.gender == voice.deviceGender } ?? available.first
         guard !text.isEmpty, let installed = selected ?? AVSpeechSynthesisVoice(language: language) else {
             throw AlphaAPIError.invalidResponse
         }
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = installed
-        // The phone may only have one installed voice for this language.
-        let style: (rate: Float, pitch: Float)
-        switch voice {
-        case .marin: style = (0.93, 1.00)
-        case .coral: style = (1.00, 1.06)
-        case .cedar: style = (0.95, matches.isEmpty ? 0.88 : 1.00)
-        case .echo: style = (0.89, matches.isEmpty ? 0.81 : 0.94)
-        }
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * style.rate
-        utterance.pitchMultiplier = style.pitch
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.93
+        utterance.pitchMultiplier = 1.00
         return utterance
     }
 

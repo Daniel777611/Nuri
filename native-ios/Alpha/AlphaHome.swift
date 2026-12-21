@@ -565,7 +565,6 @@ private struct AlphaWorkspace: View {
     let token: String
 
     @AppStorage(AlphaSettingsLanguage.revisionKey) private var languageRevision = 0
-    @AppStorage(AlphaVoice.revisionKey) private var voiceRevision = 0
     @State private var tab: Tab = .landing
     @StateObject private var mainChat = AlphaMainChatCache()
     @Environment(\.scenePhase) private var workspacePhase
@@ -643,11 +642,6 @@ private struct AlphaWorkspace: View {
         return AlphaSettingsLanguage.effective(userID: user.id, accountLanguage: user.language)
     }
 
-    private var preferredVoice: AlphaVoice {
-        _ = voiceRevision
-        return AlphaVoice.selected(for: user.id)
-    }
-
     private var chinese: Bool { languageCode.hasPrefix("zh") }
     private var consentKey: String { Alpha0Style.consentKey(user.id) }
     private var name: String { user.nickname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
@@ -694,7 +688,6 @@ private struct AlphaWorkspace: View {
         }
         .alphaPushRouting(userID: user.id, token: token, aiAllowed: aiAllowed, chinese: chinese,
                           languageCode: languageCode, showingSettings: showSettings, onUnauthorized: expireSession)
-        .environment(\.alphaVoice, preferredVoice)
         .alert(copy("登录状态未能更新", "登录狀態未能更新", "Could not update sign-in"),
                isPresented: Binding(get: { signOutError != nil }, set: { if !$0 { signOutError = nil } })) {
             Button(copy("好", "好", "OK")) { signOutError = nil }
