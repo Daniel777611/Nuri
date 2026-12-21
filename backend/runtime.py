@@ -68,6 +68,11 @@ def alpha_features_available() -> bool:
     return is_alpha_backend() and os.getenv("VERCEL_ENV") != "production"
 
 
+def direct_replies() -> bool:
+    """Only the isolated Alpha can bypass legacy reply prompts. No data migration."""
+    return alpha_features_available() and os.getenv("NURI_ALPHA_REPLY_MODE", "direct").strip().lower() == "direct"
+
+
 def _alpha_database_configured() -> bool:
     return (
         (SUPABASE_URL or "").rstrip("/") == "https://kyxnnrmyzmdutqylsxpw.supabase.co"

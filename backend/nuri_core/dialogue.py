@@ -41,6 +41,7 @@ from backend.nuri_core.contracts import (
     FamilyState,
     LearnedPolicy,
 )
+from backend import runtime
 from backend.nuri_core import context_budget
 from backend.nuri_core.ports import CorePorts
 from backend.nuri_core.safety import SafetyVerdict
@@ -147,6 +148,8 @@ async def load_directives(ports: CorePorts) -> list[Directive]:
     output, and a rule can be narrowed later by moving one row.
     """
     global _cache
+    if runtime.direct_replies():
+        return []  # A legacy cache entry must not re-enable operator rules.
     if _cache and _cache[1] > time.monotonic():
         return _cache[0]
 

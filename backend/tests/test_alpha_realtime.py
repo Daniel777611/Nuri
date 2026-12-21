@@ -163,7 +163,9 @@ def test_call_transcript_is_ordered_durable_owner_bound_and_retriable(monkeypatc
         config = request.content.decode()
         assert '"transcription": {"model": "gpt-4o-mini-transcribe"}' in config
         assert '"max_output_tokens": "inf"' in config
-        assert "start with specific empathy" in config
+        assert "start with specific empathy" not in config
+        session_json = config.split("Content-Type: application/json\r\n\r\n", 1)[1].split("\r\n--", 1)[0]
+        assert voice.DIRECT_BASE in json.loads(session_json)["instructions"]
         return httpx.Response(201, text=_AUDIO_ANSWER, headers={"Location": "/v1/realtime/calls/rtc_protocol_test"})
 
     async def scenario():
@@ -209,6 +211,7 @@ def test_call_transcript_is_ordered_durable_owner_bound_and_retriable(monkeypatc
 
 
 def test_manual_turns_play_to_completion_and_use_shared_dialogue_rules(monkeypatch):
+    monkeypatch.setenv("NURI_ALPHA_REPLY_MODE", "legacy")
     sb = object()
     received_configs = []
 
@@ -245,6 +248,7 @@ def test_manual_turns_play_to_completion_and_use_shared_dialogue_rules(monkeypat
         "create_response": False, "interrupt_response": False,
     }
     assert config["max_output_tokens"] == "inf"
+    assert "start with specific empathy" in config["instructions"]
     assert "听见父母真的在担心什么。" in config["instructions"]
     assert all(rule not in config["instructions"] for rule in (
         "未选择的睡眠场景规则。", "已禁用的表达。", "家庭模型内部操作。",

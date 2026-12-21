@@ -226,6 +226,8 @@ def retrieve_internal(question: str, top_k: int = INTERNAL_TOP_K):
     return chunks, scores
 
 def internal_rules_ctx(question: str, top_k: int = INTERNAL_TOP_K) -> str:
+    if runtime.direct_replies():
+        return ""  # Legacy must-follow instructions, separate from reviewed sources and safety.
     if not question or not question.strip():
         return ""
     try:

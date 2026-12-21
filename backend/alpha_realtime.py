@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field, StrictBool, field_validator
 
 from backend import alpha_usage, alpha_voice_context, alpha_voice_transcript, quota, reply_speech, runtime
 from backend.nuri_core import CorePorts, dialogue
-from backend.nuri_core.dialogue_reply import NURI_PERSONA, get_style_rules_ctx
+from backend.nuri_core.dialogue_reply import DIRECT_BASE, NURI_PERSONA, get_style_rules_ctx
 
 _MAX_SDP = 65_536
 _MODEL_NAME = re.compile(r"gpt-realtime(?:[-.a-zA-Z0-9]+)?\Z")
@@ -535,6 +535,11 @@ def _session(
         "to contact their local emergency services promptly. "
         "Avoid soliciting a child's name, address, identity or other unnecessary details."
     )
+    if runtime.direct_replies():
+        instructions = DIRECT_BASE + (
+            f"\nStart in {language}. Respond in speech. In a live call you cannot save plans, browse, "
+            "locate the user, check prices or purchase products. Never claim to have done so."
+        )
     instructions += "\n\nDelivery: " + reply_speech.VOICE_DELIVERY[voice]
     if context:
         instructions += (
@@ -574,7 +579,7 @@ def _session(
 
 
 async def _load_voice_style(sb) -> str:
-    if sb is None:
+    if runtime.direct_replies() or sb is None:
         return ""
     try:
         async with asyncio.timeout(_STYLE_TIMEOUT_SECONDS):

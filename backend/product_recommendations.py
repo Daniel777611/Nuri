@@ -38,6 +38,14 @@ _TOPICS = {
     "carriers": re.compile(r"\b(?:baby carriers?|infant carriers?|baby wraps?)\b|背[带帶]|背[巾帶]", re.I),
     "high_chairs": re.compile(r"\bhigh[ -]?chairs?\b|(?:[婴嬰][儿兒]|宝宝|寶寶|[儿兒]童)[餐饭飯]椅", re.I),
     "cribs": re.compile(r"\b(?:cribs?|cots?|bassinets?)\b|(?:[婴嬰][儿兒]|宝宝|寶寶)床", re.I),
+    "safety_gates": re.compile(r"\b(?:baby|child|stair(?:way|s)?|safety)(?:\s+safety)?\s+gates?\b|"
+                               r"(?:(?:[婴嬰][儿兒]|宝宝|寶寶|[儿兒]童|[楼樓]梯)(?:安全)?|安全)[门門][栏欄]", re.I),
+    "playpens": re.compile(r"\b(?:playpens?|play\s+yards?|pack\s*(?:and|n)\s*plays?)\b|"
+                           r"(?:[婴嬰][儿兒]|宝宝|寶寶|[儿兒]童)?(?:游戏|遊戲)[围圍][栏欄]", re.I),
+    "bed_rails": re.compile(r"\b(?:toddler\s+)?bed\s+(?:rails?|guards?)\b|"
+                            r"(?:[儿兒]童)?床(?:边|邊)?[护護][栏欄]", re.I),
+    "cabinet_locks": re.compile(r"\b(?:cabinet|cupboard)\s+(?:safety\s+|childproof\s+)?(?:locks?|latches?)\b|"
+                                r"(?:橱柜|櫥櫃|抽屉|抽屜)(?:安全|[儿兒]童)?[锁鎖]", re.I),
 }
 _SUBJECTS = {
     "books": "children's picture books",
@@ -50,6 +58,10 @@ _SUBJECTS = {
     "carriers": "baby carriers",
     "high_chairs": "baby high chairs",
     "cribs": "baby cribs",
+    "safety_gates": "baby safety gates",
+    "playpens": "baby playpens",
+    "bed_rails": "toddler bed rails",
+    "cabinet_locks": "childproof cabinet locks",
 }
 _RECOMMEND = re.compile(
     r"\b(?:recommend(?:ation|ations)?|suggest(?:ion|ions)?|looking for|find me|"
@@ -108,6 +120,7 @@ class Listing:
     image_url: str
     minimum_months: int = 0
     maximum_months: int | None = None
+    verified_at: datetime | None = None
 
 
 # Merchant-owned product pages and matching catalog photos were checked on
@@ -144,6 +157,16 @@ _CATALOG = (
             "https://www.ikea.com/us/en/p/uppsta-stacking-rings-multicolor-00513892/",
             "https://www.ikea.com/us/en/images/products/uppsta-stacking-rings-multicolor__1609662_pe1046436_s5.jpg?f=s",
             12, 36),
+    Listing("safety_gates", "Toddleroo by North States Stairway Secure Baby Safety Gate",
+            ("toddleroo stairway secure", "north states stairway secure"),
+            "https://www.walmart.com/ip/1267364180",
+            "https://i5.walmartimages.com/seo/Toddleroo-by-North-States-27-41-Stairway-Secure-Baby-Safety-Gate-Soft-White-Plastic_b5b6850c-07e1-4c7b-9e91-4d4d0f7caff3.edf16ddfa5fd8ddd5494feffb3c2b196.jpeg?odnBg=FFFFFF&odnHeight=573&odnWidth=573",
+            6, 24, datetime(2026, 12, 20, tzinfo=timezone.utc)),
+    Listing("safety_gates", "Regalo Extra Wide 2-in-1 Stairway & Hallway Baby Safety Gate",
+            ("regalo extra wide 2-in-1", "regalo 2-in-1 stairway"),
+            "https://www.walmart.com/ip/19180505460",
+            "https://i5.walmartimages.com/seo/Regalo-Extra-Wide-2-in-1-Stairway-Hallway-Baby-Safety-Gate-with-Mounting-Kit-Ages-6-24-Months-Black_0b40f5e1-4089-4f24-b15e-cf2053fb67ce.2f0a736fb8f4c18490bfc8ea62feb4a7.jpeg?odnBg=FFFFFF&odnHeight=573&odnWidth=573",
+            6, 24, datetime(2026, 12, 20, tzinfo=timezone.utc)),
 )
 
 
@@ -172,10 +195,15 @@ def requested_recommendations(text: str, history: list, *, children: list | None
     follow_up = _FOLLOW_UP.search(text)
     link_follow_up = _LINK_FOLLOW_UP.search(text)
     wants_price = _PRICE.search(text)
+    generic_buy = bool(_BUY.search(text) and set(categories) & {
+        "safety_gates", "playpens", "bed_rails", "cabinet_locks"
+    } and not named and not wants_price)
     # An explicit price or named-item checkout stays on the SKU lookup path.
-    if not wants_attachments and (wants_price or _BUY.search(text)) and (named or not (wants_recommendations or follow_up)):
+    if not wants_attachments and (wants_price or _BUY.search(text)) and (
+        named or not (wants_recommendations or follow_up or generic_buy)
+    ):
         return None
-    if not (wants_recommendations or wants_attachments or wants_price and follow_up):
+    if not (wants_recommendations or wants_attachments or wants_price and follow_up or generic_buy):
         return None
     prior = ""
     if (wants_attachments or wants_price) and (follow_up or link_follow_up or not wants_recommendations):
@@ -278,7 +306,9 @@ async def _search_listings(search: SearchProvider, category: str,
             if _match_position(listing, hit.title) == len(hit.title.casefold()):
                 continue
         elif not (
-            _TOPICS[category].search(f"{hit.title} {hit.snippet}")
+            _TOPICS[category].search(hit.title if category in {
+                "safety_gates", "playpens", "bed_rails", "cabinet_locks"
+            } else f"{hit.title} {hit.snippet}")
             or category == "books" and host in {"barnesandnoble.com", "bookshop.org"}
         ):
             continue
@@ -315,17 +345,20 @@ async def _load_listing(http: httpx.AsyncClient, url: str) -> tuple[str, str | N
 
 async def recommendation_transition(request: DiscoveryRequest, reply: str, *, locale: str = "en",
                                     client: httpx.AsyncClient | None = None,
-                                    provider: SearchProvider | None = None) -> dict | None:
+                                    provider: SearchProvider | None = None,
+                                    catalog_only: bool = False) -> dict | None:
     now = datetime.now(timezone.utc)
 
-    async def inspect(http: httpx.AsyncClient, source: str, fallback: Listing | None = None,
+    async def inspect(http: httpx.AsyncClient | None, source: str, fallback: Listing | None = None,
                       hit: SearchResult | None = None):
         checked = retailer_listing_url(source)
         if not checked:
             return None
         url, retailer = checked
         image_url = _product_image(fallback.image_url, url) if fallback else None
-        if image_url:
+        if http is None:
+            page, image_ok = None, None  # Local snapshots only. No price or availability assertion.
+        elif image_url:
             page, image_ok = await asyncio.gather(_load_listing(http, url), _probe_image(http, image_url))
         else:
             page, image_ok = await _load_listing(http, url), False
@@ -339,14 +372,14 @@ async def recommendation_transition(request: DiscoveryRequest, reply: str, *, lo
         title = fallback.title if fallback else details.get("title") or _clean_text(hit.title if hit else "", 180)
         if not title:
             return None
-        if not image_url or image_ok is False:
+        if http is not None and (not image_url or image_ok is False):
             # A photograph can come from the retailer metadata or from this
             # exact search result. Query-level photos have no product identity.
             source_images = [_product_image(image.url, fetched_url) for image in hit.images[:3]] if hit else []
             candidates = list(dict.fromkeys(url for url in (details.get("image_url"), *source_images) if url))
             verified = await asyncio.gather(*(_probe_image(http, candidate) for candidate in candidates))
             image_url = next((candidate for candidate, ok in zip(candidates, verified) if ok is True), None)
-            if not image_url:
+            if not image_url and not (fallback or details.get("title")):
                 return None
         edition = dict(parse_qsl(urlsplit(url).query)).get("ean")
         if edition and details.get("_identity") != "gtin:" + edition.zfill(14):
@@ -364,15 +397,15 @@ async def recommendation_transition(request: DiscoveryRequest, reply: str, *, lo
             "price_amount": details.get("price_amount"),
             "currency": details.get("currency"),
             "availability": details.get("availability", "unknown"),
-        }, bool(markup))
+        }, bool(markup), fallback.verified_at if fallback else None)
 
     stores = _market_stores(f"{request.text}\n{request.previous_reply}", locale)
-    search = provider if provider is not None else get_provider()
+    search = None if catalog_only else (provider if provider is not None else get_provider())
     age = request.age_months
     if age is None:
         age = child_age(request.text, [], [request.previous_reply, reply])
 
-    async def category_cards(http: httpx.AsyncClient, category: str):
+    async def category_cards(http: httpx.AsyncClient | None, category: str):
         limit = 2 if category == "toys" and len(request.categories) > 1 else 4
         catalog = _select(request, reply, category, age)
         snapshot = [item for item in catalog if _listing_key(item.retailer_url)[0] in stores]
@@ -386,7 +419,7 @@ async def recommendation_transition(request: DiscoveryRequest, reply: str, *, lo
         selected = [item for item in snapshot if item in mentioned] if mentioned else snapshot
         results = await asyncio.gather(*(inspect(http, item.retailer_url, item) for item in selected[:limit]))
         cards = [result for result in results if result]
-        if cards:
+        if cards or search is None:
             return cards
 
         if mentioned:
@@ -399,11 +432,13 @@ async def recommendation_transition(request: DiscoveryRequest, reply: str, *, lo
         results = await asyncio.gather(*(inspect(http, url, hit=hit) for url, hit in rows[:limit]))
         return [result for result in results if result]
 
-    async def get_cards(http: httpx.AsyncClient):
+    async def get_cards(http: httpx.AsyncClient | None):
         groups = await asyncio.gather(*(category_cards(http, category) for category in request.categories))
         return [result for group in groups for result in group]
 
-    if client is None:
+    if catalog_only:
+        cards = await get_cards(None)
+    elif client is None:
         async with httpx.AsyncClient(timeout=3.0, follow_redirects=False, trust_env=False,
                                      limits=httpx.Limits(max_connections=12), headers={"Accept": "text/html"}) as http:
             cards = await get_cards(http)
@@ -411,8 +446,9 @@ async def recommendation_transition(request: DiscoveryRequest, reply: str, *, lo
         cards = await get_cards(client)
     if not cards:
         return None
-    offers = [offer for offer, _ in cards]
-    checked_at = now if any(live for _, live in cards) else _CATALOG_CHECKED_AT
+    offers = [offer for offer, _, _ in cards]
+    checked_at = (now if any(live for _, live, _ in cards)
+                  else max((verified or _CATALOG_CHECKED_AT for _, _, verified in cards)))
     return {
         "kind": "product_comparison",
         "status": "ready" if any(offer["price_amount"] for offer in offers) else "links_only",
