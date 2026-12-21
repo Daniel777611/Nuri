@@ -1,0 +1,66 @@
+import XCTest
+@MainActor final class Acceptance: XCTestCase {
+    let app = XCUIApplication(bundleIdentifier:"com.ordashtech.nuri.qa.product1221")
+    func shot(_ name: String) {
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
+        print("PRODUCT_SHOT", name)
+    }
+    func runCase(_ scenario: String) {
+        app.launchArguments = ["-AppleLanguages","(zh-Hans)","-AppleLocale","zh_CN"]
+        if scenario == "sse" { app.launch() }
+        else {
+            let advance = app.buttons["qa.next"]
+            XCTAssertTrue(advance.waitForExistence(timeout: 20))
+            advance.tap()
+        }
+        XCTAssertTrue(app.buttons["qa.next"].waitForExistence(timeout: 20))
+        XCTAssertEqual(app.buttons["qa.next"].label, scenario)
+        print("PRODUCT_CASE", scenario)
+    }
+    var links: XCUIElementQuery {
+        app.descendants(matching: .any).matching(identifier:"product.link")
+    }
+    func expect(_ label: String) {
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format:"label CONTAINS %@", label)).firstMatch.waitForExistence(timeout: 20),label)
+    }
+    func testProduct() {
+        continueAfterFailure = false
+        for scenario in ["sse","history","second","off","historyDisabled","failed","noConsent","denied","historyOff","retry","retryOff","http","fallback","links_only","badImage","no_results","unavailable","photo","other"] {
+            runCase(scenario)
+            if scenario.hasPrefix("retry") {
+                let retry = app.buttons["重试这条消息"]
+                XCTAssertTrue(retry.waitForExistence(timeout: 20))
+                retry.tap()
+            }
+            switch scenario {
+            case "second","off","historyDisabled","failed","retryOff","noConsent","photo":
+                expect("仅普通聊天")
+                XCTAssertEqual(links.count, 0)
+            case "other":
+                expect("普通回复")
+                XCTAssertEqual(links.count, 0)
+            case "no_results","unavailable":
+                expect(scenario == "no_results" ? "未找到匹配的商品。" : "商品查询暂时不可用。")
+                XCTAssertEqual(links.count, 0)
+            case "links_only":
+                XCTAssertTrue(links.firstMatch.waitForExistence(timeout: 20))
+                XCTAssertEqual(links.count, 1)
+                expect("木质拼搭积木")
+            default:
+                XCTAssertTrue(links.firstMatch.waitForExistence(timeout: 20))
+                XCTAssertEqual(links.count, 2)
+                expect("USD 19.99")
+                expect("无效链接测试")
+                XCTAssertTrue(links.element(boundBy: 1).isHittable)
+                XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS '无效链接测试'")).firstMatch.exists)
+                XCTAssertFalse(app.staticTexts["生成中"].exists)
+                Thread.sleep(forTimeInterval: 0.45)
+            }
+            if ["sse","history","retry","links_only","no_results","unavailable","second","badImage","historyOff","http"].contains(scenario) { shot(scenario) }
+            print("PRODUCT_PASS",scenario)
+        }
+    }
+}

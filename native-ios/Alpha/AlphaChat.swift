@@ -99,7 +99,7 @@ struct AlphaChat: View {
         // branches and notification sheets always get their own local editor.
         _composerText = StateObject(wrappedValue:
             (push == nil && notificationSessionID == nil ? cache?.unsentText : nil) ?? AlphaComposerText())
-        _model = StateObject(wrappedValue: AlphaChatModel(token: token, pushID: push?.id, pushContent: push?.content, notificationSessionID: notificationSessionID,
+        _model = StateObject(wrappedValue: AlphaChatModel(userID: userID, token: token, pushID: push?.id, pushContent: push?.content, notificationSessionID: notificationSessionID,
                                                          checkinID: checkinID, cache: cache, onUnauthorized: onUnauthorized))
         self.token = token
         self.onUnauthorized = onUnauthorized
@@ -166,6 +166,11 @@ struct AlphaChat: View {
             }
         }
         .task { if push?.reader == nil { await model.open(aiAllowed: aiAllowed) } }
+#if !NURI_PUBLIC
+        .task(id: aiAllowed && scenePhase == .active && model.hasProductImages) {
+            await model.refreshProductImages(aiAllowed: aiAllowed && scenePhase == .active)
+        }
+#endif
         .onChange(of: model.sessionID) { id in
             if let id { composerText.bind(to: id) }
         }
@@ -205,6 +210,9 @@ struct AlphaChat: View {
             if showingOrigin || openedBranch != nil { return }
             openingTask?.cancel()
             sendTask?.cancel()
+#if !NURI_PUBLIC
+            model.endProductImages()
+#endif
             stopReading()
             cancelRecording()
             selectingAttachments = false
@@ -708,6 +716,12 @@ struct AlphaChat: View {
 
     @ViewBuilder
     private func chatMessage(_ message: AlphaChatMessage) -> some View {
+#if !NURI_PUBLIC
+        let products = push == nil && message.role == "ai" ? message.transition?.comparison : nil
+        let displaysProducts = products != nil
+#else
+        let displaysProducts = false
+#endif
         if message.isSupportedBranch, push == nil,
            let branchID = message.transition?.branch_id, UUID(uuidString: branchID) != nil {
             Button {
@@ -753,7 +767,7 @@ struct AlphaChat: View {
                     .fixedSize(horizontal: true, vertical: false)
                 Rectangle().fill(ChatStyle.accent.opacity(0.2)).frame(height: 1)
             }
-        } else if message.text?.isEmpty == false || message.hasPhotos {
+        } else if message.text?.isEmpty == false || message.hasPhotos || displaysProducts {
             let user = message.role == "user"
             let allowActions = !user && message.transition?.kind != "card_opened"
                 && UUID(uuidString: message.id) != nil
@@ -767,6 +781,13 @@ struct AlphaChat: View {
                 if let text = message.text, !text.isEmpty, !(message.hasPhotos && text == "[图片]") {
                     messageText(text, rich: !user, settled: push == nil && !user)
                 }
+#if !NURI_PUBLIC
+                if let products {
+                    AlphaProductCards(comparison: products, language: chatLanguage,
+                                      showThumbnails: aiAllowed && scenePhase == .active && model.productImagesAllowed,
+                                      hasReply: message.text?.isEmpty == false)
+                }
+#endif
                 if let title = message.transition?.label, !title.isEmpty {
                     Text(title).font(.system(size: 14, weight: .medium))
                 }
@@ -1672,7 +1693,7 @@ struct AlphaChat: View {
         guard aiAllowed, !model.isSending, sendTask == nil else { return }
         sendTask = Task {
             defer { sendTask = nil }
-            await model.deliver()
+            await model.deliver(aiAllowed: aiAllowed)
         }
     }
 
@@ -2178,7 +2199,7 @@ private enum AlphaChatAttachmentSource: String, Identifiable {
     var id: String { rawValue }
 }
 
-private func localizedChatCopy(_ language: String, _ english: String, _ chinese: String, _ traditional: String? = nil) -> String {
+func localizedChatCopy(_ language: String, _ english: String, _ chinese: String, _ traditional: String? = nil) -> String {
     switch language {
     case "zh-CN": return chinese
     case "zh-TW": return traditional ?? chinese
@@ -2718,8 +2739,11 @@ private final class AlphaChatModel: ObservableObject {
     private let cache: AlphaMainChatCache?
     private let onUnauthorized: () -> Void
 
-    init(token: String, pushID: String?, pushContent: PushContentLink?, notificationSessionID: String?,
+    private let userID: String
+
+    init(userID: String, token: String, pushID: String?, pushContent: PushContentLink?, notificationSessionID: String?,
          checkinID: String? = nil, cache: AlphaMainChatCache? = nil, onUnauthorized: @escaping () -> Void) {
+        self.userID = userID
         self.cache = pushID == nil && notificationSessionID == nil ? cache : nil
         self.pushID = pushID
         self.pushContent = pushContent
@@ -3042,7 +3066,52 @@ private final class AlphaChatModel: ObservableObject {
         }
     }
 
-    func deliver() async {
+#if !NURI_PUBLIC
+    @Published private(set) var productImagesAllowed = false
+
+    var hasProductImages: Bool {
+        pushID == nil && messages.contains {
+            $0.role == "ai" && $0.transition?.comparison?.offers.contains(where: { $0.thumbnail != nil }) == true
+        }
+    }
+
+    private var privacyRevision = 0
+
+    // Sending and reopening history can overlap. A late response may never
+    // override a newer denial or a consent change.
+    private func allowsProducts(aiAllowed: Bool) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        privacyRevision &+= 1
+        let revision = privacyRevision
+        let consent = Alpha0Style.consentKey(userID)
+        guard aiAllowed, !userID.isEmpty, UserDefaults.standard.bool(forKey: consent) else {
+            productImagesAllowed = false
+            return false
+        }
+        let privacy = try? await api.productPrivacy(token: token)
+        guard revision == privacyRevision, !Task.isCancelled else { return false }
+        let allowed = privacy?.permitsResearch == true && UserDefaults.standard.bool(forKey: consent)
+        productImagesAllowed = allowed
+        return allowed
+    }
+
+    func endProductImages() {
+        privacyRevision &+= 1
+        productImagesAllowed = false
+    }
+
+    func refreshProductImages(aiAllowed: Bool) async {
+        guard !Task.isCancelled else { return }
+        if !aiAllowed {
+            endProductImages()
+        } else if hasProductImages {
+            _ = await allowsProducts(aiAllowed: true)
+        }
+    }
+#endif
+
+    func deliver(aiAllowed: Bool) async {
+        guard aiAllowed else { return }
         guard let sessionID, var pending, !isSending, !stopping else { return }
 #if !NURI_PUBLIC
         if pushID != nil {
@@ -3063,10 +3132,39 @@ private final class AlphaChatModel: ObservableObject {
             partial = ""
         }
         do {
-            let route = try messagePath(sessionID: sessionID) + "/stream"
-            let bytes = try await api.stream(route, token: token, body: pending, accepting: "text/event-stream")
-            let result = try await AlphaChatSSE.read(bytes) { [weak self] delta in
-                if !Task.isCancelled { self?.receive(delta) }
+            let path = try messagePath(sessionID: sessionID)
+#if NURI_PUBLIC
+            let plainMain = false
+#else
+            let plainMain = pushID == nil && notificationSessionID == nil && checkinID == nil
+                && pending.inputMethod == "typed" && pending.imageBase64 == nil && pending.reuse_image != true
+                && !pending.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+#endif
+            func submission() async throws -> AlphaChatSubmission {
+                var compare = false
+#if !NURI_PUBLIC
+                if plainMain {
+                    compare = await allowsProducts(aiAllowed: aiAllowed)
+                }
+#endif
+                try Task.checkCancellation()
+                return AlphaChatSubmission(draft: pending, compare: compare)
+            }
+            let result: AlphaChatSSE.Result
+            do {
+                let stream = try await api.stream(path + "/stream", token: token, body: try await submission(),
+                                                  accepting: "text/event-stream", allowJSON: plainMain)
+                if stream.isJSON {
+                    result = try await AlphaChatSSE.json(stream.bytes)
+                } else {
+                    result = try await AlphaChatSSE.read(stream.bytes) { [weak self] delta in
+                        if !Task.isCancelled { self?.receive(delta) }
+                    }
+                }
+            } catch AlphaAPIError.http(let status, _) where plainMain && [405, 406, 415, 501].contains(status) {
+                // Only explicit rejection of streaming warrants a second request.
+                // Reuse the turn ID and check permission again before plain HTTP.
+                result = try await api.send(path, token: token, timeout: 120, body: try await submission())
             }
             try Task.checkCancellation()
             messages.removeAll { $0.transition?.kind == "memory_context" }
@@ -3301,6 +3399,14 @@ private struct AlphaChatPage: Decodable {
     let messages: [AlphaChatMessage]
     let nextCursor: String?
 
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let rows = try values.decode([AlphaChatMessage].self, forKey: .messages)
+        var seen = Set<String>()
+        messages = rows.filter { seen.insert($0.id).inserted }
+        nextCursor = try values.decodeIfPresent(String.self, forKey: .nextCursor)
+    }
+
     var needsGreeting: Bool {
         nextCursor == nil && messages.allSatisfy { $0.transition?.kind == "memory_context" }
     }
@@ -3330,6 +3436,14 @@ private struct AlphaChatMessage: Decodable, Identifiable {
         let items: [Item]?
         let post: Resource?
         let video: Resource?
+#if !NURI_PUBLIC
+        let status: String?
+        let offers: [AlphaProductOffer]?
+        var comparison: AlphaProductComparison? {
+            guard kind == "product_comparison" else { return nil }
+            return AlphaProductComparison(status: status, rows: offers)
+        }
+#endif
 
         var label: String? { post?.headline ?? post?.title ?? video?.title ?? title }
     }
@@ -3406,6 +3520,20 @@ private struct PushBranchRatingReceipt: Decodable { let message_id, rating: Stri
 private struct AlphaChatFeedback: Codable { let rating: AlphaChatRating }
 private struct AlphaChatPhotoThumbnails: Decodable { let thumbnails: [String?] }
 private struct AlphaChatPhotoResponse: Decodable { let photo: String }
+
+private struct AlphaChatSubmission: Encodable {
+    let draft: AlphaChatDraft
+    let compare: Bool
+    private enum Key: String, CodingKey { case compare_products }
+
+    func encode(to encoder: Encoder) throws {
+        try draft.encode(to: encoder)
+        if compare {
+            var container = encoder.container(keyedBy: Key.self)
+            try container.encode(true, forKey: .compare_products)
+        }
+    }
+}
 
 private struct AlphaChatDraft: Codable {
     static func validQuestion(_ text: String) -> Bool { text.unicodeScalars.count <= 6_000 }
@@ -3550,9 +3678,23 @@ private enum AlphaChatFailure: Error {
 }
 
 private enum AlphaChatSSE {
-    struct Result {
+    struct Result: Decodable {
         let userMessage: AlphaChatMessage
         let aiMessages: [AlphaChatMessage]
+
+        enum CodingKeys: String, CodingKey {
+            case userMessage = "user_message"
+            case aiMessages = "ai_messages"
+        }
+    }
+
+    static func json(_ bytes: URLSession.AsyncBytes) async throws -> Result {
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < 8 * 1024 * 1024 else { throw AlphaChatFailure.malformedResponse }
+            data.append(byte)
+        }
+        return try JSONDecoder().decode(Result.self, from: data)
     }
 
     private struct Event: Decodable {

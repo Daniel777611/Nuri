@@ -1,0 +1,57 @@
+private func runChecks() throws {
+    func listing(_ value: String) -> String? { AlphaProductURL.listing(value)?.absoluteString }
+    let path = "https://www.amazon.com/dp/B000000001"
+    let expected = URL(string: path)!
+    let img = "https://m.media-amazon.com/images/I/qa.png"
+    for url in [
+        "http://www.amazon.com/dp/B000000001", "file:///tmp/private",
+        "https://user@amazon.com/dp/B000000001","https://www.amazon.com:443/dp/B000000001",
+        "https://amazon.com.evil.invalid/dp/B000000001","https://amazon.com/redirect?url=x",
+        "https://www.amazon.com/%2e%2e/dp/B000000001","https://www.amazon.com/dp/B00000%2f1",
+        "https://www.amazon.com/abc%5c/dp/B000000001","javascript:alert(1)",
+        "https://127.0.0.1/dp/B000000001","https://bookshop.org/p/books/test?ean=invalid",
+        "https://www.target.com/p/../-/A-1001"
+    ] { precondition(listing(url) == nil, url) }
+    precondition(listing(path+"?token=private#frag")==path)
+    let book="https://www.barnesandnoble.com/w/test/12345?ean=9781416947370"
+    precondition(listing(book+"&affiliate=xyz")==book)
+    precondition(AlphaProductURL.image(img, for:expected) != nil)
+    for value in [img+"?signature=1", img+"?apiKey=secret","http://m.media-amazon.com/img.png","https://m.media-amazon.com/logo.png","https://m.media-amazon.com.evil.invalid/a.png","https://cdn.shopify.com/s/files/1/0674/5433/7265/files/image.png"] {
+        precondition(AlphaProductURL.image(value, for:expected) == nil)
+    }
+    let decoder=JSONDecoder()
+    let rows=try decoder.decode([AlphaProductOffer].self,from: Data("""
+    [{"title":"Toy","retailer":"Shop","url":"\(path)","image_url":"\(img)","currency":"USD","price_amount":"19.99"},
+     {"title":"Toy","retailer":"Shop","url":"\(path)?id=2","currency":"USD","price_amount":19.99}, null, 77,
+     {"title":"Book","url":"\(book)","image_url":null,"currency":"XYZ","price_amount":"7.99"},
+     {"title":"Bad","url":"javascript:test","image_url":"\(img)","currency":"USD","price_amount":-1}]
+    """.utf8))
+    let offers=AlphaProductComparison(status:"ready", rows:rows)!.offers
+    precondition(offers.count==3 && rows[1].price=="USD 19.99")
+    precondition(offers[0].price=="USD 19.99" && offers[0].thumbnail?.absoluteString==img)
+    precondition(offers[1].destination != nil && offers[1].thumbnail==nil && offers[1].price==nil)
+    precondition(offers[2].destination==nil && offers[2].thumbnail==nil && offers[2].price==nil)
+    for s in ["no_results","unavailable"] { precondition(AlphaProductComparison(status:s, rows:rows)!.offers.isEmpty) }
+    for s in ["private","restricted","unknown"] { precondition(AlphaProductComparison(status:s, rows:rows)==nil) }
+    for history in [true,false] {
+        for web in [true,false] {
+            let privacy=AlphaProductPrivacy(allow_history_training:history,allow_external_content_research:web)
+            precondition(privacy.permitsResearch == (history && web))
+        }
+    }
+    let draft = AlphaChatDraft(text:"test",photos:[],locale:Locale(identifier:"en"))!
+    let encoded=try JSONEncoder().encode(draft)
+    let restored=try decoder.decode(AlphaChatDraft.self,from:encoded)
+    for allowed in [true,false] {
+        let bytes=try JSONEncoder().encode(AlphaChatSubmission(draft:restored,compare:allowed))
+        let dict=try JSONSerialization.jsonObject(with:bytes) as! [String:Any]
+        precondition(allowed ? dict["compare_products"] as? Bool == true : dict["compare_products"] == nil)
+        precondition(dict["client_message_id"] as? String == draft.clientMessageID)
+        if !allowed {
+            let raw=try JSONSerialization.jsonObject(with:encoded) as! NSDictionary
+            precondition(raw == (dict as NSDictionary))
+        }
+    }
+    print("PASS listing, image, offer, status, privacy, outbox and request encoding")
+}
+try runChecks()

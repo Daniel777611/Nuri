@@ -22,6 +22,7 @@
 		53B41FE2295E484998323986 /* AlphaAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = A39834E81FF142BBAAD85FAF /* AlphaAPI.swift */; };
 		430985E53BD442AB89866A09 /* AlphaSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52D2DE9FF77C4BA79457D144 /* AlphaSession.swift */; };
 		CA8ADADD137043F6A1D3DBEF /* AlphaChat.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D7E1E9F5B4048D099B2B298 /* AlphaChat.swift */; };
+		DAE17F0139174BAFB113ED33 /* AlphaChatProducts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 870898B16D024C4A8CE73F90 /* AlphaChatProducts.swift */; };
 		518F75B3A6F2473D8F3428C1 /* AlphaWelcome.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C27569CE575436B8EB95C75 /* AlphaWelcome.swift */; };
 		D1A8AB5FEF40496085BB7814 /* AlphaOnboarding.swift in Sources */ = {isa = PBXBuildFile; fileRef = B442B3B731EC4E5B9C9490F3 /* AlphaOnboarding.swift */; };
 		4B5C5E15BEDB4297A8371E8C /* AlphaCommunity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0DDFBEE1167640D1B694F1E4 /* AlphaCommunity.swift */; };
@@ -56,6 +57,7 @@
 		A39834E81FF142BBAAD85FAF /* AlphaAPI.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaAPI.swift; sourceTree = "<group>"; };
 		52D2DE9FF77C4BA79457D144 /* AlphaSession.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaSession.swift; sourceTree = "<group>"; };
 		2D7E1E9F5B4048D099B2B298 /* AlphaChat.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaChat.swift; sourceTree = "<group>"; };
+		870898B16D024C4A8CE73F90 /* AlphaChatProducts.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaChatProducts.swift; sourceTree = "<group>"; };
 		2C27569CE575436B8EB95C75 /* AlphaWelcome.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaWelcome.swift; sourceTree = "<group>"; };
 		B442B3B731EC4E5B9C9490F3 /* AlphaOnboarding.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaOnboarding.swift; sourceTree = "<group>"; };
 		0DDFBEE1167640D1B694F1E4 /* AlphaCommunity.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlphaCommunity.swift; sourceTree = "<group>"; };
@@ -104,6 +106,7 @@
 				A39834E81FF142BBAAD85FAF /* AlphaAPI.swift */,
 				52D2DE9FF77C4BA79457D144 /* AlphaSession.swift */,
 				2D7E1E9F5B4048D099B2B298 /* AlphaChat.swift */,
+				870898B16D024C4A8CE73F90 /* AlphaChatProducts.swift */,
 				2C27569CE575436B8EB95C75 /* AlphaWelcome.swift */,
 				B442B3B731EC4E5B9C9490F3 /* AlphaOnboarding.swift */,
 				0DDFBEE1167640D1B694F1E4 /* AlphaCommunity.swift */,
@@ -249,6 +252,7 @@
 				D1A8AB5FEF40496085BB7814 /* AlphaOnboarding.swift in Sources */,
 				518F75B3A6F2473D8F3428C1 /* AlphaWelcome.swift in Sources */,
 				CA8ADADD137043F6A1D3DBEF /* AlphaChat.swift in Sources */,
+				DAE17F0139174BAFB113ED33 /* AlphaChatProducts.swift in Sources */,
 				430985E53BD442AB89866A09 /* AlphaSession.swift in Sources */,
 				53B41FE2295E484998323986 /* AlphaAPI.swift in Sources */,
 			);
@@ -382,7 +386,7 @@
 				"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "Apple Distribution";
 				"CODE_SIGN_STYLE[sdk=iphoneos*]" = Manual;
 				"PROVISIONING_PROFILE_SPECIFIER[sdk=iphoneos*]" = "Nuri Beta Release 2026-11-05";
-				CURRENT_PROJECT_VERSION = 1163;
+				CURRENT_PROJECT_VERSION = 1164;
 				DEVELOPMENT_TEAM = 6PL6HQYU7P;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Alpha/Info.plist;
@@ -411,7 +415,7 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_ENTITLEMENTS = Alpha/Alpha.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1163;
+				CURRENT_PROJECT_VERSION = 1164;
 				DEVELOPMENT_TEAM = 6PL6HQYU7P;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Alpha/Info.plist;

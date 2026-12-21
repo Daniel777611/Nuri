@@ -139,12 +139,21 @@ struct AlphaAPI {
         _ = try checkedResponse(response, body: data)
     }
 
+    #if !NURI_PUBLIC
+    func productPrivacy(token: String) async throws -> AlphaProductPrivacy {
+        var request = try makeRequest("/privacy", method: "GET", token: token)
+        request.timeoutInterval = 2
+        return try await decode(request)
+    }
+    #endif
+
     func stream(
         _ path: String,
         token: String,
         body: some Encodable,
-        accepting: String
-    ) async throws -> URLSession.AsyncBytes {
+        accepting: String,
+        allowJSON: Bool = false
+    ) async throws -> (bytes: URLSession.AsyncBytes, isJSON: Bool) {
         var request = try makeRequest(path, method: "POST", token: token, accept: accepting)
         request.timeoutInterval = 120
         try encode(body, in: &request)
@@ -155,10 +164,11 @@ struct AlphaAPI {
             throw transportError(error)
         }
         let http = try checkedResponse(response)
+        if allowJSON && http.mimeType?.lowercased() == "application/json" { return (bytes, true) }
         guard http.mimeType?.caseInsensitiveCompare(accepting) == .orderedSame else {
             throw AlphaAPIError.unexpectedContentType
         }
-        return bytes
+        return (bytes, false)
     }
 
     #if !NURI_PUBLIC

@@ -1,0 +1,133 @@
+final class ProductFixture: URLProtocol {
+    static var scenario = "sse"
+    static func select(_ name: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        scenario = name
+        turn = nil
+        posts = 0
+    }
+    static var account: String { scenario == "second" ? "qa-B" : "qa-A" }
+    static let sessionID = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
+    static var posts = 0
+    static var turn: String?
+    static let lock = NSLock()
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        let url = request.url!
+        let s = Self.scenario
+        let status = ["links_only","unavailable","no_results"].contains(s) ? s : "ready"
+        let auth = request.value(forHTTPHeaderField: "Authorization")
+        let closed = ["off","second","historyOff","denied","failed","historyDisabled","noConsent"].contains(s) || (s == "retryOff" && Self.posts > 0)
+        func send(_ data: Data, _ type: String = "application/json", _ status: Int = 200) {
+            let http = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": type])!
+            client!.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+            client!.urlProtocol(self, didLoad: data)
+            client!.urlProtocolDidFinishLoading(self)
+        }
+        func json(_ object: Any) -> Data { try! JSONSerialization.data(withJSONObject: object) }
+        guard url.host == "offline.invalid" else {
+            precondition(!closed && auth == nil && request.value(forHTTPHeaderField: "Cookie") == nil)
+            precondition(url.absoluteString == "https://m.media-amazon.com/images/I/qa-block.png")
+            if s == "badImage" { send(Data(), "image/png", 404); return }
+            let picture = UIImage(systemName: "cube.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 76))!
+                .withTintColor(.systemOrange, renderingMode: .alwaysOriginal)
+            send(picture.pngData()!, "image/png")
+            return
+        }
+        precondition(auth == "Bearer " + Self.account)
+        if url.path == "/api/privacy" {
+            precondition(s != "denied" && s != "noConsent")
+            if s == "failed" { send(Data(), "application/json", 503); return }
+            send(json(["allow_history_training":s != "historyDisabled", "allow_external_content_research": !closed || s == "historyDisabled"]))
+            return
+        }
+        if url.path == "/api/chat/sessions" || url.path == "/api/chat/main/preview" {
+            send(json(["id":Self.sessionID,"session_id":Self.sessionID]))
+            return
+        }
+        let path = "/api/chat/sessions/\(Self.sessionID)/messages"
+        precondition(url.path == path || url.path == path + "/stream")
+        let a: [String:Any] = ["title":"彩色积木 32 块", "retailer":"Amazon", "url":"https://www.amazon.com/dp/B000000001?tag=qa",
+                              "image_url":"https://m.media-amazon.com/images/I/qa-block.png", "price_amount":"19.99","currency":"USD"]
+        let b: [String:Any] = ["title":"木质拼搭积木", "retailer":"Target", "url":"https://www.target.com/p/toy/-/A-10001", "image_url":NSNull()]
+        let c: [String:Any] = ["title":"无效链接测试", "retailer":"测试商家", "url":"https://www.amazon.com.evil.invalid/dp/B000000001", "image_url":"https://m.media-amazon.com/never.png"]
+        let offers = ["no_results","unavailable"].contains(status) ? [] : (status == "links_only" ? [b] : [a,a,b,c])
+        let transition: [String:Any] = ["kind":"product_comparison","status":status,"offers":offers]
+        var reply: [String:Any] = ["role":"ai","id":"bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb","transition":transition]
+        if status == "ready" { reply["text"] = "这几款可以参考。" }
+        if request.httpMethod == "GET" {
+            let history = ["history","historyOff","denied"].contains(s)
+            send(json(["messages":history ? [reply,reply] : []]))
+            return
+        }
+        var data = request.httpBody ?? Data()
+        if data.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let count = stream.read(&buf, maxLength: buf.count)
+                if count <= 0 { break }
+                data.append(contentsOf: buf.prefix(count))
+            }
+        }
+        let body = try! JSONSerialization.jsonObject(with: data) as! [String:Any]
+        let turn = body["client_message_id"] as! String
+        if let original = Self.turn { precondition(original == turn && ["fallback","retry","retryOff"].contains(s)) }
+        Self.turn = turn
+        Self.posts += 1
+        let shouldCompare = !closed && s != "photo"
+        precondition(shouldCompare ? (body["compare_products"] as? Bool == true) : body["compare_products"] == nil)
+        if Self.posts == 1 && ["retry","retryOff"].contains(s) {
+            send(Data(), "application/json", 503)
+            return
+        }
+        if s == "fallback" && Self.posts == 1 {
+            precondition(url.path.hasSuffix("/stream"))
+            send(Data(), "application/json", 405)
+            return
+        }
+        let user: [String:Any] = ["role":"user","id":"cccccccc-cccc-4ccc-cccc-cccccccccccc","text":body["text"]!,"client_message_id":turn]
+        if !shouldCompare || s == "other" {
+            reply.removeValue(forKey: "transition")
+            reply["text"] = s == "other" ? "普通回复" : "仅普通聊天"
+        }
+        var payload: [String:Any] = ["user_message":user,"ai_messages":[reply,reply]]
+        if s == "http" || s == "fallback" {
+            precondition((url.path == path) == (s == "fallback"))
+            send(json(payload))
+        } else {
+            payload["type"] = "done"
+            let done = "data: " + String(decoding: json(payload), as: UTF8.self) + "\r\n\r\n"
+            send(Data(("data: {\"type\":\"delta\",\"text\":\"生成中\"}\n\n" + done + done).utf8), "text/event-stream")
+        }
+    }
+}
+
+struct ProductFixtureRoot: View {
+    @State private var step = 0
+    private let cases = ["sse","history","second","off","historyDisabled","failed","noConsent","denied","historyOff","retry","retryOff","http","fallback","links_only","badImage","no_results","unavailable","photo","other"]
+    var body: some View {
+        AlphaChat(userID: ProductFixture.account, token: ProductFixture.account, onUnauthorized: {},
+                  aiAllowed: cases[step] != "denied", onBack: {})
+            .id(cases[step])
+            .environment(\.locale, Locale(identifier: "zh-CN"))
+            .overlay(alignment: .topTrailing) {
+                Button {
+                    let next = (step + 1) % cases.count
+                    ProductFixture.select(cases[next])
+                    step = next
+                } label: {
+                    Image(systemName: "chevron.right").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(cases[step])
+                .accessibilityIdentifier("qa.next")
+            }
+    }
+}
