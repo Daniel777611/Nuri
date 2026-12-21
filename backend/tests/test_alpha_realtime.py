@@ -114,10 +114,13 @@ def test_authenticated_create_and_owner_bound_hangup(monkeypatch, selection, exp
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("mode", ["off", "scoped", "cold"])
+@pytest.mark.parametrize("mode", [
+    "off", "scoped", "cold", "different_worker", "lost_read", "lost_write", "bad_receipt",
+    "other_call", "other_chat", "other_expiry", "expires_during_lookup", "single_upload",
+])
 def test_call_transcript_is_ordered_durable_owner_bound_and_retriable(monkeypatch, mode):
     monkeypatch.setattr(voice, "_call_rosters", voice.OrderedDict())
-    roster = "family:private-synthetic-marker"
+    roster = "family:" + "a" * 64
 
     async def context(*args, receipt, **kwargs):
         receipt["roster_context"] = roster
@@ -130,6 +133,37 @@ def test_call_transcript_is_ordered_durable_owner_bound_and_retriable(monkeypatc
     rows = {}
     selected = None
     upserts = []
+    receipts = []
+    reads = []
+
+    class ReceiptQuery:
+        def insert(self, row):
+            if mode == "lost_write":
+                raise RuntimeError("synthetic write outage")
+            receipts.append(dict(row))
+            return self
+
+        def select(self, columns):
+            assert columns == "roster_context"
+            self.filters = {}
+            return self
+
+        def eq(self, name, value):
+            self.filters[name] = value
+            return self
+
+        def limit(self, count):
+            assert count == 1
+            return self
+
+        def execute(self):
+            if not hasattr(self, "filters"):
+                return SimpleNamespace(data=[])
+            reads.append(self.filters)
+            if mode == "lost_read":
+                raise RuntimeError("synthetic read outage")
+            return SimpleNamespace(data=[{"roster_context": row["roster_context"]} for row in receipts
+                                         if all(row[key] == val for key, val in self.filters.items())])
 
     class Query:
         def select(self, columns):
@@ -158,6 +192,8 @@ def test_call_transcript_is_ordered_durable_owner_bound_and_retriable(monkeypatc
                                          if id in rows and rows[id]["session_id"] == selected])
 
     def table(name):
+        if name == "alpha_voice_receipts":
+            return ReceiptQuery()
         assert name == "chat_messages"
         return Query()
 
@@ -191,7 +227,20 @@ def test_call_transcript_is_ordered_durable_owner_bound_and_retriable(monkeypatc
             call = call_result.json()
             assert roster not in call_result.text
             assert len(call["transcript"]["proof"]) == 64
+            lookup = {"permit_digest": hashlib.sha256(call["transcript"]["proof"].encode()).hexdigest(),
+                      "session_id": session_id, "expires": call["transcript"]["expires"]}
+            assert receipts == ([] if mode in {"off", "lost_write"} else [{**lookup, "roster_context": roster}])
             if mode == "cold":
+                receipts.clear()
+            if mode == "bad_receipt":
+                receipts[0]["roster_context"] = "invalid"
+            if mode == "other_call":
+                receipts[0]["permit_digest"] = "b" * 64
+            if mode == "other_chat":
+                receipts[0]["session_id"] = other_session
+            if mode == "other_expiry":
+                receipts[0]["expires"] -= 1
+            if mode not in {"scoped", "off"}:
                 voice._call_rosters.clear()
             assert call["transcript"]["expires"] > time.time() + 900
             entries = [
@@ -204,7 +253,30 @@ def test_call_transcript_is_ordered_durable_owner_bound_and_retriable(monkeypatc
             assert (await client.post(_TRANSCRIPT, headers={"x-fake-account": "other"}, json=body)).status_code == 403
             assert (await client.post(_TRANSCRIPT, headers=account, json={**body, "session_id": other_session})).status_code == 403
             assert (await client.post(_TRANSCRIPT, headers=account, json={**body, "entries": [entries[0], entries[0]]})).status_code == 422
-            assert rows == {}
+            assert rows == {} and reads == []
+
+            if mode == "expires_during_lookup":
+                original = voice._shared_roster
+
+                async def delayed(*args):
+                    value = await original(*args)
+                    monkeypatch.setattr(voice, "time", SimpleNamespace(time=lambda: body["expires"] + 1))
+                    return value
+
+                monkeypatch.setattr(voice, "_shared_roster", delayed)
+                assert (await client.post(_TRANSCRIPT, headers=account, json=body)).status_code == 403
+                assert reads == [lookup] and not rows
+                return
+            if mode == "single_upload":
+                # iOS 1164 submits the entire conversation at hangup.
+                saved = await client.post(_TRANSCRIPT, headers=account, json=body)
+                assert saved.status_code == 200 and roster not in saved.text
+                assert reads == [lookup] and len(rows) == 2
+                assert all(roster in str(row) for row in rows.values())
+                receipts.clear()
+                assert (await client.post(_TRANSCRIPT, headers=account, json=body)).json() == saved.json()
+                assert len(upserts) == 1 and all(roster in str(row) for row in rows.values())
+                return
 
             # Simulate the earlier assistant transcription arriving first.
             partial = await client.post(_TRANSCRIPT, headers=account, json={**body, "entries": entries[:1]})
@@ -217,7 +289,8 @@ def test_call_transcript_is_ordered_durable_owner_bound_and_retriable(monkeypatc
             assert messages[0]["created_at"] < messages[1]["created_at"]
             assert messages[1] == partial.json()["messages"][0]
             assert all(msg["transition"] == {"kind": "realtime_voice"} for msg in messages)
-            assert all((roster in str(row)) == (mode == "scoped") for row in rows.values())
+            assert reads == ([] if mode == "scoped" else [lookup, lookup])
+            assert all((roster in str(row)) == (mode in {"scoped", "different_worker"}) for row in rows.values())
             voice._call_rosters.clear()
             assert (await client.post(_TRANSCRIPT, headers=account, json=body)).json()["messages"] == messages
             tampered = [{**entries[0], "text": "A different transcript"}, entries[1]]

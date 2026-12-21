@@ -10,6 +10,7 @@ from collections import OrderedDict, defaultdict, deque
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import time
@@ -607,9 +608,10 @@ async def _load_voice_style(sb) -> str:
 
 
 # Older Alpha clients round-trip only a fixed-format proof and expiration.
-# A cache miss (including a cold worker) must still allow durable saving, but
-# never grant model reuse by guessing from a potentially changed profile.
+# The local copy is a fast fallback; the receipt can also outlive the worker.
 _call_rosters: OrderedDict[bytes, tuple[int, str]] = OrderedDict()
+_ROSTER = re.compile(r"family:[0-9a-f]{64}")
+_RECEIPTS = "alpha_voice_receipts"
 
 
 def _call_roster(proof: str, expires: int, roster: str | None = None) -> str | None:
@@ -623,6 +625,34 @@ def _call_roster(proof: str, expires: int, roster: str | None = None) -> str | N
             _call_rosters.popitem(last=False)
     saved = _call_rosters.get(key)
     return saved[1] if saved and saved[0] == expires and expires >= now else None
+
+
+async def _shared_roster(sb, session_id: str, proof: str, expires: int, *, write: str | None = None) -> str | None:
+    """Use only the scope established when this signed call started, never today's roster."""
+    if sb is None or expires <= time.time():
+        return None
+    digest = hashlib.sha256(proof.encode()).hexdigest()
+
+    def access():
+        table = sb.table(_RECEIPTS)
+        if write is not None:
+            if _ROSTER.fullmatch(write):
+                # Insert-only: even a retry cannot replace an earlier scope.
+                table.insert({"permit_digest": digest, "session_id": session_id,
+                              "expires": expires, "roster_context": write}).execute()
+            return None
+        rows = (table.select("roster_context").eq("permit_digest", digest)
+                .eq("session_id", session_id).eq("expires", expires).limit(1).execute().data)
+        value = rows[0].get("roster_context") if rows and len(rows) == 1 else None
+        return value if isinstance(value, str) and _ROSTER.fullmatch(value) else None
+
+    try:
+        async with asyncio.timeout(0.8):
+            return await anyio.to_thread.run_sync(access, abandon_on_cancel=True)
+    except Exception as exc:
+        # The call and durable transcript must still work during a storage outage.
+        logging.getLogger(__name__).warning("voice_receipt_unavailable (%s)", type(exc).__name__)
+        return None
 
 
 async def _load_call_context(offer: _Offer, sb, uid: str, load_owned_session, receipt: dict) -> str:
@@ -731,8 +761,10 @@ async def _exchange(uid: str, offer: _Offer, sb, load_owned_session) -> dict:
         result["transcript"] = {"expires": expires, "proof": _sign(
             "nuri-realtime-transcript", uid, str(offer.session_id), call, str(expires),
         )}
-        if receipt.get("roster_context"):
-            _call_roster(result["transcript"]["proof"], expires, receipt["roster_context"])
+        if roster := receipt.get("roster_context"):
+            proof = result["transcript"]["proof"]
+            _call_roster(proof, expires, roster)
+            await _shared_roster(sb, str(offer.session_id), proof, expires, write=roster)
     return result
 
 
@@ -769,6 +801,10 @@ def build_router(require_user, *, load_owned_session=None) -> APIRouter:
             raise HTTPException(503, "Chat storage is unavailable")
         await load_owned_session(str(body.session_id), uid, sb)
         roster = _call_roster(body.proof, body.expires)
+        if roster is None:
+            roster = await _shared_roster(sb, str(body.session_id), body.proof, body.expires)
+        if body.expires <= time.time():
+            raise HTTPException(403, "Voice transcript does not belong to this chat")
         return JSONResponse({"messages": await alpha_voice_transcript.save(sb, body, roster=roster)}, headers=_HEADERS)
 
     @router.delete("/chat/realtime/call")
