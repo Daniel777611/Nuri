@@ -477,7 +477,12 @@ struct AlphaChat: View {
     private var pushComposerActions: some View {
         HStack(spacing: 0) {
             attachmentButton(iconSize: 20, enclosingCircle: false, measured: true)
-            Spacer(minLength: 0)
+            if let recording {
+                DictationWaveform(recorder: recording)
+                    .padding(.horizontal, 8)
+            } else {
+                Spacer(minLength: 0)
+            }
             if connecting || model.stopping || transcribeID != nil || recordingRequest != nil {
                 ProgressView().frame(width: 44, height: 44)
             } else if let pending = model.pending, !model.isSending, sendTask == nil {
@@ -1575,10 +1580,11 @@ struct AlphaChat: View {
                 Spacer()
                 Text(recordingRequest != nil ? t("Starting…", "正在启动…") : t("Transcribing…", "正在转写…"))
                     .font(.footnote).foregroundStyle(ChatStyle.secondary)
-            } else {
+            } else if let recording {
                 Text(String(format: "%d:%02d", recordingSeconds / 60, recordingSeconds % 60))
                     .font(.system(.body, design: .monospaced)).foregroundStyle(ChatStyle.ink)
-                Spacer()
+                    .lineLimit(1).minimumScaleFactor(0.65)
+                DictationWaveform(recorder: recording)
                 composerIcon("AlphaChatVoiceStop", size: 32, label: t("Stop recording", "停止录音")) {
                     endRecording(send: false)
                 }
@@ -1754,6 +1760,7 @@ struct AlphaChat: View {
                         AVFormatIDKey: Int(kAudioFormatMPEG4AAC), AVSampleRateKey: 24_000,
                         AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 48_000,
                     ])
+                    recorder.isMeteringEnabled = true
                     guard recorder.record(forDuration: 61) else { throw AlphaChatFailure.malformedResponse }
                     try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
                     recording = recorder
@@ -1912,6 +1919,62 @@ private struct PushReplyFeedbackForm: View {
                     .background(selected ? NuriTheme.accent.opacity(0.14) : .clear, in: Capsule())
                     .overlay(Capsule().stroke(selected ? NuriTheme.accent.opacity(0.5) : .clear, lineWidth: 1))
             }.buttonStyle(StableButtonStyle()).accessibilityAddTraits(selected ? .isSelected : [])
+        }
+    }
+}
+
+// Match the original voice bar. Keep only a short history of loudness, never audio.
+private struct DictationTrace {
+    static let interval: UInt64 = 70_000_000
+    static let height: CGFloat = 26
+    private(set) var heights = Array(repeating: CGFloat(3), count: 32)
+
+    mutating func append(decibels: Float) {
+        guard decibels.isFinite else { return }
+        let level = min(1, sqrt(5 * pow(10, Double(min(0, decibels)) / 20)))
+        heights.removeFirst()
+        heights.append(3 + (Self.height - 3) * CGFloat(level))
+    }
+
+    func bars(width: CGFloat) -> [CGRect] {
+        guard width > 0 else { return [] }
+        let barWidth = min(3, width / CGFloat(heights.count) * 0.68)
+        let step = (width - barWidth) / CGFloat(heights.count - 1)
+        return heights.enumerated().map { index, height in
+            CGRect(x: CGFloat(index) * step, y: (Self.height - height) / 2,
+                   width: barWidth, height: height)
+        }
+    }
+}
+
+private struct DictationWaveform: View {
+    let recorder: AVAudioRecorder
+    @State private var trace = DictationTrace()
+
+    var body: some View {
+        Canvas { context, size in
+            for bar in trace.bars(width: size.width) {
+                context.fill(Path(roundedRect: bar, cornerRadius: bar.width / 2),
+                             with: .color(ChatStyle.ink))
+            }
+        }
+        .frame(minWidth: 24, maxWidth: .infinity)
+        .frame(height: DictationTrace.height)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        // Only the meter redraws. SwiftUI cancels sampling when the recording UI leaves.
+        .task(id: ObjectIdentifier(recorder)) { @MainActor in
+            trace = DictationTrace()
+            while !Task.isCancelled {
+                if recorder.isRecording {
+                    recorder.updateMeters()
+                    trace.append(decibels: recorder.averagePower(forChannel: 0))
+                } else {
+                    trace = DictationTrace()
+                }
+                do { try await Task.sleep(nanoseconds: DictationTrace.interval) }
+                catch { return }
+            }
         }
     }
 }

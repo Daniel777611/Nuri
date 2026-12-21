@@ -1,0 +1,41 @@
+import Foundation
+import CoreGraphics
+
+// @TRACE@
+
+private func run() {
+    var trace = DictationTrace()
+    precondition(DictationTrace.interval == 70_000_000)
+    precondition(trace.heights == Array(repeating: 3, count: 32))
+    for invalid: Float in [.nan, .infinity, -.infinity] {
+        trace.append(decibels: invalid)
+        precondition(trace.heights.allSatisfy { $0 == 3 })
+    }
+    for reading: Float in [-160, -60, -40, -30, -20, 0, 3] {
+        trace.append(decibels: reading)
+    }
+    let values = Array(trace.heights.suffix(7))
+    precondition(values == values.sorted())
+    precondition(values[0] < 3.01 && values[5] == 26 && values[6] == 26)
+    precondition(abs(values[2] - 8.142956) < 0.001)
+    let peak = trace.heights
+    trace.append(decibels: -50)
+    precondition(trace.heights.dropLast() == peak.dropFirst())
+    let normal = trace.bars(width: 158)
+    precondition(normal.count == 32 && normal.allSatisfy { $0.width == 3 })
+    precondition(trace.bars(width: 0).isEmpty)
+    for width: CGFloat in [24, 47, 78, 92, 114, 154, 178, 250, 440] {
+        let bars = trace.bars(width: width)
+        precondition(bars.count == 32)
+        precondition(bars.allSatisfy { $0.width > 0 && $0.width <= 3 && $0.midY == 13 && (3...26).contains($0.height) })
+        precondition(zip(bars, bars.dropFirst()).allSatisfy { $0.maxX < $1.minX })
+        precondition(bars[0].minX == 0 && abs(bars[31].maxX - width) < 0.001)
+    }
+    for _ in 0..<32 { trace.append(decibels: -160) }
+    precondition(trace.heights.allSatisfy { $0 < 3.01 })
+    for _ in 0..<1000 { trace.append(decibels: -21) }
+    precondition(trace.heights.count == 32)
+    precondition(DictationTrace().heights.allSatisfy { $0 == 3 })
+    print("PASS sample interval, invalid input, silence, speech, clipping, scrolling, sizing and reset")
+}
+run()
