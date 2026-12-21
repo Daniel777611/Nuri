@@ -84,6 +84,7 @@ from backend.nuri_core import provenance as core_provenance
 from backend.nuri_core import reviewed_content
 from backend.nuri_core.turn_receipt import (
     OWNER_KEY as _GENERATION_OWNER_KEY, ai_message_id as _ai_message_id, roster_boundary as _roster_boundary,
+    summary_scope_matches as _summary_scope_matches,
 )
 from backend.nuri_core import state_store as core_state_store
 from backend.nuri_core import temporal as core_temporal
@@ -5980,10 +5981,22 @@ def _core_ports() -> CorePorts:
 async def _turn_state(turn, sid, load):
     """Use a summary only if it covers text after the last incompatible reply."""
     offset = getattr(turn, "summary_offset", 0)
-    if offset and turn.summary_cursor:
+    paged = getattr(turn, "summary_cursor", None)
+    if paged and (offset or not sid or sid != turn.session.get("id")):
         # The full prefix length is known only to the background reader.
         return "", 0
     summary, covered = await load(sid)
+    if summary and paged:
+        # A clean last page doesn't prove that an older, summarized turn
+        # belongs to the current family roster. Probe only this owned chat.
+        try:
+            sb = _require_chat_storage()
+        except HTTPException:
+            return "", 0
+        if not await _summary_scope_matches(
+            sb, turn.owner_uid, sid, turn.context_hints.get("children") or [],
+        ):
+            return "", 0
     return ("", covered) if offset and covered <= offset else (summary, covered)
 
 

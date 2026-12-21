@@ -27,7 +27,9 @@ class ChatStore:
         self.filters = {}
         return self
 
-    def select(self, columns):
+    def select(self, columns, *, count=None, head=False):
+        if columns == "id":
+            assert count == "exact" and head
         self.columns = columns
         return self
 
@@ -47,25 +49,25 @@ class ChatStore:
         self.n = n
         return self
 
-    def neq(self, key, value):
-        assert key == f"{voice._RECEIPT}->>roster_context"
-        assert value == family_plans.roster_stamp(UID, NOW)
-        return self
-
-    def is_(self, key, value):
-        assert key == f"{voice._RECEIPT}->>roster_context" and value == "null"
+    def or_(self, expression):
+        roster = f"{voice._RECEIPT}->>roster_context"
+        stamp = family_plans.roster_stamp(UID, NOW)
+        assert f'{roster}.neq."{stamp}"' in expression
+        assert f'and({roster}.is.null,transition->>kind.eq.realtime_voice)' in expression
+        assert f'and({roster}.is.null,role.eq.ai,{voice._RECEIPT}->>plan_context.neq."{stamp}")' in expression
+        self.filters["or"] = expression
         return self
 
     def execute(self):
         assert self.filters["session_id"] == SESSION
         if self.columns == "id":
-            assert self.n == 1
+            assert self.n == 1 and "or" in self.filters
             self.checks += 1
-            if self.filters.get("transition->>kind") == "realtime_voice":
-                return SimpleNamespace(data=[{"id": "early"}] if self.mismatch == "legacy" else [])
+            if self.mismatch == "legacy":
+                return SimpleNamespace(data=[], count=1)
             if self.mismatch == "error":
                 raise RuntimeError("offline")
-            return SimpleNamespace(data=[] if self.mismatch == "legacy" else self.mismatch)
+            return SimpleNamespace(data=[], count=len(self.mismatch) if self.mismatch is not None else None)
         assert self.n == 17
         assert "transition" not in self.columns.split(",")
         assert "roster_context:" in self.columns and "plan_context:" in self.columns
@@ -121,7 +123,7 @@ def test_long_session_probes_only_for_an_older_change_or_withholds_summary(monke
              "roster_context": family_plans.roster_stamp(UID, NOW)} for i in range(20)]
     store = ChatStore(rows, older)
     out = context(monkeypatch, store)
-    assert store.checks == (2 if older == [] or older == "legacy" else 1)
+    assert store.checks == 1
     assert len(out["recent_chat"]) == 16 and out["recent_chat"][0]["text"] == "note 4"
     assert out["chat_summary"] == ("SUMMARY_MARKER" if older == [] else "")
 

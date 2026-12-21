@@ -32,7 +32,7 @@ def _private_text(value: object, children: list[dict], limit: int) -> str:
     return " ".join(plain.split())[:limit].strip()
 
 
-_RECEIPT = f"transition->{turn_receipt.OWNER_KEY}->metadata"
+_RECEIPT = turn_receipt.RECEIPT_PATH
 
 
 async def _recent_text(sb, session_id: str) -> list[dict]:
@@ -158,30 +158,8 @@ async def _compatible_summary(sb, uid, session_id, children, truncated):
     if not session_id or len(children) > 1:
         return ""
     summary, _ = await state_store.load(session_id)
-    if summary and truncated:
-        # An incompatible reply may have fallen outside the voice window.
-        # Check for its existence without reading older conversation text.
-        current = family_plans.roster_stamp(uid, children)
-        try:
-            result = await anyio.to_thread.run_sync(
-                lambda: sb.table("chat_messages").select("id")
-                .eq("session_id", session_id)
-                .neq(f"{_RECEIPT}->>roster_context", current).limit(1).execute(),
-                abandon_on_cancel=True,
-            )
-            if result.data != []:
-                return ""
-            # Parent-only and pre-receipt calls have no assistant marker.
-            missing = await anyio.to_thread.run_sync(
-                lambda: sb.table("chat_messages").select("id").eq("session_id", session_id)
-                .eq("transition->>kind", "realtime_voice")
-                .is_(f"{_RECEIPT}->>roster_context", "null").limit(1).execute(),
-                abandon_on_cancel=True,
-            )
-            if missing.data != []:
-                return ""
-        except Exception:
-            return ""
+    if summary and truncated and not await turn_receipt.summary_scope_matches(sb, uid, session_id, children):
+        return ""
     return summary
 
 
