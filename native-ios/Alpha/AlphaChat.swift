@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import CoreText
+import CryptoKit
 import Foundation
 import ImageIO
 import PhotosUI
@@ -626,9 +627,14 @@ struct AlphaChat: View {
                         .disabled(model.loadingOlder)
                         .frame(minHeight: 44)
                     }
-                    ForEach(model.messages) { message in
-                        chatMessage(message).id(message.id)
-                            .disabled(model.sessionID == nil)
+                    ForEach(model.rows) { row in
+                        switch row {
+                        case .message(let message):
+                            chatMessage(message).id(message.id)
+                                .disabled(model.sessionID == nil)
+                        case .retry(let turn):
+                            if aiAllowed { retryBubble(turn) }
+                        }
                     }
                     if push != nil, let pending = model.pending, aiAllowed {
                         branchPending(pending)
@@ -637,10 +643,12 @@ struct AlphaChat: View {
                             let photos = pending.photos
                             if !photos.isEmpty { photoTiles(photos.map(Optional.some)) }
                             if !pending.text.isEmpty { messageText(pending.text, rich: false) }
+#if NURI_PUBLIC
                             if !model.isSending {
                                 Button(t("Retry this message", "重试这条消息")) { deliver() }
                                     .font(.footnote.weight(.medium))
                             }
+#endif
                         }
                         if model.isSending {
                             if model.partial.isEmpty {
@@ -688,6 +696,9 @@ struct AlphaChat: View {
             }
             .task(id: visibleRemoteTurn) { [turn = visibleRemoteTurn] in
                 if let turn { await model.followRemoteTurn(turn) }
+            }
+            .task(id: aiAllowed ? model.recoveryKey : nil) {
+                if aiAllowed, let key = model.recoveryKey { await model.recoverAnswer(key) }
             }
             .refreshable { await model.refresh() }
             .onChange(of: [model.sessionID, model.latestID]) { _ in
@@ -863,6 +874,28 @@ struct AlphaChat: View {
             ProgressView()
             Text(t("Preparing a reply…", "正在整理回复…", "正在整理回覆…"))
                 .font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing)
+        }
+    }
+
+    private func retryBubble(_ turn: AlphaRetryTurn) -> some View {
+        bubble(user: true) {
+            let photos = turn.draft.photos
+            if !photos.isEmpty { photoTiles(photos.map(Optional.some)) }
+            if !turn.draft.text.isEmpty { messageText(turn.draft.text, rich: false) }
+            HStack(spacing: 18) {
+                Button(t("Retry this message", "重试这条消息", "重試這則訊息")) {
+                    guard sendTask == nil, !composerBlocked, !voiceBusy, model.retry(turn.id) else { return }
+                    stopReading()
+                    deliver()
+                }
+                .accessibilityIdentifier("chat-retry")
+                Button(t("Dismiss retry", "取消重试", "取消重試")) { model.dismissRetry(turn) }
+                    .foregroundStyle(ChatStyle.secondary)
+                    .accessibilityIdentifier("chat-dismiss-retry")
+            }
+            .font(.footnote.weight(.medium))
+            .buttonStyle(.plain)
+            .disabled(composerBlocked || voiceBusy || selectingAttachments || sendTask != nil)
         }
     }
 
@@ -1653,7 +1686,7 @@ struct AlphaChat: View {
     }
 
     private func startNewMessage(_ input: String) {
-        guard !composerBlocked else { return }
+        guard !composerBlocked, sendTask == nil else { return }
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !attachments.isEmpty else { return }
         if push != nil && !AlphaChatDraft.validQuestion(text) {
@@ -2720,6 +2753,108 @@ private final class AlphaChatModel: ObservableObject {
     @Published private(set) var loadingOlder = false
     @Published private(set) var error: String?
     @Published private(set) var pending: AlphaChatDraft?
+    @Published private(set) var retries: [AlphaRetryTurn] = []
+    private var activeTurn: AlphaRetryTurn?
+    private var independentTurns: Bool {
+#if NURI_PUBLIC
+        false
+#else
+        pushID == nil
+#endif
+    }
+
+    private func reconcileReplies() {
+        guard let sessionID, !retries.isEmpty else { return }
+        let store = AlphaRetryStore(user: userID, session: sessionID)
+        let answered = retries.filter { $0.answered(in: messages) }
+        guard !answered.isEmpty else { return }
+        for turn in answered { try? store.remove(turn) }
+        let ids = Set(answered.map(\.id))
+        retries.removeAll { ids.contains($0.id) }
+    }
+
+    // One read-only reconciliation after a lost receipt. Never resubmit
+    // automatically or replace a conversation that changed during this read.
+    var recoveryKey: String? {
+        pending == nil && !isSending ? retries.last?.id : nil
+    }
+
+    func recoverAnswer(_ key: String) async {
+        guard let sessionID, key == recoveryKey else { return }
+        let revision = messageRevision
+        do {
+            try await Task.sleep(nanoseconds: 1_200_000_000)
+            try Task.checkCancellation()
+            guard recoveryKey == key, revision == messageRevision else { return }
+            let page = try await AlphaChatPage.recent(sessionID: sessionID, token: token)
+            try Task.checkCancellation()
+            guard recoveryKey == key, revision == messageRevision, self.sessionID == sessionID else { return }
+            let completed = retries.filter { $0.answered(in: page.messages) }
+            guard !completed.isEmpty else { return }
+            merge(page.messages.filter { row in completed.contains { $0.matches(row) } })
+            reconcileReplies()
+            if retries.isEmpty { error = nil }
+        } catch { /* Keep the original question and its manual retry. */ }
+    }
+
+    func retry(_ id: String) -> Bool {
+        guard independentTurns, sessionID != nil, pending == nil, !isSending, !stopping,
+              let index = retries.firstIndex(where: { $0.id == id }) else { return false }
+        let turn = retries.remove(at: index)
+        activeTurn = turn
+        pending = turn.draft
+        return true
+    }
+
+    func dismissRetry(_ turn: AlphaRetryTurn) {
+        guard independentTurns, let sessionID, pending == nil, !isSending else { return }
+        do {
+            try AlphaRetryStore(user: userID, session: sessionID).remove(turn)
+            retries.removeAll { $0.id == turn.id }
+            if retries.isEmpty { error = nil }
+        } catch {
+            handle(error, fallback: "Could not remove the local retry.")
+        }
+    }
+
+    // Preserve the original order when a new turn succeeds before a retry.
+    enum Row: Identifiable {
+        case message(AlphaChatMessage)
+        case retry(AlphaRetryTurn)
+        var id: String {
+            switch self {
+            case .message(let row): return row.id
+            case .retry(let turn): return "retry-" + turn.id
+            }
+        }
+    }
+
+    var rows: [Row] {
+        guard !retries.isEmpty || activeTurn != nil else { return messages.map(Row.message) }
+        var result = [Row]()
+        var anchored = [String: [AlphaRetryTurn]]()
+        var replacements = [String: AlphaRetryTurn]()
+        let knownIDs = Set(messages.map(\.id))
+        for turn in retries {
+            if let user = messages.first(where: { $0.role == "user" && turn.matches($0) }) {
+                replacements[user.id] = turn
+            } else if let anchor = turn.afterID, knownIDs.contains(anchor) {
+                anchored[anchor, default: []].append(turn)
+            } else {
+                result.append(.retry(turn))
+            }
+        }
+        for message in messages {
+            if let turn = replacements[message.id] {
+                result.append(.retry(turn))
+            } else if message.role != "user" || activeTurn?.matches(message) != true {
+                result.append(.message(message))
+            }
+            if let turns = anchored[message.id] { result.append(contentsOf: turns.map(Row.retry)) }
+        }
+        return result
+    }
+
     @Published private(set) var partial = ""
     @Published private(set) var isSending = false
     @Published private(set) var savingRatings: Set<String> = []
@@ -2874,7 +3009,9 @@ private final class AlphaChatModel: ObservableObject {
 
     private func openMain(sessionID id: String, warm: AlphaMainChatCache.Ticket?, revision: Int?) async throws -> Bool {
         guard UUID(uuidString: id) != nil else { throw AlphaAPIError.invalidRequest }
-        async let draft = AlphaChatOutbox.restore(sessionID: id)
+        let recover = independentTurns
+        let store = AlphaRetryStore(user: userID, session: id)
+        async let restored: [AlphaRetryTurn] = recover ? await store.restore() : []
         let page: AlphaChatPage
         if let cached = warm?.page {
             page = cached
@@ -2892,12 +3029,20 @@ private final class AlphaChatModel: ObservableObject {
         try Task.checkCancellation()
         // Preserve the server's repair path for an interrupted first greeting.
         if warm != nil && page.needsGreeting { return false }
-        let restored = try await draft
+        let saved = await restored
+        if !recover { pending = try await AlphaChatOutbox.restore(sessionID: id) }
         try Task.checkCancellation()
-        pending = restored
+        retries = saved.map { turn in
+            // The legacy slot has no anchor. Put it after the last visible
+            // message, unless the corresponding user row is already present.
+            var anchored = turn
+            if anchored.legacy == true { anchored.afterID = page.messages.last?.id }
+            return anchored
+        }
         messages = page.messages
         olderCursor = page.nextCursor
         sessionID = id
+        reconcileReplies()
         if let revision, cache?.revision == revision, warm?.page == nil, warm?.request == nil {
             cache?.remember(page, sessionID: id, token: token)
         }
@@ -2958,6 +3103,7 @@ private final class AlphaChatModel: ObservableObject {
                 messages = page.messages
                 olderCursor = page.nextCursor
             }
+            reconcileReplies()
         } catch {
             handle(error, fallback: "Could not refresh the conversation.")
         }
@@ -2974,6 +3120,7 @@ private final class AlphaChatModel: ObservableObject {
             let existing = Set(messages.map(\.id))
             messages = page.messages.filter { !existing.contains($0.id) } + messages
             olderCursor = page.nextCursor
+            reconcileReplies()
         } catch {
             handle(error, fallback: "Could not load earlier messages.")
         }
@@ -2983,7 +3130,13 @@ private final class AlphaChatModel: ObservableObject {
         guard let sessionID, pending == nil else { return false }
         guard let draft = AlphaChatDraft(text: text, photos: photos, locale: locale) else { return false }
         do {
-            try AlphaChatOutbox.save(draft, sessionID: sessionID)
+            if independentTurns {
+                let turn = AlphaRetryTurn(draft, session: sessionID, afterID: messages.last?.id)
+                try AlphaRetryStore(user: userID, session: sessionID).save(turn)
+                activeTurn = turn
+            } else {
+                try AlphaChatOutbox.save(draft, sessionID: sessionID)
+            }
             pending = draft
             return true
         } catch {
@@ -3111,8 +3264,21 @@ private final class AlphaChatModel: ObservableObject {
 #endif
 
     func deliver(aiAllowed: Bool) async {
-        guard aiAllowed else { return }
         guard let sessionID, var pending, !isSending, !stopping else { return }
+        defer {
+            // All exits, including privacy revocation, Stop and navigation.
+            if let turn = activeTurn {
+                activeTurn = nil
+                self.pending = nil
+                if !turn.answered(in: messages) {
+                    retries.append(turn)
+                    retries.sort { $0.created < $1.created }
+                } else {
+                    try? AlphaRetryStore(user: userID, session: sessionID).remove(turn)
+                }
+            }
+        }
+        guard aiAllowed, !Task.isCancelled else { return }
 #if !NURI_PUBLIC
         if pushID != nil {
             generation = UUID().uuidString.lowercased()
@@ -3157,7 +3323,7 @@ private final class AlphaChatModel: ObservableObject {
                 if stream.isJSON {
                     result = try await AlphaChatSSE.json(stream.bytes)
                 } else {
-                    result = try await AlphaChatSSE.read(stream.bytes) { [weak self] delta in
+                    result = try await AlphaChatSSE.read(stream.bytes, finishOnDone: independentTurns) { [weak self] delta in
                         if !Task.isCancelled { self?.receive(delta) }
                     }
                 }
@@ -3166,13 +3332,26 @@ private final class AlphaChatModel: ObservableObject {
                 // Reuse the turn ID and check permission again before plain HTTP.
                 result = try await api.send(path, token: token, timeout: 120, body: try await submission())
             }
-            try Task.checkCancellation()
+            if let turn = activeTurn {
+                guard turn.accepts(user: result.userMessage, replies: result.aiMessages)
+                    else { throw AlphaChatFailure.malformedResponse }
+                activeTurn = nil
+                try? AlphaRetryStore(user: userID, session: sessionID).remove(turn)
+            } else {
+                try Task.checkCancellation()
+            }
             messages.removeAll { $0.transition?.kind == "memory_context" }
             merge([result.userMessage] + result.aiMessages)
-            try AlphaChatOutbox.remove(sessionID: sessionID)
+            if !independentTurns { try AlphaChatOutbox.remove(sessionID: sessionID) }
             self.pending = nil
         } catch {
-            if !stopping { handle(error, fallback: "Could not confirm the reply. Retry this message to continue the same turn.") }
+            if !stopping {
+                let fallback = independentTurns
+                    ? AlphaLanguage.text("暂时没收到回复。你可以重试，也可以发送新消息。",
+                                         "No reply received. Retry or send a new message.")
+                    : "Could not confirm the reply. Retry this message to continue the same turn."
+                handle(error, fallback: fallback)
+            }
         }
     }
 
@@ -3461,6 +3640,11 @@ private struct AlphaChatMessage: Decodable, Identifiable {
     var generation_id: String?
     var state: String?
 
+    var isDeliveredAnswer: Bool {
+        role == "ai" && (state == nil || state == "complete") &&
+            (text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false || transition != nil || hasPhotos)
+    }
+
     var isSupportedBranch: Bool {
 #if NURI_PUBLIC
         return false
@@ -3651,7 +3835,7 @@ private enum AlphaChatOutbox {
         }
     }
 
-    private static func protectedFile(sessionID: String) throws -> URL {
+    static func protectedFile(sessionID: String) throws -> URL {
         guard let id = UUID(uuidString: sessionID) else { throw AlphaChatFailure.outboxUnavailable }
         var directory = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
             appropriateFor: nil, create: true).appendingPathComponent("nuri-chat-outbox", isDirectory: true)
@@ -3669,6 +3853,102 @@ private enum AlphaChatOutbox {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: "\(AlphaPush.bundleID).chat-outbox",
          kSecAttrAccount as String: sessionID]
+    }
+}
+
+// An interrupted main turn is a retry option, never an active send. Keep the
+// original payload and idempotency key even when a later question succeeds.
+private struct AlphaRetryTurn: Codable, Identifiable {
+    let draft: AlphaChatDraft
+    var afterID: String?
+    var legacy: Bool?
+    let created: Date
+    let userMessageID: String
+    let replyID: String
+    var id: String { draft.clientMessageID }
+
+    init(_ draft: AlphaChatDraft, session: String, afterID: String?) {
+        self.draft = draft
+        self.afterID = afterID
+        created = Date()
+        let user = Self.urlID("nuri:user-message:\(session.lowercased()):\(draft.clientMessageID)")
+        userMessageID = user
+        replyID = Self.urlID("nuri:ai-reply:\(session.lowercased()):\(user)")
+    }
+
+    // Main history can omit client_message_id. Match the backend UUIDv5
+    // identifiers, never a similar question or the next unrelated answer.
+    private static func urlID(_ value: String) -> String {
+        var namespace = UUID(uuidString: "6ba7b811-9dad-11d1-80b4-00c04fd430c8")!.uuid
+        var input = withUnsafeBytes(of: &namespace) { Data($0) }
+        input.append(contentsOf: value.utf8)
+        var b = Array(Insecure.SHA1.hash(data: input).prefix(16))
+        b[6] = (b[6] & 0x0f) | 0x50
+        b[8] = (b[8] & 0x3f) | 0x80
+        return UUID(uuid: (b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                           b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15])).uuidString.lowercased()
+    }
+
+    func matches(_ message: AlphaChatMessage) -> Bool {
+        if let clientID = message.client_message_id { return clientID == id }
+        return message.id.lowercased() == (message.role == "ai" ? replyID : userMessageID)
+    }
+
+    func accepts(user: AlphaChatMessage, replies: [AlphaChatMessage]) -> Bool {
+        let rows = [user] + replies
+        return user.role == "user" && replies.contains(where: \.isDeliveredAnswer)
+            && rows.allSatisfy { $0.client_message_id == nil || $0.client_message_id == id }
+    }
+
+    func answered(in rows: [AlphaChatMessage]) -> Bool {
+        rows.contains { $0.isDeliveredAnswer && matches($0) }
+    }
+}
+
+private struct AlphaRetryStore {
+    let user: String
+    let session: String
+
+    private func key(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func folder() throws -> URL {
+        guard !user.isEmpty, UUID(uuidString: session) != nil else { throw AlphaChatFailure.outboxUnavailable }
+        let root = try AlphaChatOutbox.protectedFile(sessionID: session).deletingLastPathComponent()
+        let directory = root.appendingPathComponent(key(user + "/" + session.lowercased()), isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                               attributes: [.protectionKey: FileProtectionType.complete])
+        return directory
+    }
+
+    func save(_ turn: AlphaRetryTurn) throws {
+        let url = try folder().appendingPathComponent(key(turn.id) + ".json")
+        try JSONEncoder().encode(turn).write(to: url, options: [.atomic, .completeFileProtection])
+    }
+
+    func remove(_ turn: AlphaRetryTurn) throws {
+        let url = try folder().appendingPathComponent(key(turn.id) + ".json")
+        if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+    }
+
+    func restore() async -> [AlphaRetryTurn] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder(), includingPropertiesForKeys: nil)) ?? []
+        var turns = files.compactMap { url -> AlphaRetryTurn? in
+            guard url.pathExtension == "json",
+                  let turn = try? JSONDecoder().decode(AlphaRetryTurn.self, from: Data(contentsOf: url)),
+                  key(turn.id) + ".json" == url.lastPathComponent else { return nil }
+            return turn
+        }
+        // Migrate the single-slot outbox only for an authenticated main
+        // session. Never delete its only copy if protected storage is locked.
+        if !Task.isCancelled, let old = try? AlphaChatOutbox.read(sessionID: session) {
+            var turn = AlphaRetryTurn(old, session: session, afterID: nil)
+            turn.legacy = true
+            if !turns.contains(where: { $0.id == turn.id }) { turns.append(turn) }
+            if (try? save(turn)) != nil { try? AlphaChatOutbox.remove(sessionID: session) }
+        }
+        return turns.sorted { $0.created < $1.created }
     }
 }
 
@@ -3711,7 +3991,7 @@ private enum AlphaChatSSE {
         }
     }
 
-    static func read(_ bytes: URLSession.AsyncBytes, onDelta: @escaping @MainActor (String) -> Void) async throws -> Result {
+    static func read(_ bytes: URLSession.AsyncBytes, finishOnDone: Bool, onDelta: @escaping @MainActor (String) -> Void) async throws -> Result {
         var line = Data()
         var fields: [String] = []
         var result: Result?
@@ -3722,9 +4002,12 @@ private enum AlphaChatSSE {
             }
             if line.last == 13 { line.removeLast() }
             if line.isEmpty {
-                // Drain the connection through EOF as Alpha does. The server
-                // runs usage and memory work after writing the completed turn.
-                if let completed = try await read(fields, onDelta: onDelta) { result = completed }
+                // The main endpoint persists the answer before done. A slow
+                // or broken transport teardown cannot undo its receipt.
+                if let completed = try await read(fields, onDelta: onDelta) {
+                    if finishOnDone { return completed }
+                    result = completed
+                }
                 fields.removeAll(keepingCapacity: true)
             } else {
                 append(line, to: &fields)
