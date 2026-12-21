@@ -62,6 +62,7 @@ struct AlphaChat: View {
         nonmutating set { composerText.text = newValue }
     }
     @State private var sendTask: Task<Void, Never>?
+    @State private var sendOwner: UUID?
     @State private var selectedPhotoMessage: AlphaChatMessage?
     @State private var historyScroll: String?
     @State private var showLoadingIndicator = false
@@ -696,6 +697,11 @@ struct AlphaChat: View {
             }
             .task(id: visibleRemoteTurn) { [turn = visibleRemoteTurn] in
                 if let turn { await model.followRemoteTurn(turn) }
+            }
+            .task(id: model.deliveryID) { [attempt = model.deliveryID] in
+                if let attempt, await model.stalled(attempt), !Task.isCancelled, model.deliveryID == attempt {
+                    interruptReply(timedOut: true)
+                }
             }
             .task(id: aiAllowed ? model.recoveryKey : nil) {
                 if aiAllowed, let key = model.recoveryKey { await model.recoverAnswer(key) }
@@ -1411,7 +1417,7 @@ struct AlphaChat: View {
     @ViewBuilder
     private func sendButton(visible: Bool) -> some View {
         if model.isSending {
-            buttonIcon("stop.circle", label: t("Stop reply", "停止回复", "停止回覆")) { sendTask?.cancel() }
+            buttonIcon("stop.circle", label: t("Stop reply", "停止回复", "停止回覆")) { interruptReply() }
         } else if visible {
             composerIcon("AlphaChatComposerSend", size: 20, label: t("Send", "发送", "傳送")) {
                 closeExpandedEditor()
@@ -1653,12 +1659,15 @@ struct AlphaChat: View {
     }
 
     private var editorBlocked: Bool {
-        !aiAllowed || connecting || model.pending != nil || attachmentWork != nil || presentingLiveVoice
+        !aiAllowed || connecting || (model.pending != nil && model.deliveryID == nil)
+            || attachmentWork != nil || presentingLiveVoice
             || (push != nil && (voiceBusy || model.stopping || (push?.reader == nil && model.sessionID == nil)))
     }
 
     private var composerBlocked: Bool {
-        editorBlocked || (push == nil && model.sessionID == nil)
+        // Drafting a follow-up is independent of the in-flight request.
+        // Only one submission or voice operation may own the session.
+        editorBlocked || model.pending != nil || (push == nil && model.sessionID == nil)
     }
 
     private var canSend: Bool {
@@ -1724,9 +1733,24 @@ struct AlphaChat: View {
 
     private func deliver() {
         guard aiAllowed, !model.isSending, sendTask == nil else { return }
+        let owner = UUID()
+        sendOwner = owner
         sendTask = Task {
-            defer { sendTask = nil }
+            defer {
+                if sendOwner == owner {
+                    sendOwner = nil
+                    sendTask = nil
+                }
+            }
             await model.deliver(aiAllowed: aiAllowed)
+        }
+    }
+
+    private func interruptReply(timedOut: Bool = false) {
+        sendTask?.cancel()
+        if model.interruptMain(timedOut: timedOut) {
+            sendOwner = nil
+            sendTask = nil
         }
     }
 
@@ -2755,6 +2779,31 @@ private final class AlphaChatModel: ObservableObject {
     @Published private(set) var pending: AlphaChatDraft?
     @Published private(set) var retries: [AlphaRetryTurn] = []
     private var activeTurn: AlphaRetryTurn?
+    @Published private(set) var deliveryID: UUID?
+    private var replyDeadline: AlphaReplyDeadline?
+
+    // Transport keepalives and SSE comments do not count as an answer.
+    func stalled(_ attempt: UUID) async -> Bool {
+        while deliveryID == attempt, let deadline = replyDeadline, !Task.isCancelled {
+            let remaining = deadline.expires - ProcessInfo.processInfo.systemUptime
+            if remaining <= 0 { return true }
+            do { try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000)) }
+            catch { return false }
+        }
+        return false
+    }
+
+    @discardableResult
+    func interruptMain(timedOut: Bool) -> Bool {
+        guard let attempt = deliveryID, activeTurn != nil, let sessionID else { return false }
+        finishDelivery(attempt, sessionID: sessionID)
+        if timedOut {
+            error = AlphaLanguage.text("等待回复超时。可以继续发送，也可以重试上一条。",
+                                       "The reply timed out. Send another message or retry.")
+        }
+        return true
+    }
+
     private var independentTurns: Bool {
 #if NURI_PUBLIC
         false
@@ -3204,6 +3253,9 @@ private final class AlphaChatModel: ObservableObject {
     // a Markdown parse and scroll are not performed once per network event.
     private func receive(_ delta: String) {
         guard !delta.isEmpty, !stopping else { return }
+        if deliveryID != nil, !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            replyDeadline?.progress(at: ProcessInfo.processInfo.systemUptime)
+        }
         if pushID != nil || partial.isEmpty {
             partial += delta
             return
@@ -3265,19 +3317,10 @@ private final class AlphaChatModel: ObservableObject {
 
     func deliver(aiAllowed: Bool) async {
         guard let sessionID, var pending, !isSending, !stopping else { return }
-        defer {
-            // All exits, including privacy revocation, Stop and navigation.
-            if let turn = activeTurn {
-                activeTurn = nil
-                self.pending = nil
-                if !turn.answered(in: messages) {
-                    retries.append(turn)
-                    retries.sort { $0.created < $1.created }
-                } else {
-                    try? AlphaRetryStore(user: userID, session: sessionID).remove(turn)
-                }
-            }
-        }
+        let attempt = independentTurns ? UUID() : nil
+        deliveryID = attempt
+        if attempt != nil { replyDeadline = AlphaReplyDeadline(start: ProcessInfo.processInfo.systemUptime) }
+        defer { finishDelivery(attempt, sessionID: sessionID) }
         guard aiAllowed, !Task.isCancelled else { return }
 #if !NURI_PUBLIC
         if pushID != nil {
@@ -3288,15 +3331,7 @@ private final class AlphaChatModel: ObservableObject {
         isSending = true
         partial = ""
         error = nil
-        defer {
-            if pushContent != nil { AlphaMainChatCache.branchRevision &+= 1 }
-            flushTask?.cancel()
-            flushTask = nil
-            bufferedText = ""
-            isSending = false
-            generation = nil
-            partial = ""
-        }
+        defer { if pushContent != nil { AlphaMainChatCache.branchRevision &+= 1 } }
         do {
             let path = try messagePath(sessionID: sessionID)
 #if NURI_PUBLIC
@@ -3314,6 +3349,7 @@ private final class AlphaChatModel: ObservableObject {
                 }
 #endif
                 try Task.checkCancellation()
+                guard deliveryID == attempt else { throw CancellationError() }
                 return AlphaChatSubmission(draft: pending, compare: compare)
             }
             let result: AlphaChatSSE.Result
@@ -3324,7 +3360,7 @@ private final class AlphaChatModel: ObservableObject {
                     result = try await AlphaChatSSE.json(stream.bytes)
                 } else {
                     result = try await AlphaChatSSE.read(stream.bytes, finishOnDone: independentTurns) { [weak self] delta in
-                        if !Task.isCancelled { self?.receive(delta) }
+                        if let self, !Task.isCancelled, self.deliveryID == attempt { self.receive(delta) }
                     }
                 }
             } catch AlphaAPIError.http(let status, _) where plainMain && [405, 406, 415, 501].contains(status) {
@@ -3332,6 +3368,7 @@ private final class AlphaChatModel: ObservableObject {
                 // Reuse the turn ID and check permission again before plain HTTP.
                 result = try await api.send(path, token: token, timeout: 120, body: try await submission())
             }
+            guard deliveryID == attempt else { return }
             if let turn = activeTurn {
                 guard turn.accepts(user: result.userMessage, replies: result.aiMessages)
                     else { throw AlphaChatFailure.malformedResponse }
@@ -3345,13 +3382,36 @@ private final class AlphaChatModel: ObservableObject {
             if !independentTurns { try AlphaChatOutbox.remove(sessionID: sessionID) }
             self.pending = nil
         } catch {
-            if !stopping {
+            if deliveryID == attempt, !stopping {
                 let fallback = independentTurns
                     ? AlphaLanguage.text("暂时没收到回复。你可以重试，也可以发送新消息。",
                                          "No reply received. Retry or send a new message.")
                     : "Could not confirm the reply. Retry this message to continue the same turn."
                 handle(error, fallback: fallback)
             }
+        }
+    }
+
+    private func finishDelivery(_ attempt: UUID?, sessionID: String) {
+        // Stop releases the UI synchronously. A late callback (including a
+        // retry with the same client ID) cannot release a newer attempt.
+        guard deliveryID == attempt else { return }
+        deliveryID = nil
+        replyDeadline = nil
+        flushTask?.cancel()
+        flushTask = nil
+        bufferedText = ""
+        isSending = false
+        generation = nil
+        partial = ""
+        guard let turn = activeTurn else { return }
+        activeTurn = nil
+        pending = nil
+        if turn.answered(in: messages) {
+            try? AlphaRetryStore(user: userID, session: sessionID).remove(turn)
+        } else {
+            retries.append(turn)
+            retries.sort { $0.created < $1.created }
         }
     }
 
@@ -3902,6 +3962,20 @@ private struct AlphaRetryTurn: Codable, Identifiable {
 
     func answered(in rows: [AlphaChatMessage]) -> Bool {
         rows.contains { $0.isDeliveredAnswer && matches($0) }
+    }
+}
+
+// Use elapsed time even when the app is backgrounded. Real answer text
+// extends the idle deadline, but a stream cannot occupy the composer forever.
+private struct AlphaReplyDeadline {
+    private let limit: TimeInterval
+    private(set) var expires: TimeInterval
+    init(start: TimeInterval) {
+        limit = start + 180
+        expires = start + 75
+    }
+    mutating func progress(at now: TimeInterval) {
+        expires = min(limit, now + 75)
     }
 }
 

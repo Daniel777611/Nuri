@@ -1,0 +1,92 @@
+// The tests stub only the existing account keychain and app container.
+// All data is synthetic. The runner uses an isolated temporary directory.
+private struct AlphaSavedVoiceMessage { let id, role, text: String }
+private enum AlphaChatOutbox {
+    static var prior: AlphaChatDraft?
+    static func read(sessionID: String) throws -> AlphaChatDraft? { prior }
+    static func remove(sessionID: String) throws { prior = nil }
+    static func protectedFile(sessionID: String) throws -> URL {
+        URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("legacy.json")
+    }
+}
+
+private struct Timeline {
+    var messages: [AlphaChatMessage]
+    var retries: [AlphaRetryTurn]
+    var activeTurn: AlphaRetryTurn?
+    // Include rows
+}
+
+@main private struct Cases {
+    static func main() async throws {
+        var deadline = AlphaReplyDeadline(start: 100)
+        precondition(deadline.expires == 175)
+        deadline.progress(at: 130)
+        precondition(deadline.expires == 205)
+        deadline.progress(at: 195)
+        precondition(deadline.expires == 270)
+        deadline.progress(at: 245)
+        precondition(deadline.expires == 280)
+        print("PASS monotonic idle and maximum reply deadlines")
+        let session = "10000000-0000-4000-8000-000000000001"
+        let other = "10000000-0000-4000-8000-000000000002"
+        let a = AlphaRetryStore(user: "demo-a", session: session)
+        let b = AlphaRetryStore(user: "demo-b", session: session)
+        let c = AlphaRetryStore(user: "demo-a", session: other)
+        var draft = AlphaChatDraft(text: "demo", photos: [], locale: Locale(identifier: "en"))!
+        draft.clientMessageID = "client-demo-001"
+        let old = AlphaRetryTurn(draft, session: session, afterID: nil)
+        precondition(old.userMessageID == "e24a21f8-ad52-5d7b-86f2-d73dee2827a4")
+        precondition(old.replyID == "3e73dade-a1fe-57e8-a743-5fe3acc08d61")
+        let photo = AlphaChatDraft(text:"demo", photos:[String(repeating:"A", count:9000), "eA=="],
+                                   locale:Locale(identifier:"en"))!
+        let second = AlphaRetryTurn(photo, session:session, afterID:"start")
+        precondition(second.id != old.id && second.replyID != old.replyID)
+        AlphaChatOutbox.prior = draft
+        let migrated = await a.restore()
+        precondition(migrated.map(\.id) == [old.id] && AlphaChatOutbox.prior == nil)
+        try a.save(second)
+        let restored = await a.restore()
+        let byUser = await b.restore()
+        let bySession = await c.restore()
+        precondition(byUser.isEmpty && bySession.isEmpty)
+        precondition(restored.count == 2 && restored.first { $0.id == second.id }?.draft.photos == photo.photos)
+        try a.remove(second)
+        let remaining = await a.restore()
+        precondition(remaining.map(\.id) == [old.id])
+        let body = try JSONEncoder().encode(AlphaChatSubmission(draft:remaining[0].draft,compare:false))
+        let json = try JSONSerialization.jsonObject(with:body) as! [String:Any]
+        precondition(json["client_message_id"] as? String == old.id && json["compare_products"] == nil)
+        try a.remove(old)
+        let cleared = await a.restore()
+        precondition(cleared.isEmpty)
+        print("PASS migration, separate turns and accounts, retry identity, attachments, cleanup")
+        func row(_ id:String, _ role:String, _ extra:[String:String] = [:]) -> AlphaChatMessage {
+            let obj = ["id":id, "role":role, "text":"demo"].merging(extra) { _, value in value }
+            return try! JSONDecoder().decode(AlphaChatMessage.self, from: JSONSerialization.data(withJSONObject:obj))
+        }
+        let question = row(old.userMessageID, "user")
+        let answer = row(old.replyID.uppercased(),"ai")
+        let wrong = row(second.replyID,"ai")
+        let conflict = row(old.replyID, "ai", ["client_message_id":second.id])
+        precondition(!old.answered(in:[question,wrong,conflict]))
+        precondition(!old.answered(in:[row(old.replyID,"ai",["state":"generating"])]))
+        precondition(!old.answered(in:[row(old.replyID,"ai",["text":" "])]))
+        precondition(old.answered(in:[answer]))
+        precondition(old.answered(in:[row("explicit","ai",["client_message_id":old.id])]))
+        precondition(old.accepts(user:question,replies:[answer]))
+        precondition(!old.accepts(user:question,replies:[conflict]))
+        precondition(!old.accepts(user:question,replies:[]))
+        precondition(!old.accepts(user:row("wrong","user",["client_message_id":second.id]),replies:[answer]))
+        let start = row("start","ai")
+        var feed = Timeline(messages:[start,question,wrong], retries:[old,second])
+        precondition(feed.rows.map(\.id) == ["start","retry-"+second.id,"retry-"+old.id,wrong.id])
+        feed.retries = [second]
+        feed.activeTurn = old
+        precondition(feed.rows.map(\.id) == ["start","retry-"+second.id,wrong.id])
+        feed.retries = []
+        feed.activeTurn = nil
+        precondition(feed.rows.map(\.id) == feed.messages.map(\.id))
+        print("PASS reply correlation, incomplete and conflicting receipts, deduplicated history")
+    }
+}

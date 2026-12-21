@@ -267,6 +267,9 @@ struct AlphaSettings: View {
             link(text("隐私与 AI", "隱私與 AI", "Privacy & AI"), .privacy)
             link(text("账号与安全", "帳號與安全", "Account & security"), .account)
             signOut.padding(.top, 32)
+#if !NURI_PUBLIC
+            AlphaBuildInfo(linkLabel: text("在 TestFlight 中查看", "在 TestFlight 中查看", "View in TestFlight"))
+#endif
         case .personal:
             if profile != nil {
                 field(text("称呼", "稱呼", "Name"), value: profileBinding(\.nickname, default: ""))
@@ -1157,6 +1160,38 @@ private struct DeleteOwnAccount: View {
                 self.error = text("未确认删除结果，请重新检查账号状态。", "未確認刪除結果，請重新檢查帳號狀態。",
                                   "Deletion was not confirmed. Please check your account status.")
             }
+        }
+    }
+}
+#endif
+
+#if !NURI_PUBLIC
+struct AlphaBuildInfo: View {
+    let linkLabel: String
+
+    var body: some View {
+        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+           let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
+            VStack(spacing: 2) {
+                Text("Nuri Alpha \(version) (\(build))")
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("alpha-installed-version")
+                Button {
+                    Task { @MainActor in
+                        if await UIApplication.shared.open(AlphaUpdateCheck.testFlightAppURL) { return }
+                        _ = await UIApplication.shared.open(AlphaUpdateCheck.testFlightPageURL)
+                    }
+                } label: {
+                    Label(linkLabel, systemImage: "arrow.up.right.square")
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Alpha0Style.plum)
+                .accessibilityIdentifier("alpha-view-testflight")
+            }
+            .font(.footnote)
+            .padding(.top, 24)
+            .frame(maxWidth: .infinity)
         }
     }
 }
