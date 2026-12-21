@@ -31,7 +31,7 @@ from typing import Optional
 
 import anyio
 
-from backend.nuri_core import brain_v2, family_store, temporal
+from backend.nuri_core import brain_v2, family_store, summary_facts, temporal
 from backend.nuri_core.contracts import FamilyState
 from backend.nuri_core.inflight import ReadFence
 from backend.nuri_core.ports import CorePorts
@@ -287,7 +287,9 @@ def _conflicting_claim(original: str, value: str) -> bool:
     """Do not invert explicit denials or opposing frequencies on a shared topic."""
     pieces = _fact_pieces(value)
     tags = set(family_store.memory_taxonomy.tags_in(value))
-    for clause in re.split(r"[,，;；。.!?！？\n]+", original):
+    # "not A but B" negates only A. Keep the usual topic/frequency tests
+    # for each clause instead of suppressing the affirmed replacement too.
+    for clause in re.split(r"[,，;；。.!?！？\n]+|\bbut\b", original, flags=re.I):
         if not (pieces & _fact_pieces(clause) or tags.intersection(family_store.memory_taxonomy.tags_in(clause))):
             continue
         if (bool(_DENIED.search(clause)) != bool(_DENIED.search(value))
@@ -485,6 +487,16 @@ async def extract_and_upsert_memories(
         # for writing, retiring or scheduling against a different subject.
         if grounded.unbound_facts or (grounded.ambiguous and len(children) == 1):
             return
+        # Check the parent's complete statements, not a model-selected excerpt.
+        # The extractor also sees previous turns and may repeat an older claim.
+        recent = history[-family_store.EXTRACTION_MESSAGES:]
+        by_child = summary_facts.recent_child_claims(recent, children) if len(children) > 1 else {}
+        general = summary_facts.recent_claims(recent, children) if len(children) <= 1 else {}
+
+        def contradicts(child_id: Optional[str], *parts: Optional[str]) -> bool:
+            claims = by_child.get(child_id, general)
+            return any(part and not summary_facts.compatible_summary(part, claims) for part in parts)
+
         conflicting_scopes: set[Optional[str]] = set()
         if memories or retire:
             if not await still_current():
@@ -513,6 +525,8 @@ async def extract_and_upsert_memories(
                     if not allowed:
                         continue
                     child_id = inferred_child
+                if contradicts(child_id, item.get("value")):
+                    continue
                 if _memory_changed(known, current_known, child_id=child_id,
                                    category=item.get("category") or "fact",
                                    key=item.get("key") or "", replaces=item.get("replaces") or ""):
@@ -524,9 +538,13 @@ async def extract_and_upsert_memories(
             for child_id, rows in grouped.items():
                 if not await still_current():
                     return
+                replacement = None
+                if guarded and child_id and grounded.child and grounded.child.get("id") == child_id:
+                    replacement = summary_facts.named_replacement(parent_text, children, child_id)
                 await family_store.upsert_memories(
                     rows, user_id=user_id, child_id=child_id,
                     source_type=source_type, source_id=source_id,
+                    replacement=replacement,
                 )
         if isinstance(extracted, dict):
             follow_ups = []
@@ -548,7 +566,7 @@ async def extract_and_upsert_memories(
                 if not child_id and (item.get("scope") in {"child", "unknown"}
                                      or (len(children) > 1 and item.get("scope") != "family")):
                     continue
-                if child_id in conflicting_scopes:
+                if child_id in conflicting_scopes or contradicts(child_id, item.get("topic"), item.get("note")):
                     continue
                 follow_ups.append({**{k: v for k, v in item.items() if k not in ("child_evidence", "scope")}, "child_id": child_id})
             if not await still_current():

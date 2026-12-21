@@ -658,6 +658,9 @@ async def save_normalized_input(
     except Exception as e:
         print(f"[warn] save_normalized_input: {e}")
 
+EXTRACTION_MESSAGES = 8
+
+
 def _known_memories_block(known: Optional[list[dict]]) -> str:
     """What NURI already remembers, shown to the extractor so it can reuse a
     key for the same fact and retire one the conversation has overturned."""
@@ -680,7 +683,7 @@ def extract_memories_sync(
     facts, and which remembered ones it has overturned."""
     if not oai:
         return {"memories": [], "follow_ups": [], "retire": []}
-    recent = history[-8:]
+    recent = history[-EXTRACTION_MESSAGES:]
     if temporal_context is not None:
         recent = temporal.annotate_history(recent, temporal_context)
     convo = "\n".join(
@@ -837,10 +840,10 @@ def labelled_memory(m: dict) -> dict:
 async def upsert_memories(
     memories: list[dict], *, user_id: str, child_id: Optional[str],
     source_type: str, source_id: Optional[str],
+    replacement: Optional[tuple[str, str]] = None,
 ) -> None:
-    """Write by (user_id, child_id, category, key); only replace value/confidence
-    when the new read is at least as confident, so a low-confidence guess can't
-    clobber an already-confirmed fact."""
+    """A weaker guess can't renew or replace an active fact. Only literal,
+    parent-confirmed replacements can override confidence for a child's state."""
     sb = runtime.get_supabase()
     if not sb or not memories:
         return
@@ -849,7 +852,7 @@ async def upsert_memories(
         key = (m.get("key") or "").strip()
         value = (m.get("value") or "").strip()
         category = m.get("category") or "fact"
-        confidence = float(m.get("confidence") or 0.7)
+        confidence = float(m["confidence"] if m.get("confidence") is not None else 0.7)
         if not key or not value:
             continue
         try:
@@ -858,7 +861,8 @@ async def upsert_memories(
             keys = list(dict.fromkeys(
                 k for k in (key, (m.get("replaces") or "").strip(), memory_taxonomy.bare_key(key)) if k
             ))
-            q = sb.table("user_memories").select("id,key,confidence,status").eq("user_id", user_id).eq("category", category)
+            q = (sb.table("user_memories").select("id,key,value,confidence,status,updated_at")
+                 .eq("user_id", user_id).eq("category", category))
             q = q.eq("key", key) if len(keys) == 1 else q.in_("key", keys)
             q = q.is_("child_id", "null") if child_id is None else q.eq("child_id", child_id)
             existing = await anyio.to_thread.run_sync(lambda: q.execute())
@@ -876,12 +880,27 @@ async def upsert_memories(
                 # A retired row's confidence described a fact that is no
                 # longer true; it gives no reason to keep the old wording.
                 retired = (match.get("status") or "active") != "active"
+                previous = str(match.get("value") or "").strip()
+                corrected = (
+                    child_id and category == "child_state" and match.get("key") == key
+                    and replacement == (previous.casefold(), value.casefold())
+                )
+                if not retired and confidence < old_confidence and previous != value and not corrected:
+                    # Don't give old prose a fresh confirmation date or source.
+                    continue
                 if match.get("key") != key:
                     updates["key"] = key
-                if confidence >= old_confidence or retired:
+                if confidence >= old_confidence or retired or corrected:
                     updates["value"] = value
                     updates["confidence"] = confidence
-                await anyio.to_thread.run_sync(lambda: sb.table("user_memories").update(updates).eq("id", row_id).execute())
+                update = (sb.table("user_memories").update(updates).eq("id", row_id)
+                          .eq("user_id", user_id).eq("category", category).eq("key", match["key"]))
+                update = update.is_("child_id", "null") if child_id is None else update.eq("child_id", child_id)
+                if match.get("status"):
+                    update = update.eq("status", match["status"])
+                if match.get("updated_at"):
+                    update = update.eq("updated_at", match["updated_at"])
+                await anyio.to_thread.run_sync(update.execute)
             else:
                 row = {
                     "id": str(uuid.uuid4()), "user_id": user_id, "child_id": child_id,

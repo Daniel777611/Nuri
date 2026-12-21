@@ -185,6 +185,27 @@ def recent_child_claims(rows: Sequence[dict], children: list[dict]) -> dict[str,
     return by_child
 
 
+def named_replacement(text: str, children: list[dict], child_id: str) -> tuple[str, str] | None:
+    """Only a single, complete, named A → B statement may override confidence."""
+    sentence = text.strip().rstrip("。.!！").strip()
+    spans = family_store._child_mention_spans(sentence, children)
+    if len(spans) != 1:
+        return None
+    start, end, index = spans[0]
+    if children[index].get("id") != child_id or not _SUBJECT_PREFIX.fullmatch(sentence[:start]):
+        return None
+    predicate = _SUBJECT_GAP.sub("", _normalize(sentence[end:]))
+    for pattern in (_CN_PAIR, _EN_PAIR, _EN_REVERSE):
+        pair = pattern.fullmatch(predicate)
+        if pair:
+            old, new = map(_term, pair.groups())
+            if pattern is _EN_REVERSE:
+                old, new = new, old
+            if old != new and min(len(old), len(new)) >= 2 and not _NEGATIVE.search(new):
+                return old, new
+    return None
+
+
 def compatible_summary(summary: str, claims: dict[str, bool]) -> str:
     """During asynchronous refresh, withhold contradictions but keep unrelated context."""
     if not summary or not claims:
