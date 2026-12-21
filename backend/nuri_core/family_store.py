@@ -1615,6 +1615,91 @@ async def load_known_memories(user_id: Optional[str]) -> list[dict]:
         return []
 
 
+_VOICE_CHILD_SUBJECT = re.compile(
+    r"孩子|宝宝|寶寶|小孩|儿子|兒子|女儿|女兒|"
+    r"\b(?:child|baby|toddler|son|daughter)\b", re.I,
+)
+
+
+def _voice_child_indexes(children: list[dict]) -> dict[str, int]:
+    ids = [row.get("id") for row in children if isinstance(row, dict)]
+    return {value: index for index, value in enumerate(ids, 1)
+            if isinstance(value, str) and value and ids.count(value) == 1}
+
+
+def voice_memory_rows(rows: list[dict], children: list[dict]) -> list[dict]:
+    """Keep only current, attributable facts for an untargeted voice call."""
+    roster = list(children or [])
+    indexes = _voice_child_indexes(roster)
+    out = []
+    for row in rows or []:
+        if not isinstance(row, dict) or not str(row.get("value") or "").strip():
+            continue
+        child_id = row.get("child_id")
+        item = dict(row)
+        if child_id is not None:
+            index = indexes.get(child_id) if isinstance(child_id, str) else None
+            if index is None:
+                continue
+            mentioned = child_mentions(str(item.get("value") or ""), roster)
+            if any(child.get("id") != child_id for child in mentioned):
+                continue
+            if len(indexes) > 1:
+                item["value"] = f"孩子{index}：{item['value']}"
+        else:
+            text = f"{item.get('key') or ''} {item['value']}"
+            if (item.get("category") in {"child_state", "concern"}
+                    or _VOICE_CHILD_SUBJECT.search(text) or child_mentions(text, roster)):
+                continue
+        out.append(item)
+    return out
+
+
+async def voice_standing_context(uid: Optional[str], children: list[dict]) -> str:
+    """Fetch current household and child constraints without a stale roster."""
+    if not uid:
+        return ""
+    try:
+        sb = runtime.get_supabase()
+    except Exception:
+        return ""
+    if not sb:
+        return ""
+    roster = list(children or [])
+    indexes = _voice_child_indexes(roster)
+    try:
+        def read_family():
+            return (sb.table("user_memories").select("value,child_id,updated_at")
+                    .eq("user_id", uid).eq("status", "active")
+                    .eq("category", STANDING_CATEGORY).is_("child_id", "null")
+                    .order("updated_at", desc=True).limit(STANDING_LIMIT).execute().data)
+
+        def read_children():
+            return (sb.table("user_memories").select("value,child_id,updated_at")
+                    .eq("user_id", uid).eq("status", "active")
+                    .eq("category", STANDING_CATEGORY).in_("child_id", list(indexes))
+                    .order("updated_at", desc=True).limit(min(40, STANDING_LIMIT * len(indexes))).execute().data)
+
+        family_rows = await anyio.to_thread.run_sync(read_family)
+        child_rows = await anyio.to_thread.run_sync(read_children) if indexes else []
+        if not isinstance(family_rows, list) or not isinstance(child_rows, list):
+            return ""
+    except Exception as exc:
+        print(f"[warn] voice_standing_context: {type(exc).__name__}")
+        return ""
+
+    rows = [{**row, "category": STANDING_CATEGORY} for row in (*family_rows, *child_rows)
+            if isinstance(row, dict)]
+    rows.sort(key=lambda row: str(row.get("updated_at") or ""), reverse=True)
+    values = []
+    for row in voice_memory_rows(rows, roster)[:STANDING_LIMIT * 2]:
+        value = redact_child_profile_text(row["value"], roster)
+        clipped = context_budget.clip(value, STANDING_TOKEN_LIMIT)
+        if clipped and clipped not in values:
+            values.append(clipped)
+    return render_standing(values)
+
+
 async def load_memory_snapshot(user_id: str) -> list[dict]:
     """A failed comparison read must not look like an empty memory history."""
     try:

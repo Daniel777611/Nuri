@@ -82,6 +82,9 @@ from backend.nuri_core import outcome as core_outcome
 from backend.nuri_core import outcome_store as core_outcome_store
 from backend.nuri_core import provenance as core_provenance
 from backend.nuri_core import reviewed_content
+from backend.nuri_core.turn_receipt import (
+    OWNER_KEY as _GENERATION_OWNER_KEY, ai_message_id as _ai_message_id, roster_boundary as _roster_boundary,
+)
 from backend.nuri_core import state_store as core_state_store
 from backend.nuri_core import temporal as core_temporal
 from backend.router import NO_ROUTE, TurnRoute, route_metrics, route_turn
@@ -4174,20 +4177,12 @@ def _user_message_id(session_id: str, client_message_id: Optional[str]) -> str:
     ))
 
 
-def _ai_message_id(session_id: str, user_message_id: str) -> str:
-    return str(uuid.uuid5(
-        uuid.NAMESPACE_URL,
-        f"nuri:ai-reply:{session_id}:{user_message_id}",
-    ))
-
-
 # A reply row doubles as the distributed generation lock.  The primary key is
 # deterministic for a client turn, so Postgres' unique constraint is the one
 # atomic arbiter even when two Vercel workers receive the same retry at once.
 # Pending rows are internal implementation details and are stripped from every
 # history/preview response and prompt below.
 _GENERATION_CLAIM_KIND = "_nuri_generation_claim"
-_GENERATION_OWNER_KEY = "_nuri_generation_owner"
 _SCRIPT_STATE_KEY = "_nuri_script_state"
 _GENERATION_CLAIM_LEASE_SECONDS = 180
 _GENERATION_CLAIM_WAIT_SECONDS = 2.0
@@ -5491,19 +5486,6 @@ class _Turn(NamedTuple):
     replay_metadata: Optional[dict] = None
     summary_cursor: Optional[str] = None
     summary_offset: int = 0
-
-
-def _roster_boundary(uid, children, rows, session_id):
-    end = family_plans.roster_boundary(uid, children, rows, _GENERATION_OWNER_KEY)
-    if end:
-        # Created-at ties can order an answer before its question. Pair by
-        # the durable turn key, never by whichever message happens to be next.
-        reply_id = rows[end - 1]["id"]
-        for i in range(end, len(rows)):
-            row = rows[i]
-            if row.get("role") == "user" and _ai_message_id(session_id, row["id"]) == reply_id:
-                return i + 1
-    return end
 
 
 async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Turn:

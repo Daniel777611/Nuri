@@ -7,8 +7,8 @@ import re
 import anyio
 from fastapi import HTTPException
 
-from backend import stores
-from backend.nuri_core import context_budget, family_store, state_store
+from backend import family_plans, stores
+from backend.nuri_core import brain_v2, context_budget, family_store, state_store, turn_receipt
 
 _MESSAGE_LIMIT = 16
 _MESSAGE_CHARS = 220
@@ -32,18 +32,29 @@ def _private_text(value: object, children: list[dict], limit: int) -> str:
     return " ".join(plain.split())[:limit].strip()
 
 
+_RECEIPT = f"transition->{turn_receipt.OWNER_KEY}->metadata"
+
+
 async def _recent_text(sb, session_id: str) -> list[dict]:
     result = await anyio.to_thread.run_sync(
-        lambda: sb.table("chat_messages").select("role,text,transition_kind:transition->>kind")
+        lambda: sb.table("chat_messages").select(
+            "id,role,text,created_at,transition_kind:transition->>kind,"
+            f"roster_context:{_RECEIPT}->>roster_context,plan_context:{_RECEIPT}->>plan_context"
+        )
         .eq("session_id", session_id).in_("role", ["user", "ai"])
-        .order("created_at", desc=True).order("id", desc=True).limit(_MESSAGE_LIMIT).execute(),
+        .order("created_at", desc=True).order("id", desc=True).limit(_MESSAGE_LIMIT + 1).execute(),
         abandon_on_cancel=True,
     )
-    return list(reversed(result.data or []))
+    rows = []
+    for raw in reversed(result.data or []):
+        # Reconstruct only the two scope fields, not the full private owner receipt.
+        metadata = {key: raw[key] for key in ("roster_context", "plan_context") if raw.get(key) is not None}
+        rows.append({**raw, "transition": {turn_receipt.OWNER_KEY: {"metadata": metadata}}})
+    return rows
 
 
-async def _recall(uid: str, query: str) -> tuple[str, str]:
-    rows = await family_store.load_known_memories(uid)
+async def _recall(uid: str, query: str, children: list[dict]) -> tuple[str, str]:
+    rows = family_store.voice_memory_rows(await family_store.load_known_memories(uid), children)
     facts = [
         {"text": str(row.get("value") or ""), "category": row.get("category", "fact")}
         for row in rows
@@ -143,18 +154,53 @@ def _memory_text(block: str, children: list[dict], seen: set[str], limit: int) -
     return "\n".join(out)
 
 
+async def _compatible_summary(sb, uid, session_id, children, truncated):
+    if not session_id or len(children) > 1:
+        return ""
+    summary, _ = await state_store.load(session_id)
+    if summary and truncated:
+        # An incompatible reply may have fallen outside the voice window.
+        # Check for its existence without reading older conversation text.
+        current = family_plans.roster_stamp(uid, children)
+        try:
+            result = await anyio.to_thread.run_sync(
+                lambda: sb.table("chat_messages").select("id")
+                .eq("session_id", session_id).eq("role", "ai")
+                .neq(f"{_RECEIPT}->>roster_context", current).limit(1).execute(),
+                abandon_on_cancel=True,
+            )
+            if result.data != []:
+                return ""
+        except Exception:
+            return ""
+    return summary
+
+
 async def _history_context(sb, uid: str, session_id: str | None, children: list[dict]) -> dict:
     rows = await _recent_text(sb, session_id) if session_id else []
-    query = next((row.get("text") or "" for row in reversed(rows) if row.get("role") == "user"), "")
-    standing, (related, general), (summary, _) = await asyncio.gather(
-        family_store.get_standing_context(uid),
-        _recall(uid, query),
-        state_store.load(session_id or ""),
+    truncated = len(rows) > _MESSAGE_LIMIT
+    boundary = turn_receipt.roster_boundary(uid, children, rows, session_id)
+    rows = rows[boundary:][-_MESSAGE_LIMIT:]
+    rows = [row for row in rows if row.get("transition_kind") not in {"_nuri_generation_claim", "memory_context"}]
+    parent = [i for i, row in enumerate(rows) if row.get("role") == "user"]
+    query = (rows[parent[-1]].get("text") or "") if parent else ""
+    correction = None
+    if parent and brain_v2.ground_turn(rows, query, children).corrected:
+        correction = parent[-1]
+    elif len(parent) > 1 and brain_v2.follows_correction(rows, query, children):
+        correction = parent[-2]
+    if correction is not None:
+        # Match typed chat while extraction is pending: preserve the correction
+        # itself and current constraints, not the prose it just contradicted.
+        rows = rows[correction:]
+    standing, (related, general), summary = await asyncio.gather(
+        family_store.voice_standing_context(uid, children),
+        _recall(uid, query, children) if correction is None else asyncio.sleep(0, result=("", "")),
+        _compatible_summary(sb, uid, session_id, children, truncated)
+        if not boundary and correction is None else asyncio.sleep(0, result=""),
     )
     history = []
     for row in rows:
-        if row.get("transition_kind") in {"_nuri_generation_claim", "memory_context"}:
-            continue
         role = row.get("role")
         text = _private_text(row.get("text"), children, _MESSAGE_CHARS)
         if role in {"user", "ai"} and text and text.casefold() not in {"[图片]", "[圖片]", "[image]"}:
@@ -196,8 +242,12 @@ async def load_context(
                     and privacy.get("allow_history_training") is True
                 )
                 if allow_history:
-                    if not share_profile:
-                        profile, children = await family_store.load_profile(uid)
+                    if share_profile:
+                        # Only a permitted history read needs the internal IDs.
+                        children = await family_store.load_children(uid, include_ids=True)
+                        context["confirmed_profile"] = _confirmed_profile(profile, children)
+                    else:
+                        profile, children = await family_store.load_profile(uid, include_child_ids=True)
                         context["confirmed_profile"] = _profile_text(profile, children)
                     context["child_stage"] = family_store.safe_child_recommendation_context(children)["child_age_context"]
                     context.update(await _history_context(sb, uid, session_id, children))

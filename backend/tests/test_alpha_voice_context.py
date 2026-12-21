@@ -30,7 +30,8 @@ def test_personal_context_uses_own_recent_chat_and_saved_memories_with_private_f
         calls.append(("recent", store, session_id))
         return messages
 
-    async def standing(uid):
+    async def standing(uid, children):
+        assert children[0]["id"] == "profile-id"
         calls.append(("standing", uid))
         return "- Allergic to kiwi"
 
@@ -38,7 +39,7 @@ def test_personal_context_uses_own_recent_chat_and_saved_memories_with_private_f
         calls.append(("recalled", uid))
         return [
             {"category": "preference", "value": "Weekend swimming is a favorite activity."},
-            {"category": "preference", "value": "Poppy likes dinosaur stories."},
+            {"category": "preference", "child_id": "profile-id", "value": "Poppy likes dinosaur stories."},
             {"category": "constraint", "value": "Allergic to kiwi"},
         ]
 
@@ -46,15 +47,16 @@ def test_personal_context_uses_own_recent_chat_and_saved_memories_with_private_f
         calls.append(("summary", session_id))
         return "Poppy started pointing to pictures before bedtime in the autumn.", 40
 
-    async def profile(uid):
+    async def profile(uid, *, include_child_ids):
+        assert include_child_ids
         calls.append(("profile", uid))
         return {"nickname": "Hidden caregiver", "city": "Hidden city", "parent_role": "mom"}, [
-            {"nickname": "Poppy", "birth_date": "2023-05-14", "notes": "Points to the moon."},
+            {"id": "profile-id", "nickname": "Poppy", "birth_date": "2023-05-14", "notes": "Points to the moon."},
         ]
 
     monkeypatch.setattr(voice.stores, "get_privacy", privacy)
     monkeypatch.setattr(voice, "_recent_text", recent)
-    monkeypatch.setattr(voice.family_store, "get_standing_context", standing)
+    monkeypatch.setattr(voice.family_store, "voice_standing_context", standing)
     monkeypatch.setattr(voice.family_store, "load_known_memories", recalled)
     monkeypatch.setattr(voice.family_store, "load_profile", profile)
     monkeypatch.setattr(voice.state_store, "load", summary)
@@ -97,7 +99,7 @@ def test_no_account_context_if_history_is_disabled_or_privacy_read_is_unavailabl
 
     monkeypatch.setattr(voice.stores, "get_privacy", privacy)
     monkeypatch.setattr(voice, "_recent_text", unexpected)
-    monkeypatch.setattr(voice.family_store, "get_standing_context", unexpected)
+    monkeypatch.setattr(voice.family_store, "voice_standing_context", unexpected)
     assert asyncio.run(voice.load_context(object(), "owner", None, None)) == ""
 
 
@@ -146,7 +148,7 @@ def test_consented_onboarding_fields_do_not_depend_on_chat_history(monkeypatch, 
     monkeypatch.setattr(voice.stores, "get_privacy", privacy)
     monkeypatch.setattr(voice.family_store, "load_profile", profile)
     monkeypatch.setattr(voice, "_recent_text", unexpected)
-    monkeypatch.setattr(voice.family_store, "get_standing_context", unexpected)
+    monkeypatch.setattr(voice.family_store, "voice_standing_context", unexpected)
 
     output = asyncio.run(voice.load_context(
         sb, "owner", "first-chat", ownership, share_profile=True, share_context=history != "no-call-consent",
@@ -175,6 +177,11 @@ def test_confirmed_profile_survives_an_optional_history_timeout(monkeypatch):
     async def stalled(*_):
         await asyncio.Event().wait()
 
+    async def children(uid, *, include_ids):
+        assert include_ids
+        return [{"id": "current", "nickname": "First", "birth_date": "2024-01-10"}]
+
+    monkeypatch.setattr(voice.family_store, "load_children", children)
     monkeypatch.setattr(voice.family_store, "load_profile", profile)
     monkeypatch.setattr(voice.stores, "get_privacy", privacy)
     monkeypatch.setattr(voice, "_history_context", stalled)
