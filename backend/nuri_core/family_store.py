@@ -837,6 +837,45 @@ def labelled_memory(m: dict) -> dict:
     return out
 
 
+def _session_child_state(query, user_id: str, child_id: str, session_id: str):
+    return (query.eq("user_id", user_id).eq("child_id", child_id).eq("category", "child_state")
+            .eq("status", "active").eq("source_type", "chat").eq("source_id", session_id))
+
+
+async def direct_edit_target(user_id: str, child_id: str, session_id: str,
+                             old: str, keys: frozenset[str]) -> Optional[dict]:
+    """No guess from partial results. Match the prose locally, not in a query URL."""
+    sb = runtime.get_supabase()
+    if not sb:
+        return None
+    query = sb.table("user_memories").select("id,key,value,updated_at")
+    scoped = _session_child_state(query, user_id, child_id, session_id)
+    result = await anyio.to_thread.run_sync(scoped.limit(KNOWN_MEMORIES_FOR_EXTRACTION + 1).execute)
+    if not isinstance(result.data, list) or len(result.data) > KNOWN_MEMORIES_FOR_EXTRACTION:
+        return None
+    matches = [row for row in result.data if str(row.get("value") or "").strip().casefold() == old]
+    if len(matches) != 1:
+        return None
+    row = matches[0]
+    if not row.get("id") or not row.get("updated_at"):
+        return None
+    return row if memory_taxonomy.bare_key(row.get("key") or "").casefold() in keys else None
+
+
+async def apply_direct_edit(user_id: str, child_id: str, session_id: str, row: dict, value: str) -> None:
+    """Update only the selected revision. Never upsert, rename, or reactivate."""
+    sb = runtime.get_supabase()
+    if not sb:
+        return
+    stamp = now()
+    update = sb.table("user_memories").update(
+        {"value": value, "last_confirmed_at": stamp, "updated_at": stamp}
+    )
+    scoped = _session_child_state(update, user_id, child_id, session_id)
+    guarded = scoped.eq("id", row["id"]).eq("key", row["key"]).eq("updated_at", row["updated_at"])
+    await anyio.to_thread.run_sync(guarded.execute)
+
+
 async def upsert_memories(
     memories: list[dict], *, user_id: str, child_id: Optional[str],
     source_type: str, source_id: Optional[str],

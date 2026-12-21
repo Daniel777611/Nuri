@@ -434,7 +434,8 @@ async def extract_and_upsert_memories(
     try:
         if guarded and not await family_store.chat_source_current(source_id, user_id, source_message_id):
             return
-        original_children = _child_snapshot(await family_store.load_children(user_id)) if guarded else ""
+        roster = await family_store.load_children(user_id) if guarded else []
+        original_children = _child_snapshot(roster) if guarded else ""
     except Exception as e:
         print(f"[warn] family: source precheck: {type(e).__name__}")
         return
@@ -460,6 +461,23 @@ async def extract_and_upsert_memories(
                 _evict(user_id)
         except Exception as e:
             print(f"[warn] family: resolve_follow_ups: {e}")
+    # A verified edit does not require a second interpretation by a model.
+    # A missing slot leaves the existing length threshold and path intact.
+    edit = summary_facts.direct_child_edit(parent_text, roster)
+    if edit:
+        child_id, old, new, keys = edit
+        try:
+            row = await family_store.direct_edit_target(user_id, child_id, source_id, old, keys)
+            if row:
+                if await still_current():
+                    try:
+                        await family_store.apply_direct_edit(user_id, child_id, source_id, row, new)
+                    finally:
+                        _evict(user_id)
+                return
+        except Exception as e:
+            print(f"[warn] family: direct_edit: {type(e).__name__}")
+            return
     if not family_store.worth_extracting(history):
         return
     writing = False

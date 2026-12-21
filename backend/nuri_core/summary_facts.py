@@ -206,6 +206,44 @@ def named_replacement(text: str, children: list[dict], child_id: str) -> tuple[s
     return None
 
 
+# No model interprets these edits. Only accept complete alternatives from
+# the same closed domain; arbitrary free text, including questions, stays out.
+_ACTIVITIES = frozenset("""
+游泳 画画 畫畫 绘画 繪畫 唱歌 跳舞 舞蹈 弹琴 彈琴 钢琴 鋼琴 读书 讀書 看书 看書
+阅读 閱讀 书法 書法 积木 積木 拼图 拼圖 手工 跑步 骑车 騎車 滑冰 滑雪 足球 篮球 籃球
+网球 網球 体操 體操 芭蕾 围棋 圍棋 音乐 音樂 美术 美術
+swimming painting drawing dancing singing piano soccer basketball gymnastics
+""".split())
+_WEEKDAY = re.compile(r"(?:周|週|星期)[一二三四五六日天]|(?:mon|tues|wednes|thurs|fri|satur|sun)day")
+
+
+def _direct_edit_keys(old: str, new: str) -> frozenset[str]:
+    """Restrict a literal edit to a matching everyday child-state field."""
+    if old in _ACTIVITIES and new in _ACTIVITIES:
+        return frozenset(("activity", "class", "course", "活动", "活動", "课程", "課程", "兴趣班", "興趣班"))
+    if _WEEKDAY.fullmatch(old) and _WEEKDAY.fullmatch(new):
+        return frozenset(("weekday", "class_day", "activity_day", "上课日", "上課日", "活动日", "活動日"))
+    return frozenset()
+
+
+def direct_child_edit(text: str, children: list[dict]) -> tuple[str, str, str, frozenset[str]] | None:
+    """A change of reason ('not because of ...') is not a change of activity."""
+    if not children or not re.search(r"不是|[并並]非|\bnot\b|n't\b|n’t\b", text, re.I):
+        return None
+    if re.search(r"因[为為]|\bbecause\b", text, re.I):
+        return None
+    target = brain_v2.ground_turn([], text, children)
+    child_id = (target.child or {}).get("id")
+    if (not child_id or target.unbound_facts or target.ambiguous
+            or sum(c.get("id") == child_id for c in children) != 1):
+        return None
+    pair = named_replacement(text, children, child_id)
+    if not pair:
+        return None
+    keys = _direct_edit_keys(*pair)
+    return (child_id, *pair, keys) if keys else None
+
+
 def compatible_summary(summary: str, claims: dict[str, bool]) -> str:
     """During asynchronous refresh, withhold contradictions but keep unrelated context."""
     if not summary or not claims:
