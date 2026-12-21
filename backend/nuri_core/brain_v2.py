@@ -19,8 +19,14 @@ class TurnGrounding:
     ambiguous: bool = False
     corrected: bool = False
     direct_task: bool = False
+    non_individual: bool = False
 
     def instruction(self) -> str:
+        if self.non_individual:
+            return (
+                "本轮未指定单个家庭档案。按家长当前说的对象回答，不套用上一位孩子的资料。"
+                "能通用回答就直接回答；只有确实需要区分时才澄清，不猜测年龄和限制。"
+            )
         if self.ambiguous:
             return (
                 "当前指代不清，资料暂不带入。安全处置优先。"
@@ -49,7 +55,27 @@ _DIRECT = re.compile(
     r"(?:^|[。！？!?；;，,\n]\s*)(?:请|帮我|给我|列出|写一|告诉我|怎么|如何|能否|可不可以|"
     r"please\b|how\b|what\b|give me\b|list\b|show me\b)", re.I,
 )
-_PRONOUN = re.compile(r"他|她|这个孩子|那个孩子|宝宝|孩子|\b(?:he|she|my child)\b", re.I)
+_CHILD = r"(?:孩子|小孩|宝宝|寶寶|小朋友|女[儿兒]|[儿兒]子)"
+_PRONOUN = re.compile(
+    rf"(?<![其吉])[他她](?![们們])|[这這那][个個位]?\s*{_CHILD}|\b(?:he|she|this child|that child)\b", re.I,
+)
+_GENERIC_CHILD = re.compile(rf"{_CHILD}|\b(?:my|our) (?:child|kid|baby)\b", re.I)
+_OWN_CHILD = re.compile(
+    rf"(?:我家|我[们們]家的?|我的)\s*{_CHILD}|\b(?:my|our) (?:child|kid|baby|son|daughter)\b", re.I,
+)
+# A plurality or a third-party child is not the sole child on file. These
+# phrases also stop a subsequent pronoun reaching back past this turn.
+_NON_INDIVIDUAL = re.compile(
+    rf"[他她][们們俩倆]|{_CHILD}[们們俩倆]|"
+    rf"(?:[两兩二三四五几幾多2-9][个個位名]?|[俩倆]|所有|每[个個]|其他)\s*{_CHILD}|"
+    rf"(?:朋友|同事|同学|同學|邻居|鄰居|亲戚|親戚|[別别]人)(?:家(?:的)?|的)\s*{_CHILD}|"
+    r"\b(?:they|them|kids|children|babies|siblings|twins|"
+    r"(?:friend|neighbou?r|colleague|cousin|someone else)['’]s (?:child|kid|baby|son|daughter))\b", re.I,
+)
+_COMPANIONS = re.compile(
+    rf"[和跟与與](?:其[它他]|[别別]的){_CHILD}[们們]?|"
+    r"\b(?:with|join) (?:them|(?:the )?(?:other )?(?:kids|children))\b", re.I,
+)
 _EN_REJECT = r"\b(?:not(?: (?:talking|asking) about)?|(?:did|do)(?:n['’]t| not) mean)\b"
 _NEGATED_HEAD = re.compile(rf"(?:(?<!是)不是|并非|说的不是|没说是|{_EN_REJECT})", re.I)
 _NAMED_REPLACEMENT = re.compile(
@@ -308,6 +334,20 @@ def _explicit_named_replacement(text: str, spans: list[tuple[int, int, int]],
     )
 
 
+def _unnamed_boundary(text: str, multiple: bool) -> TurnGrounding | None:
+    """Apply the same subject boundary to the current and intervening turns."""
+    single = _PRONOUN.search(text)
+    # In "can she play with other kids?" the companions aren't the subject.
+    subject = _COMPANIONS.sub(" ", text) if single else text
+    if _TARGET_RESET.search(subject):
+        return TurnGrounding(ambiguous=True, corrected=True)
+    if _NON_INDIVIDUAL.search(subject):
+        return TurnGrounding(ambiguous=True, non_individual=True)
+    if multiple and not single and _GENERIC_CHILD.search(text):
+        return TurnGrounding(ambiguous=True)
+    return None
+
+
 def ground_turn(history: Sequence[dict], user_text: str, children: Sequence[dict]) -> TurnGrounding:
     text = str(user_text or "").strip()
     rows = list(children or [])
@@ -347,15 +387,23 @@ def ground_turn(history: Sequence[dict], user_text: str, children: Sequence[dict
         return TurnGrounding(mentioned[0], corrected=corrected, direct_task=direct)
     if len(mentioned) > 1:
         return TurnGrounding(ambiguous=True, corrected=corrected, direct_task=direct)
-    if rows and _TARGET_RESET.search(text):
-        return TurnGrounding(ambiguous=True, corrected=True, direct_task=direct)
+    boundary = _unnamed_boundary(text, len(rows) > 1)
+    if boundary:
+        return TurnGrounding(ambiguous=True, corrected=corrected or boundary.corrected,
+                             non_individual=boundary.non_individual, direct_task=direct)
     if len(rows) > 1 and _TOPIC_RESET.search(text) and _PRONOUN.search(text):
         return TurnGrounding(ambiguous=True, corrected=corrected, direct_task=direct)
-    if rows and _PRONOUN.search(text):
+    # An implicit continuation ("adaptation is fine now") is no more
+    # evidence for the only child on file than a pronoun after a switch.
+    if len(rows) == 1 and _OWN_CHILD.search(text):
+        return TurnGrounding(rows[0], corrected=corrected, direct_task=direct)
+    if len(rows) == 1 or (rows and _PRONOUN.search(text)):
         for prior in _recent_parent_texts(history, text):
             if not family_store.child_mentions(prior, rows):
-                if _TARGET_RESET.search(prior):
+                if _unnamed_boundary(prior, len(rows) > 1):
                     return TurnGrounding(ambiguous=True, corrected=corrected, direct_task=direct)
+                if len(rows) == 1 and _OWN_CHILD.search(prior):
+                    break
                 if _TOPIC_RESET.search(prior):
                     break
                 continue

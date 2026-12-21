@@ -1109,21 +1109,23 @@ def _recent_resolution_context(prior: Optional[dict], current: dict) -> bool:
     return bool(before and after and timedelta(0) <= after - before <= _RESOLUTION_CONTEXT_WINDOW)
 
 
-def _rejected_subject(text: str, children: list[dict]) -> bool:
+def _rejected_subject(text: str, children: list[dict], history=()) -> bool:
     # Delayed import: brain_v2 uses this store's name and resolution helpers.
     from backend.nuri_core.brain_v2 import ground_turn
 
-    subject = ground_turn([], text, children)
-    return subject.ambiguous and subject.corrected
+    subject = ground_turn(history, text, children)
+    return subject.non_individual or (subject.ambiguous and (subject.corrected or len(children) == 1))
 
 
 def _resolved_follow_up_ids(
     parent_text: str, children: list[dict], rows: list[dict],
     *, prior: Optional[dict] = None, current: Optional[dict] = None,
+    history: Optional[list[dict]] = None,
 ) -> set[str]:
     """Resolve a topic only when the current or immediately prior turn binds it."""
     named = child_mentions(parent_text, children)
-    if len(named) > 1 or _rejected_subject(parent_text, children):
+    recent = history if history is not None else [m for m in (prior, current) if m]
+    if len(named) > 1 or _rejected_subject(parent_text, children, recent):
         return set()
     target_id = str(named[0].get("id") or "") if named else ""
     if not target_id and len(children) == 1:
@@ -1185,7 +1187,7 @@ async def close_resolved_follow_ups(
         current = turns[-1] if turns and str(turns[-1].get("text") or "") == parent_text else None
         prior = turns[-2] if current is not None and len(turns) > 1 else None
         matched = _resolved_follow_up_ids(
-            parent_text, children, list(res.data or []), prior=prior, current=current,
+            parent_text, children, list(res.data or []), prior=prior, current=current, history=turns,
         )
         closed = 0
         for row in res.data or []:
@@ -1273,7 +1275,8 @@ async def follow_up_still_pending(user_id: str, item: dict) -> bool:
             timed = [(_resolution_time(m.get("created_at")), m) for m in messages.data or []]
             if any(moment is None for moment, _ in timed):
                 return False
-            turns = [message for _, message in sorted(timed, key=lambda pair: pair[0])]
+            # The filtered select above projects only text and timestamp.
+            turns = [dict(message, role="user") for _, message in sorted(timed, key=lambda pair: pair[0])]
             for index, message in enumerate(turns):
                 message_time = _resolution_time(message.get("created_at"))
                 if message_time <= item_time:
@@ -1282,6 +1285,7 @@ async def follow_up_still_pending(user_id: str, item: dict) -> bool:
                 matched = _resolved_follow_up_ids(
                     text, children, pending_rows,
                     prior=turns[index - 1] if index else None, current=message,
+                    history=turns[max(0, index - 7):index + 1],
                 )
                 if str(row["id"]) in matched:
                     return False

@@ -480,6 +480,11 @@ async def extract_and_upsert_memories(
         memories = extracted if isinstance(extracted, list) else extracted.get("memories", [])
         retire = extracted.get("retire", []) if isinstance(extracted, dict) else []
         children = await family_store.load_children(user_id) if (memories or retire or isinstance(extracted, dict)) else []
+        grounded = brain_v2.ground_turn(history, parent_text, children)
+        # Neither a model's guessed scope nor a one-child roster is evidence
+        # for writing, retiring or scheduling against a different subject.
+        if grounded.non_individual or (grounded.ambiguous and len(children) == 1):
+            return
         conflicting_scopes: set[Optional[str]] = set()
         if memories or retire:
             if not await still_current():
@@ -525,7 +530,6 @@ async def extract_and_upsert_memories(
                 )
         if isinstance(extracted, dict):
             follow_ups = []
-            grounded = brain_v2.ground_turn(history, parent_text, children)
             for item in extracted.get("follow_ups", []):
                 if family_store.resolved_topic(parent_text, str(item.get("topic") or "")):
                     continue
