@@ -107,6 +107,45 @@ def _group_stamp(uid, children, approved):
     return _stamp(_stamp(uid, "family", children), "group", approved)
 
 
+def roster_stamp(uid, children):
+    """Private reply receipt: even a single-child reply has a household context."""
+    return _stamp(uid, "family", children)
+
+
+def roster_boundary(uid, children, rows, owner_key):
+    """Number of turns to withhold after a proven profile change.
+
+    Legacy receipts may prove that a profile is stale, but not the entire
+    roster. Never infer a change just from a missing receipt or a name.
+    """
+    current = roster_stamp(uid, children)
+    individuals = {_stamp(uid, "child", [child]) for child in children}
+    for index in range(len(rows) - 1, -1, -1):
+        row = rows[index]
+        if row.get("role") != "ai":
+            continue
+        receipt = (row.get("transition") or {}).get(owner_key)
+        meta = receipt.get("metadata") if isinstance(receipt, dict) else None
+        if not isinstance(meta, dict):
+            continue
+        if "roster_context" in meta:
+            if meta["roster_context"] != current:
+                return index + 1
+            continue
+        previous = meta.get("plan_context")
+        if not isinstance(previous, str):
+            continue
+        if previous.startswith("family:") and previous != current:
+            return index + 1
+        if previous.startswith("child:") and previous not in individuals:
+            return index + 1
+        if previous.startswith("group:"):
+            named = family_store.child_mentions(row.get("text") or "", children)
+            if not named or previous != _group_stamp(uid, children, named):
+                return index + 1
+    return 0
+
+
 def source_stamp(uid, children, history, question, reply):
     """Freeze the scope used on this turn. Never recalculate it on replay."""
     grounding = brain_v2.ground_turn(history, question, children)

@@ -171,9 +171,14 @@ def summarize_sync(transcript: str, previous: str = "") -> str:
     return text
 
 
+def coverage(messages: list[dict]) -> int:
+    return sum(max(1, context_budget.estimate_tokens(m.get("text") or "")) for m in messages)
+
+
 async def refresh_if_needed(
     session_id: str, history: list[dict], kept: Optional[list[dict]] = None,
     *, temporal_context: Optional[temporal.TemporalContext] = None,
+    offset: int = 0,
 ) -> None:
     """Re-summarise when enough conversation has fallen out of the window.
 
@@ -184,15 +189,19 @@ async def refresh_if_needed(
         return
     kept_ids = {id(m) for m in (kept if kept is not None else context_budget.recent_messages(history))}
     dropped = [m for m in history if id(m) not in kept_ids]
-    dropped_tokens = sum(max(1, context_budget.estimate_tokens(m.get("text") or "")) for m in dropped)
+    dropped_tokens = offset + coverage(dropped)
     previous, covered = await load(session_id)
+    # A stale prefix still counts toward monotonic coverage, but must never
+    # enter the summarizer, even when it finishes after a profile change.
+    if offset and covered <= offset:
+        previous, covered = "", offset
     # Against what the last summary already covered, not against zero: otherwise
     # every turn past the threshold re-summarises the same span.
     if dropped_tokens - covered < context_budget.STATE_REFRESH_TOKENS:
         return
     lines = []
     chars = 0
-    end = 0
+    end = offset
     covered_through = covered
     for message in dropped:
         raw = message.get("text") or ""

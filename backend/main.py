@@ -5468,6 +5468,20 @@ class _Turn(NamedTuple):
     generation_claim_token: Optional[str] = None
     replay_metadata: Optional[dict] = None
     summary_cursor: Optional[str] = None
+    summary_offset: int = 0
+
+
+def _roster_boundary(uid, children, rows, session_id):
+    end = family_plans.roster_boundary(uid, children, rows, _GENERATION_OWNER_KEY)
+    if end:
+        # Created-at ties can order an answer before its question. Pair by
+        # the durable turn key, never by whichever message happens to be next.
+        reply_id = rows[end - 1]["id"]
+        for i in range(end, len(rows)):
+            row = rows[i]
+            if row.get("role") == "user" and _ai_message_id(session_id, row["id"]) == reply_id:
+                return i + 1
+    return end
 
 
 async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Turn:
@@ -5591,7 +5605,17 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
             if not _is_pending_generation_claim(message):
                 await _repair_script_step_from_message(session, message, sb)
 
+        user_turns = sum(1 for m in msgs if m["role"] == "user")
         profile, children = await core_family_store.load_profile(owner_uid, include_child_ids=True)
+        # Only the model's window changes. Keep the user's durable transcript
+        # and the idempotent replay path above independent of profile edits.
+        boundary = _roster_boundary(owner_uid, children, raw_messages, session_id)
+        offset = 0
+        if boundary:
+            excluded = {m["id"] for m in raw_messages[:boundary]}
+            excluded.discard(user_msg["id"])
+            offset = core_state_store.coverage([m for m in msgs if m["id"] in excluded])
+            msgs = [m for m in msgs if m["id"] not in excluded]
         context_hints = dict(profile)
         if children:
             context_hints["children"] = children
@@ -5619,13 +5643,13 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
         if stripped_text.startswith(core_dialogue_reply.FIX_KEYWORD) and await core_dialogue_reply.is_fix_reviewer(owner_uid):
             fix_text = stripped_text[len(core_dialogue_reply.FIX_KEYWORD):].strip()
 
-        user_turns = sum(1 for m in msgs if m["role"] == "user")
         if user_message_created:
             await _maybe_set_title(session, session_id, body, fix_text, user_turns)
         return _Turn(
             session, owner_uid, user_msg, msgs, context_hints, fix_text,
             temporal_context, user_message_created, None,
             claim.token,
+            summary_offset=offset,
             summary_cursor=(
                 _encode_history_cursor(raw_messages[0])
                 if len(raw_messages) >= CHAT_HISTORY_MAX_ROWS else None
@@ -5949,6 +5973,16 @@ def _core_ports() -> CorePorts:
     return _core_ports_singleton
 
 
+async def _turn_state(turn, sid, load):
+    """Use a summary only if it covers text after the last incompatible reply."""
+    offset = getattr(turn, "summary_offset", 0)
+    if offset and turn.summary_cursor:
+        # The full prefix length is known only to the background reader.
+        return "", 0
+    summary, covered = await load(sid)
+    return ("", covered) if offset and covered <= offset else (summary, covered)
+
+
 async def _reply_context_four_model(
     turn: _Turn, body: "UserMessageIn", metrics: Optional["_TurnMetrics"] = None,
 ) -> _ReplyContext:
@@ -5978,8 +6012,10 @@ async def _reply_context_four_model(
         )
 
     local_day = turn.temporal.user_local.date()
+    ports = _core_ports()
     turn_ports = replace_dataclass(
-        _core_ports(),
+        ports,
+        conversation_state=lambda sid: _turn_state(turn, sid, ports.conversation_state),
         age_label=lambda birth: core_family_store.stage_label(birth, on=local_day),
         age_months=lambda birth: core_family_store.age_in_months(birth, on=local_day),
         profile_ctx=lambda profile, children: core_family_store.profile_ctx(profile, children, on=local_day),
@@ -6060,7 +6096,7 @@ async def _reply_context(
         core_family_store.get_follow_up_context(turn.owner_uid),
         core_dialogue_reply.get_style_rules_ctx(),
         anyio.to_thread.run_sync(core_knowledge_store.internal_rules_ctx, user_text),
-        core_state_store.load(turn.session.get("id") or ""),
+        _turn_state(turn, turn.session.get("id") or "", core_state_store.load),
         _route_and_search(turn, child_search_ctx, metrics),
     )
     route, results = routed
@@ -6112,7 +6148,7 @@ def _plan_prompt(rc: _ReplyContext) -> tuple[Optional[str], Optional[int]]:
     )
 
 
-async def _summary_history(turn: _Turn, session_id: str) -> Optional[list[dict]]:
+async def _summary_history(turn: _Turn, session_id: str) -> Optional[tuple[list[dict], int]]:
     """Restore the prefix behind a capped page, off the reply path.
 
     Summary coverage counts from the start of this session, not from the
@@ -6121,7 +6157,7 @@ async def _summary_history(turn: _Turn, session_id: str) -> Optional[list[dict]]
     """
     cursor = turn.summary_cursor
     if not cursor:
-        return turn.msgs
+        return turn.msgs, turn.summary_offset
     prefix = []
     try:
         sb = _require_chat_storage()
@@ -6142,10 +6178,17 @@ async def _summary_history(turn: _Turn, session_id: str) -> Optional[list[dict]]
                 if next_cursor == cursor:
                     return None
                 cursor = next_cursor
-                prefix.extend(m for m in _visible_chat_messages(rows)
-                              if (m.get("transition") or {}).get("kind") != "push_branch")
+                prefix.extend(rows)
             if len(rows) < CHAT_HISTORY_MAX_ROWS:
-                return [*reversed(prefix), *turn.msgs]
+                prefix.reverse()
+                boundary = len(prefix) if turn.summary_offset else _roster_boundary(
+                    turn.owner_uid, turn.context_hints.get("children") or [], prefix, session_id,
+                )
+                def visible(rows):
+                    return [m for m in _visible_chat_messages(rows)
+                            if (m.get("transition") or {}).get("kind") != "push_branch"]
+                offset = turn.summary_offset + core_state_store.coverage(visible(prefix[:boundary]))
+                return [*visible(prefix[boundary:]), *turn.msgs], offset
     except Exception as exc:
         logger.warning("summary_prefix_unavailable", extra={"error_type": type(exc).__name__})
     return None
@@ -6178,10 +6221,11 @@ async def _after_turn(rc: _ReplyContext, turn: _Turn, session_id: str) -> None:
     # This write pays for the short window: fold
     # what has fallen out of it into the session summary. Only fires once the
     # dropped span passes the refresh threshold, so most turns do nothing.
-    history = await _summary_history(turn, session_id)
-    if history is not None:
+    window = await _summary_history(turn, session_id)
+    if window is not None:
+        history, offset = window
         await core_state_store.refresh_if_needed(
-            session_id, history, temporal_context=turn.temporal,
+            session_id, history, temporal_context=turn.temporal, offset=offset,
         )
 
 
@@ -6234,7 +6278,9 @@ async def _persist_ai_turn(
     if metadata is not None:
         # This copy goes inside the existing private owner receipt. Do not
         # mutate the public metadata returned by either chat transport.
-        metadata = {**metadata, "plan_context": family_plans.source_stamp(
+        metadata = {**metadata, "roster_context": family_plans.roster_stamp(
+            turn.owner_uid, turn.context_hints.get("children") or [],
+        ), "plan_context": family_plans.source_stamp(
             turn.owner_uid, turn.context_hints.get("children") or [], turn.msgs,
             turn.user_msg.get("text") or "", ai_text,
         )}

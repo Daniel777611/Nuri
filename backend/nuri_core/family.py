@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import time
 from dataclasses import replace
 from typing import Optional
@@ -90,6 +91,7 @@ def _fingerprint(profile: dict, children: list) -> str:
     ]
     for child in sorted(children, key=lambda c: str(c.get("birth_date") or "")):
         rows.append("|".join((
+            str(child.get("id") or ""),
             str(child.get("nickname") or ""),
             str(child.get("birth_date") or "")[:10],
             str(child.get("gender") or ""),
@@ -235,6 +237,8 @@ def _memory_child_id(item: dict, parent_text: str, children: list[dict]) -> Opti
     child = children[indexes.pop()]
     if not child.get("id"):
         return None
+    if not _evidence_supports_fact(item, quote, child, children):
+        return None
     original = set(family_store._child_mention_spans(parent_text, children))
     offset = parent_text.index(quote)
     while offset != -1:
@@ -248,6 +252,107 @@ def _memory_child_id(item: dict, parent_text: str, children: list[dict]) -> Opti
     if sum(char.isalnum() for char in quote) < sum(char.isalnum() for char in name) + 2:
         return None
     return str(child["id"])
+
+
+_HOUSEHOLD_SUBJECT = re.compile(
+    r"家长|家長|父母|爸妈|爸媽|妈妈|媽媽|爸爸|全家|家庭|我们|我們|"
+    r"\b(?:parent|parents|family|household|we|our|mother|father)\b", re.I,
+)
+_CHILD_SUBJECT = re.compile(
+    r"孩子|宝宝|寶寶|小孩|儿子|兒子|女儿|女兒|"
+    r"\b(?:child|baby|toddler|son|daughter)\b", re.I,
+)
+_GENERIC_PIECES = {"最近", "这周", "這週", "孩子", "宝宝", "寶寶", "现在", "現在", "开始", "開始", "已经", "已經", "喜欢", "喜歡", "偏好", "需要"}
+
+
+def _fact_pieces(text: str) -> set[str]:
+    chunks = re.findall(r"[\u3400-\u9fff]+", text)
+    chinese = {chunk[i:i + 2] for chunk in chunks for i in range(len(chunk) - 1)}
+    words = set(re.findall(r"[a-z]{4,}", text.lower())) - {
+        "likes", "loves", "enjoys", "child", "children", "baby", "toddler",
+        "started", "recently", "always", "still", "with", "have", "been",
+    }
+    return (chinese - _GENERIC_PIECES) | words
+
+
+_DENIED = re.compile(
+    r"[没沒]有|不再|并非|並非|不存在|已[经經]?解[决決]|[无無](?:睡眠|夜醒|过敏|過敏)|"
+    r"\b(?:no|never|not|without|resolved|[a-z]+n['’]t)\b", re.I,
+)
+_RARE = re.compile(r"很少|极少|極少|偶[尔爾]|\b(?:rarely|seldom|occasionally)\b", re.I)
+_OFTEN = re.compile(r"[经經]常|频繁|頻繁|每天|每晚|\b(?:often|frequently|always|daily|nightly)\b", re.I)
+
+
+def _conflicting_claim(original: str, value: str) -> bool:
+    """Do not invert explicit denials or opposing frequencies on a shared topic."""
+    pieces = _fact_pieces(value)
+    tags = set(family_store.memory_taxonomy.tags_in(value))
+    for clause in re.split(r"[,，;；。.!?！？\n]+", original):
+        if not (pieces & _fact_pieces(clause) or tags.intersection(family_store.memory_taxonomy.tags_in(clause))):
+            continue
+        if (bool(_DENIED.search(clause)) != bool(_DENIED.search(value))
+                or (_RARE.search(clause) and _OFTEN.search(value))
+                or (_OFTEN.search(clause) and _RARE.search(value))):
+            return True
+    return False
+
+
+def _evidence_supports_fact(item: dict, quote: str, child: dict, children: list[dict]) -> bool:
+    """A real quote must also support this fact, not another child's fact."""
+    value = str(item.get("value") or item.get("note") or "")
+    if any(other != child for other in family_store.child_mentions(value, children)):
+        return False
+    # Strip the exact matched nickname, not each nested sibling's name.
+    name = str(child.get("nickname") or "").strip().casefold()
+    normalized = quote.casefold().replace(name, " ")
+    value_text = value.casefold().replace(name, " ")
+    if _conflicting_claim(normalized, value_text):
+        return False
+
+    category = str(item.get("category") or "fact")
+    described_tags = set(family_store.memory_taxonomy.tags_in(
+        f"{item.get('key') or item.get('topic') or ''} {value_text}"))
+    quoted_tags = set(family_store.memory_taxonomy.tags_in(normalized))
+    if described_tags and quoted_tags:
+        return bool(described_tags & quoted_tags)
+    if _fact_pieces(normalized) & _fact_pieces(value_text):
+        return True
+    described = family_store.memory_taxonomy.classify(item)
+    quoted = family_store.memory_taxonomy.classify({"category": category, "value": normalized})
+    if described.subcategory != family_store.memory_taxonomy.UNSORTED:
+        return described.subcategory == quoted.subcategory
+    # Bare quote lookups and legacy label-only rows have no prose to compare.
+    return not value or (value == item.get("key") and value.isascii() and value.isidentifier())
+
+
+def _unquoted_memory_scope(item: dict, parent_text: str, children: list[dict]) -> tuple[bool, Optional[str]]:
+    """Keep child-only facts out of the household scope when evidence is absent."""
+    category = str(item.get("category") or "fact")
+    value = str(item.get("value") or "")
+    subject = f"{item.get('key') or ''} {value}"
+    if _conflicting_claim(parent_text, value):
+        return False, None
+    named = family_store.child_mentions(subject, children)
+    child_only = (category == "child_state" or item.get("scope") == "child"
+                  or bool(named) or bool(_CHILD_SUBJECT.search(subject)))
+    if child_only:
+        if len(children) == 1 and children[0].get("id"):
+            return True, str(children[0]["id"])
+        return False, None
+    if len(children) > 1 and (family_store.child_mentions(parent_text, children)
+                              or _CHILD_SUBJECT.search(parent_text)):
+        # "The family likes ..." in model output is not evidence. The parent
+        # must have independently said it about the household, even when just
+        # one sibling was named elsewhere in this turn.
+        household_clauses = (
+            part for part in re.split(r"[,，;；。.!?！？\n]+", parent_text)
+            if _HOUSEHOLD_SUBJECT.search(part) and not family_store.child_mentions(part, children)
+            and not _CHILD_SUBJECT.search(part)
+        )
+        pieces = _fact_pieces(_HOUSEHOLD_SUBJECT.sub(" ", subject))
+        if not any(pieces & _fact_pieces(_HOUSEHOLD_SUBJECT.sub(" ", part)) for part in household_clauses):
+            return False, None
+    return True, None
 
 
 def _scoped_retirements(
@@ -398,6 +503,11 @@ async def extract_and_upsert_memories(
                 # Never turn a rejected quote into an unscoped household fact.
                 if not child_id and item.get("child_evidence"):
                     continue
+                if not item.get("child_evidence"):
+                    allowed, inferred_child = _unquoted_memory_scope(item, parent_text, children)
+                    if not allowed:
+                        continue
+                    child_id = inferred_child
                 if _memory_changed(known, current_known, child_id=child_id,
                                    category=item.get("category") or "fact",
                                    key=item.get("key") or "", replaces=item.get("replaces") or ""):
@@ -424,6 +534,13 @@ async def extract_and_upsert_memories(
                     continue
                 if not child_id and item.get("scope") == "child" and grounded.child and not grounded.ambiguous:
                     child_id = grounded.child.get("id")
+                if not child_id and item.get("scope") == "family":
+                    allowed, inferred_child = _unquoted_memory_scope(
+                        {"category": "fact", "key": item.get("topic"), "value": item.get("note")},
+                        parent_text, children,
+                    )
+                    if not allowed or inferred_child:
+                        continue
                 if not child_id and (item.get("scope") in {"child", "unknown"}
                                      or (len(children) > 1 and item.get("scope") != "family")):
                     continue
