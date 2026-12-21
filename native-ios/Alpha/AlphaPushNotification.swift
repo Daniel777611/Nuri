@@ -19,6 +19,37 @@ extension View {
     }
 }
 
+// Resolve the window belonging to this exact workspace. During unlock,
+// launch or a modal transition a different scene may have the key window.
+@MainActor
+private final class AlphaPushHost {
+    weak var anchor: UIView?
+
+    var canPresent: Bool {
+        guard UIApplication.shared.applicationState == .active,
+              UIApplication.shared.isProtectedDataAvailable,
+              let window = anchor?.window, window.isKeyWindow, !window.isHidden,
+              window.windowScene?.activationState == .foregroundActive,
+              let root = window.rootViewController, root.viewIfLoaded?.window === window else { return false }
+        return !root.isBeingDismissed && !root.isBeingPresented &&
+            root.presentedViewController == nil && root.transitionCoordinator == nil
+    }
+}
+
+@MainActor
+private struct AlphaPushAnchor: UIViewRepresentable {
+    let host: AlphaPushHost
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        host.anchor = view
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) { host.anchor = uiView }
+}
+
 @MainActor
 private struct AlphaPushRouting: ViewModifier {
     let userID: String
@@ -32,35 +63,47 @@ private struct AlphaPushRouting: ViewModifier {
     @ObservedObject private var push = AlphaPush.shared
     @Environment(\.scenePhase) private var phase
     @State private var destination: AlphaPushRoute?
-    @State private var queued: AlphaPushRoute?
+    @State private var host = AlphaPushHost()
 
-    private var ready: AlphaPushRoute? {
-        phase == .active && !showingSettings && destination == nil ? queued : nil
+    private struct Presentation: Equatable {
+        let revision: Int
+        let userID: String
+        let token: String
+        let active: Bool
+        let visible: AlphaPushRoute?
     }
 
     func body(content: Content) -> some View {
-        content
-            .task(id: push.routeRevision) {
-                guard !Task.isCancelled, let route = push.takeRoute(userID: userID, token: token) else { return }
-                queued = destination == route ? nil : route
-            }
-            .task(id: ready) {
-                // An article, camera, or another sheet may own presentation.
-                // Wait only for an actual tap. Never force-close the current editor.
-                guard let route = ready else { return }
-                while !Task.isCancelled, queued == route, destination == nil {
-                    let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-                        .first { $0.activationState == .foregroundActive }
-                    if let host = scene?.keyWindow?.rootViewController,
-                       host.presentedViewController == nil, host.transitionCoordinator == nil {
-                        queued = nil
-                        destination = route
-                        return
-                    }
-                    do { try await Task.sleep(nanoseconds: 300_000_000) } catch { return }
+        let request = Presentation(revision: push.routeRevision, userID: userID, token: token,
+                                   active: phase == .active && !showingSettings, visible: destination)
+        return content
+            .background(AlphaPushAnchor(host: host).frame(width: 0, height: 0))
+            .task(id: request) { @MainActor in
+                guard !Task.isCancelled, request.active,
+                      let route = push.pendingDestination(userID: userID, token: token) else { return }
+                if request.visible == route {
+                    _ = push.takeRoute(revision: request.revision, userID: userID, token: token)
+                    return
+                }
+                guard request.visible == nil else { return }
+
+                // Keep the tap in the account-bound queue through view rebuilds.
+                // Let SwiftUI finish activation and any concurrent sheet/alert
+                // presentation, then recheck in the same turn that consumes it.
+                var delay: UInt64 = 150_000_000
+                while !Task.isCancelled {
+                    do { try await Task.sleep(nanoseconds: delay) } catch { return }
+                    delay = 500_000_000
+                    guard !Task.isCancelled, request.revision == push.routeRevision,
+                          phase == .active, destination == nil,
+                          push.pendingDestination(userID: userID, token: token) == route else { return }
+                    guard host.canPresent else { continue }
+                    destination = push.takeRoute(revision: request.revision, userID: userID, token: token)
+                    return
                 }
             }
-            .onChange(of: token) { _ in queued = nil; destination = nil }
+            .onChange(of: token) { _ in destination = nil }
+            .onChange(of: userID) { _ in destination = nil }
             .sheet(item: $destination) { route in
                 NavigationView {
                     AlphaPushDestination(route: route, userID: userID, token: token, aiAllowed: aiAllowed, chinese: chinese,

@@ -325,12 +325,19 @@ final class AlphaPush: ObservableObject {
         routeRevision += 1
     }
 
-    func takeRoute(userID: String, token: String) -> AlphaPushRoute? {
+    func pendingDestination(userID: String, token: String) -> AlphaPushRoute? {
         guard account?.userID == userID, account?.token == token, suspendedToken != token,
-              let pendingRoute else { return nil }
-        self.pendingRoute = nil
-        guard pendingRoute.ownerID == nil || pendingRoute.ownerID == userID else { return nil }
+              let pendingRoute, pendingRoute.ownerID == nil || pendingRoute.ownerID == userID else { return nil }
         return pendingRoute.route
+    }
+
+    // A suspended task from a previous foreground transition must not consume
+    // a newer notification or present anything after sign-out.
+    func takeRoute(revision: Int, userID: String, token: String) -> AlphaPushRoute? {
+        guard routeRevision == revision,
+              let route = pendingDestination(userID: userID, token: token) else { return nil }
+        pendingRoute = nil
+        return route
     }
 
     func mayShowForeground(_ route: AlphaPushRoute) async -> Bool {

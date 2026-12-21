@@ -107,21 +107,31 @@ final class AlphaAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
         AlphaPush.shared.didFailToRegister()
     }
 
+    // Read UIKit's objects on the delegate callback. Only a value route crosses
+    // to the main actor. A tap must not wait for a view, login or network I/O.
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification
-    ) async -> UNNotificationPresentationOptions {
-        guard let route = AlphaPushRoute.read(notification.request.content.userInfo),
-              await AlphaPush.shared.mayShowForeground(route) else { return [] }
-        return [.banner, .list, .sound]
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping @Sendable (UNNotificationPresentationOptions) -> Void
+    ) {
+        guard let route = AlphaPushRoute.read(notification.request.content.userInfo) else {
+            completionHandler([])
+            return
+        }
+        Task { @MainActor in
+            let allowed = await AlphaPush.shared.mayShowForeground(route)
+            completionHandler(allowed ? [.banner, .list, .sound] : [])
+        }
     }
 
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse
-    ) async {
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping @Sendable () -> Void
+    ) {
+        defer { completionHandler() }
         guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
               let route = AlphaPushRoute.read(response.notification.request.content.userInfo) else { return }
-        await AlphaPush.shared.receive(route)
+        Task { @MainActor in AlphaPush.shared.receive(route) }
     }
 }
