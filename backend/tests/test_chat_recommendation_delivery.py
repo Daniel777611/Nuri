@@ -61,7 +61,7 @@ def test_alpha_recommendation_delivers_verified_cards_on_first_reply(monkeypatch
         return {}, [child]
 
     async def privacy(*_args, **_kwargs):
-        return {"allow_external_content_research": False}
+        return {"allow_history_training": kind == "product", "allow_external_content_research": kind == "product"}
 
     def unexpected_generation(*_args, **_kwargs):
         raise AssertionError("A direct recommendation with cards uses the actual lookup result")

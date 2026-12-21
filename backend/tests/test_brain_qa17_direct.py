@@ -100,6 +100,9 @@ def test_two_locations_get_grounded_explanation_not_just_a_shopping_receipt(alph
 @pytest.mark.parametrize("native", [False, True])
 def test_product_links_and_images_are_durable_and_no_second_lookup(alpha, monkeypatch, stream, native):
     session, uid = "fixture-session", "fixture-owner"
+    monkeypatch.setattr(main.stores, "get_privacy", AsyncMock(return_value={
+        "allow_history_training": True, "allow_external_content_research": True,
+    }))
     sb = _Supabase([{"id": session, "user_id": uid, "created_at": "2026-11-01T00:00:00+00:00"}])
     _install_turn_dependencies(monkeypatch, [])
     monkeypatch.setattr(main, "_get_supabase", lambda: sb)

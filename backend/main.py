@@ -62,7 +62,7 @@ from backend.nuri_core import image_input as core_image_input
 from backend import apple_auth, google_auth, push_branches
 from backend import alpha_chat_media, alpha_nearby_events, alpha_realtime, alpha_usage, community, push_narration, reply_speech
 from backend import product_recommendations
-from backend.product_comparison import ProductLookup, lookup_product_comparison, product_lookup_reply
+from backend.product_comparison import ProductLookup, is_product_request, lookup_product_comparison, product_lookup_reply
 from backend.display_name import CHINESE_NAME_TOO_LONG, exceeds_chinese_name_limit, generated_display_name
 from backend import (
     account_deletion, billing, email_verification, llm_usage, locales, mailer, memstore, openai_billing, push_apns,
@@ -6019,6 +6019,7 @@ async def _reply_context_four_model(
     ports = _core_ports()
     turn_ports = replace_dataclass(
         ports,
+        settings={**ports.settings, "product_turn": _is_product_turn(body, turn)},
         conversation_state=lambda sid: _turn_state(turn, sid, ports.conversation_state),
         age_label=lambda birth: core_family_store.stage_label(birth, on=local_day),
         age_months=lambda birth: core_family_store.age_in_months(birth, on=local_day),
@@ -6558,6 +6559,15 @@ async def _require_chat_allowance(session_id: str, body: "UserMessageIn", uid: s
     raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, "DAILY_QUOTA_REACHED")
 
 
+def _is_product_turn(body: UserMessageIn, turn: _Turn) -> bool:
+    """Recognize shopping even if the client omitted or declined the capability."""
+    if not runtime.alpha_features_available() or not body.text or body.image_base64:
+        return False
+    if product_recommendations.requested_recommendations(body.text, turn.msgs):
+        return True
+    return is_product_request(body.text) and "video" not in _turn_media_kinds(body, turn)
+
+
 def _turn_shopping_enabled(body: UserMessageIn) -> bool:
     return bool(runtime.alpha_features_available() and body.compare_products and body.text
                 and not body.image_base64 and not reviewed_content.skip_optional_search(body.text))
@@ -6577,8 +6587,25 @@ def _turn_product_recommendations(body: UserMessageIn, turn: _Turn) -> product_r
     return None
 
 
-async def _find_turn_products(body: UserMessageIn):
-    if not _turn_shopping_enabled(body):
+async def _product_research_permitted(uid: str) -> bool:
+    """A client feature flag cannot authorize a merchant request after revocation."""
+    if not uid:
+        return False
+    try:
+        async with asyncio.timeout(2):
+            privacy = await stores.get_privacy(uid, fail_closed=True)
+        return (not privacy.get(stores.PRIVACY_STORAGE_UNAVAILABLE)
+                and privacy.get("allow_history_training") is True
+                and privacy.get("allow_external_content_research") is True)
+    except Exception as exc:
+        logger.warning("product_privacy_unavailable", extra={"error_type": type(exc).__name__})
+        return False
+
+
+async def _find_turn_products(body: UserMessageIn, uid: str):
+    if not _turn_shopping_enabled(body) or not is_product_request(body.text):
+        return None
+    if not await _product_research_permitted(uid):
         return None
     locale = (body.client_context.locale if body.client_context else None) or "en"
     comparison = await lookup_product_comparison(body.text, locale)
@@ -6594,20 +6621,21 @@ def _shopping_safe(rc: _ReplyContext) -> bool:
     return getattr(rc.evidence, "risk_tier", "none") == "none"
 
 
-async def _find_turn_attachment(body: UserMessageIn, rc: _ReplyContext, ai_text: str,
-                                recommendations: product_recommendations.DiscoveryRequest | None,
-                                media: dict | None):
-    if recommendations and _shopping_safe(rc):
-        try:
-            locale = (body.client_context.locale if body.client_context else None) or "en"
-            options = {} if body.compare_products else {"catalog_only": True}
-            if transition := await product_recommendations.recommendation_transition(
-                recommendations, ai_text, locale=locale, **options,
-            ):
-                return transition
-        except Exception as exc:
-            logger.warning("alpha_product_recommendations_unavailable", extra={"error_type": type(exc).__name__})
-    return media
+async def _find_turn_attachment(body: UserMessageIn, turn: _Turn, rc: _ReplyContext,
+                                recommendations: product_recommendations.DiscoveryRequest):
+    if not _shopping_safe(rc):
+        return None
+    if body.compare_products and not await _product_research_permitted(turn.owner_uid):
+        return None
+    try:
+        locale = (body.client_context.locale if body.client_context else None) or "en"
+        options = {} if body.compare_products else {"catalog_only": True}
+        return await product_recommendations.recommendation_transition(
+            recommendations, "", locale=locale, **options,
+        )
+    except Exception as exc:
+        logger.warning("alpha_product_recommendations_unavailable", extra={"error_type": type(exc).__name__})
+        return None
 
 
 def _turn_media_kinds(body: UserMessageIn, turn: _Turn) -> tuple[str, ...]:
@@ -6689,7 +6717,7 @@ async def _resource_answer(body: UserMessageIn, rc: _ReplyContext, kinds: tuple[
     if risk in {"medical", "referral"} and (not media or media.get("catalog") != "cdc_milestones"):
         return None
     locale = _product_language(body) if recommendations else (body.client_context.locale if body.client_context else None) or "en"
-    if recommendations and not body.compare_products and not media:
+    if recommendations and not media:
         return None
     # A list alone cannot answer a choice between situations. Let Brain V2
     # explain the trade-off using the actual candidates, then attach them.
@@ -6733,7 +6761,7 @@ async def _chat_resources(body: UserMessageIn, turn: _Turn, rc: _ReplyContext, k
                           recommendations: product_recommendations.DiscoveryRequest | None) -> dict | None:
     """Resolve once, so mixed replies, streaming completion and replay refer to the same offers."""
     if recommendations:
-        return await _find_turn_attachment(body, rc, "", recommendations, None)
+        return await _find_turn_attachment(body, turn, rc, recommendations)
     return await _find_turn_chat_media(body, turn, rc, kinds)
 
 
@@ -6783,7 +6811,7 @@ async def post_message(
                 turn.msgs, turn.fix_text, turn.owner_uid,
                 operation_id=turn.user_msg["id"],
             )
-        elif not recommendations and "video" not in kinds and (product := await _find_turn_products(body)):
+        elif not recommendations and "video" not in kinds and (product := await _find_turn_products(body, turn.owner_uid)):
             ai_text, transition = product.reply, product.transition
         elif oai:
             rc = await _reply_context(turn, body, metrics)
@@ -6950,7 +6978,7 @@ async def post_message_stream(
                     operation_id=turn.user_msg["id"],
                 )
                 yield _sse({"type": "delta", "text": ai_text})
-            elif not recommendations and "video" not in kinds and (product := await _find_turn_products(body)):
+            elif not recommendations and "video" not in kinds and (product := await _find_turn_products(body, turn.owner_uid)):
                 ai_text, transition = product.reply, product.transition
                 yield _sse({"type": "delta", "text": ai_text})
             elif aoai:

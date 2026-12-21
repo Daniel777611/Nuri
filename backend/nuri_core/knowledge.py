@@ -98,7 +98,10 @@ async def decide(
     # A mixed request supersedes the router's potentially stale topic. The
     # media path handles the accepted query; keep mandatory safety sources.
     declined_web = blocked or (not verdict.require_sources and bool(selection))
-    needs_web = route_wants_web and not declined_web
+    # A product turn has a dedicated, consent-checked merchant path. Do not
+    # repeat it through general web search or weaken mandatory safety retrieval.
+    product_turn = ports.setting("product_turn", False) and not verdict.require_sources
+    needs_web = route_wants_web and not declined_web and not product_turn
     # A direct request for a source may be missed by the router. Recover only
     # the private, reviewed pool; public search remains under the route gate.
     needs_reviewed = not blocked and bool(pool_query) and (route_wants_web or (
@@ -135,6 +138,8 @@ async def decide(
         retrieved.append("web")
     elif declined_web and route_wants_web:
         skipped["web"] = "user_declined"
+    elif product_turn and route_wants_web:
+        skipped["web"] = "product_turn"
     elif route_wants_web:
         skipped["web"] = "no_results"
     else:
