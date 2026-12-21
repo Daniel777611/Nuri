@@ -140,7 +140,7 @@ async def run_turn_context(
     elif not skip_recall:
         # A later turn may read a family cache filled before the correction.
         # Never mutate that shared object, mix siblings, or trim standing rules.
-        claims = (summary_facts.recent_claims(parent_history) if len(children) <= 1
+        claims = (summary_facts.recent_claims(parent_history, children) if len(children) <= 1
                   else summary_facts.recent_child_claims(parent_history, children).get(target_id, {}))
         if claims:
             state_block = summary_facts.compatible_summary(state_block, claims)

@@ -183,8 +183,9 @@ async def _history_context(sb, uid: str, session_id: str | None, children: list[
     rows = [row for row in rows if row.get("transition_kind") not in {"_nuri_generation_claim", "memory_context"}]
     parent = [i for i, row in enumerate(rows) if row.get("role") == "user"]
     query = (rows[parent[-1]].get("text") or "") if parent else ""
+    subject = brain_v2.ground_turn(rows, query, children) if parent else None
     correction = None
-    if parent and brain_v2.ground_turn(rows, query, children).corrected:
+    if subject and subject.corrected:
         correction = parent[-1]
     elif len(parent) > 1 and brain_v2.follows_correction(rows, query, children):
         correction = parent[-2]
@@ -192,7 +193,8 @@ async def _history_context(sb, uid: str, session_id: str | None, children: list[
         # Match typed chat while extraction is pending: preserve the correction
         # itself and current constraints, not the prose it just contradicted.
         rows = rows[correction:]
-    if correction is not None:
+    skip_recall = correction is not None or (subject is not None and subject.ambiguous)
+    if skip_recall:
         recalled = asyncio.sleep(0, result=("", ""))
     elif len(children) > 1:
         recalled = _recall(uid, query, children, child_claims=summary_facts.recent_child_claims(rows, children))
@@ -202,10 +204,10 @@ async def _history_context(sb, uid: str, session_id: str | None, children: list[
         family_store.voice_standing_context(uid, children),
         recalled,
         _compatible_summary(sb, uid, session_id, children, truncated)
-        if not boundary and correction is None else asyncio.sleep(0, result=""),
+        if not boundary and not skip_recall else asyncio.sleep(0, result=""),
     )
     if len(children) <= 1:
-        claims = summary_facts.recent_claims(rows)
+        claims = summary_facts.recent_claims(rows, children)
         summary = summary_facts.compatible_summary(summary, claims)
         related = summary_facts.compatible_memories(related, claims)
         general = summary_facts.compatible_memories(general, claims)

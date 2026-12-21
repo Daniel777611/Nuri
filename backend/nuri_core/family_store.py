@@ -1114,7 +1114,7 @@ def _rejected_subject(text: str, children: list[dict], history=()) -> bool:
     from backend.nuri_core.brain_v2 import ground_turn
 
     subject = ground_turn(history, text, children)
-    return subject.non_individual or (subject.ambiguous and (subject.corrected or len(children) == 1))
+    return subject.unbound_facts or (subject.ambiguous and (subject.corrected or len(children) == 1))
 
 
 def _resolved_follow_up_ids(

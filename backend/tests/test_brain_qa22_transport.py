@@ -91,6 +91,11 @@ def test_later_turn_model_input_and_retry(env, monkeypatch, stream, corrected, s
     ("Can both kids attend?", "那他呢？", False),
     ("两个孩子一起去。", "Luna要带什么？", True),
     ("", "他还能去吗？", True),
+    ("", "Milo没报名。我想问朋友的孩子，周末怎么安排？", False),
+    ("", "Milo is staying home. How can both kids practice?", False),
+    ("Milo没去。朋友的孩子要去。", "那他呢？", False),
+    ("", "朋友的孩子没去。Milo周末去吗？", True),
+    ("", "Milo和其他孩子一起玩吗？", True),
 ])
 def test_subject_change_at_model_boundary(env, monkeypatch, stream, pivot, question, personal):
     earlier = ["Milo想参加。"] + ([pivot] if pivot else [])

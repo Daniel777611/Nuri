@@ -158,7 +158,7 @@ def source_stamp(uid, children, history, question, reply):
     named = family_store.child_mentions(reply, children)
     if named:
         asked = family_store.child_mentions(question, children)
-        if grounding.corrected or len(asked) < 2 or any(c not in asked for c in named):
+        if grounding.unbound_facts or grounding.corrected or len(asked) < 2 or any(c not in asked for c in named):
             return "unconfirmed"
         if len({c["nickname"].strip().casefold() for c in asked}) != len(asked):
             return "unconfirmed"

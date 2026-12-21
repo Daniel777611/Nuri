@@ -246,7 +246,7 @@ def _memory_child_id(item: dict, parent_text: str, children: list[dict]) -> Opti
             return None
         offset = parent_text.find(quote, offset + 1)
     target = brain_v2.ground_turn([], parent_text, children)
-    if target.corrected and target.child != child:
+    if target.unbound_facts or (target.corrected and target.child != child):
         return None
     name = str(child.get("nickname") or "")
     if sum(char.isalnum() for char in quote) < sum(char.isalnum() for char in name) + 2:
@@ -360,7 +360,7 @@ def _scoped_retirements(
 ) -> list[dict]:
     targets = family_store.child_mentions(parent_text, children)
     grounded = brain_v2.ground_turn([], parent_text, children)
-    if targets and grounded.ambiguous:
+    if grounded.unbound_facts or (targets and grounded.ambiguous):
         return []
     child_id = str((grounded.child or {}).get("id") or "")
     out = []
@@ -483,7 +483,7 @@ async def extract_and_upsert_memories(
         grounded = brain_v2.ground_turn(history, parent_text, children)
         # Neither a model's guessed scope nor a one-child roster is evidence
         # for writing, retiring or scheduling against a different subject.
-        if grounded.non_individual or (grounded.ambiguous and len(children) == 1):
+        if grounded.unbound_facts or (grounded.ambiguous and len(children) == 1):
             return
         conflicting_scopes: set[Optional[str]] = set()
         if memories or retire:

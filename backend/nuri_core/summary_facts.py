@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Sequence
 
-from backend.nuri_core import family_store
+from backend.nuri_core import brain_v2, family_store
 
 # These are short, explicit alternatives, not general natural language inference.
 # Keep spaces inside English terms and match the *whole* replacement.
@@ -132,8 +132,16 @@ def _recent_parents(rows: Sequence[dict], *, whole: bool = False) -> Iterable[st
     return reversed(parents)
 
 
-def recent_claims(rows: Sequence[dict]) -> dict[str, bool]:
-    return _claims(_recent_parents(rows))
+def recent_claims(rows: Sequence[dict], children: Sequence[dict] = ()) -> dict[str, bool]:
+    if not children:
+        return _claims(_recent_parents(rows))
+    # Do not crop away a different subject at the character budget boundary.
+    statements = []
+    for text in _recent_parents(rows, whole=True):
+        normalized = _normalize(text)
+        if any(p.search(normalized) for p in (_DENIAL, _EN_PAIR, _EN_REVERSE)):
+            statements.append(brain_v2.correction_source(text, children))
+    return _claims(statements)
 
 
 _SUBJECT_PREFIX = re.compile(

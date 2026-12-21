@@ -20,6 +20,13 @@ class TurnGrounding:
     corrected: bool = False
     direct_task: bool = False
     non_individual: bool = False
+    # A final, explicit question can name a child without making the
+    # preceding statements about someone else evidence for that child.
+    mixed_subjects: bool = False
+
+    @property
+    def unbound_facts(self) -> bool:
+        return self.non_individual or self.mixed_subjects
 
     def instruction(self) -> str:
         if self.non_individual:
@@ -65,16 +72,29 @@ _OWN_CHILD = re.compile(
 )
 # A plurality or a third-party child is not the sole child on file. These
 # phrases also stop a subsequent pronoun reaching back past this turn.
-_NON_INDIVIDUAL = re.compile(
+_GROUP = re.compile(
     rf"[他她][们們俩倆]|{_CHILD}[们們俩倆]|"
-    rf"(?:[两兩二三四五几幾多2-9][个個位名]?|[俩倆]|所有|每[个個]|其他)\s*{_CHILD}|"
+    rf"(?:[两兩二三四五几幾多2-9][个個位名]?|[俩倆]|所有|每[个個])\s*{_CHILD}|"
+    r"\b(?:they|them)\b|\b(?:kids|children|babies|siblings|twins)\b(?!['’])", re.I,
+)
+_OUTSIDE_CHILD = re.compile(
     rf"(?:朋友|同事|同学|同學|邻居|鄰居|亲戚|親戚|[別别]人)(?:家(?:的)?|的)\s*{_CHILD}|"
-    r"\b(?:they|them|kids|children|babies|siblings|twins|"
-    r"(?:friend|neighbou?r|colleague|cousin|someone else)['’]s (?:child|kid|baby|son|daughter))\b", re.I,
+    r"\b(?:friend|neighbou?r|colleague|cousin|someone else)['’]s (?:child|kid|baby|son|daughter)\b", re.I,
 )
 _COMPANIONS = re.compile(
     rf"[和跟与與](?:其[它他]|[别別]的){_CHILD}[们們]?|"
     r"\b(?:with|join) (?:them|(?:the )?(?:other )?(?:kids|children))\b", re.I,
+)
+_OTHER_CHILD = re.compile(
+    rf"(?:另(?:外)?一[个個]|其他|[别別]的|[换換]一?[个個])\s*{_CHILD}|"
+    r"\b(?:other|another) (?:child|kid|baby)\b", re.I,
+)
+_PEER_OF_NAME = re.compile(
+    r"\s*(?:的(?:朋友|同学|同學|同伴)|['’]s\s+(?:friend|classmate|teammate)\b)", re.I,
+)
+_BACK_TO_NAME = re.compile(
+    r"[。.!?！？;；,，\n]\s*(?:那|我家|现在|現在|说回|說回|我想问|我想問|"
+    r"(?:what|how) about |as for |now )?\s*$", re.I,
 )
 _EN_REJECT = r"\b(?:not(?: (?:talking|asking) about)?|(?:did|do)(?:n['’]t| not) mean)\b"
 _NEGATED_HEAD = re.compile(rf"(?:(?<!是)不是|并非|说的不是|没说是|{_EN_REJECT})", re.I)
@@ -86,8 +106,7 @@ _AFFIRMED_NAME = re.compile(r"(?:说的是|說的是|指的是|我指的是|我�
 _TARGET_RESET = re.compile(
     r"(?:(?<!是)不是|并非|不说|别说|不再说|没说是)\s*(?:在说|在问|指的?是?)?\s*"
     r"(?:他|她|(?:前面)?[这那]个(?:孩子|宝宝))|"
-    r"(?:另一个|另外一个|其他|别的|换个|换一个)\s*(?:孩子|宝宝)|"
-    rf"{_EN_REJECT}\s+(?:him|her|(?:this|that) child)\b|\b(?:my |the )?other child\b", re.I,
+    rf"{_EN_REJECT}\s+(?:him|her|(?:this|that) child)\b|{_OTHER_CHILD.pattern}", re.I,
 )
 _TOPIC_RESET = re.compile(r"换个(?:话题|问题)|说点别的|\b(?:different topic|switch topics)\b", re.I)
 _FRESH_REFERENCE = timedelta(hours=24)
@@ -282,11 +301,25 @@ def _recent_parent_texts(history: Sequence[dict], text: str):
         yield str(message.get("text") or "").strip()
 
 
+def correction_source(text: str, children: Sequence[dict]) -> str:
+    """In a mixed message only a separate, named statement can override recall."""
+    if not text or not children or not ground_turn([], text, children).unbound_facts:
+        return text
+    parts = []
+    for sentence in re.findall(r"[^。.!！?？;；\n]+[?？]?", text):
+        if not family_store.child_mentions(sentence, list(children)):
+            continue
+        subject = ground_turn([], sentence, children)
+        if subject.child and not subject.unbound_facts:
+            parts.append(sentence)
+    return "。".join(parts)
+
+
 def follows_correction(history: Sequence[dict], text: str, children: Sequence[dict]) -> bool:
     """Protect the immediate follow-up while memory extraction is asynchronous."""
     if _TOPIC_RESET.search(text) or _TARGET_RESET.search(text):
         return False
-    prior = next(_recent_parent_texts(history, text), "")
+    prior = correction_source(next(_recent_parent_texts(history, text), ""), children)
     if not (_CORRECTION.search(prior) or _DENIES_REASON.search(prior)):
         return False
     previous = family_store.child_mentions(prior, list(children))
@@ -341,11 +374,34 @@ def _unnamed_boundary(text: str, multiple: bool) -> TurnGrounding | None:
     subject = _COMPANIONS.sub(" ", text) if single else text
     if _TARGET_RESET.search(subject):
         return TurnGrounding(ambiguous=True, corrected=True)
-    if _NON_INDIVIDUAL.search(subject):
+    if _GROUP.search(subject) or _OUTSIDE_CHILD.search(subject):
         return TurnGrounding(ambiguous=True, non_individual=True)
     if multiple and not single and _GENERIC_CHILD.search(text):
         return TurnGrounding(ambiguous=True)
     return None
+
+
+def _other_subject_end(text: str, spans: list[tuple[int, int, int]]) -> int:
+    """Locate the last unbound subject without treating nicknames as prose."""
+    # Mask without changing offsets. A playmate in "Milo plays with other
+    # kids" is not a subject change, but "Milo's friend" is not Milo.
+    masked = list(text)
+    last = 0
+    for start, end, _ in spans:
+        masked[start:end] = " " * (end - start)
+        peer = _PEER_OF_NAME.match(text, end)
+        if peer:
+            last = peer.end()
+    prose = _COMPANIONS.sub(lambda m: " " * len(m[0]), "".join(masked))
+    # "Both kids" can summarize an explicitly named pair; a third party
+    # cannot. Existing group receipts still require both names in the reply.
+    patterns = [_OUTSIDE_CHILD, _OTHER_CHILD]
+    if len({index for _, _, index in spans}) == 1:
+        patterns.append(_GROUP)
+    for pattern in patterns:
+        for match in pattern.finditer(prose):
+            last = max(last, match.end())
+    return last
 
 
 def ground_turn(history: Sequence[dict], user_text: str, children: Sequence[dict]) -> TurnGrounding:
@@ -356,6 +412,18 @@ def ground_turn(history: Sequence[dict], user_text: str, children: Sequence[dict
     corrected = bool(_CORRECTION.search(text))
     direct = bool(_DIRECT.search(text))
     if mentioned:
+        other_end = _other_subject_end(text, spans)
+        if other_end:
+            # A same-name outsider ("my friend's child Milo") and a group
+            # cannot be assigned the one matching profile. Permit returning
+            # to a named child only at a new clause, not by name order alone.
+            if (len(mentioned) == 1 and _BACK_TO_NAME.search(text[other_end:spans[-1][0]])
+                    and not _negated_child_indexes(text, spans)):
+                return TurnGrounding(mentioned[0], corrected=bool(_CORRECTION.search(text, spans[-1][0])),
+                                     direct_task=direct,
+                                     mixed_subjects=True)
+            return TurnGrounding(ambiguous=True, non_individual=True, corrected=corrected,
+                                 direct_task=direct)
         # “不是小满” is evidence *against* selecting that profile. Do not
         # infer a sibling merely by elimination, even in a two-child family.
         excluded = _negated_child_indexes(text, spans)
