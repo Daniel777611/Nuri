@@ -1264,7 +1264,7 @@ async def close_resolved_follow_ups(
         return 0
 
 
-async def follow_up_still_pending(user_id: str, item: dict) -> bool:
+async def follow_up_still_pending(user_id: str, item: dict, *, draft: str = "") -> bool:
     """Recheck a composed check-in immediately before delivery.
 
     A false or uncertain read must suppress sending. The caller still owns the
@@ -1278,7 +1278,7 @@ async def follow_up_still_pending(user_id: str, item: dict) -> bool:
     try:
         expected_status = "dispatching" if item.get("_claimed") else "pending"
         res = await anyio.to_thread.run_sync(
-            lambda: sb.table("follow_ups").select("id,child_id,topic,due_at,status,created_at")
+            lambda: sb.table("follow_ups").select("id,child_id,topic,note,due_at,status,created_at")
             .eq("id", item["id"]).eq("user_id", user_id)
             .eq("status", expected_status).maybe_single().execute()
         )
@@ -1288,6 +1288,8 @@ async def follow_up_still_pending(user_id: str, item: dict) -> bool:
         if expected_status == "dispatching" and await _asked_within_day(sb, user_id):
             return False
         if str(row.get("topic") or "") != str(item.get("topic") or ""):
+            return False
+        if row.get("note") != item.get("note"):
             return False
         due = datetime.fromisoformat(str(row.get("due_at") or "").replace("Z", "+00:00"))
         if due > datetime.now(timezone.utc):
@@ -1324,6 +1326,7 @@ async def follow_up_still_pending(user_id: str, item: dict) -> bool:
             .eq("user_id", user_id).order("created_at", desc=True).limit(2).execute()
         )
         children = await load_children(user_id)
+        later_turns = []
         for session in sessions.data or []:
             messages = await anyio.to_thread.run_sync(
                 lambda sid=session["id"]: sb.table("chat_messages").select("text,created_at")
@@ -1339,6 +1342,7 @@ async def follow_up_still_pending(user_id: str, item: dict) -> bool:
                 message_time = _resolution_time(message.get("created_at"))
                 if message_time <= item_time:
                     continue
+                later_turns.append((message_time, message))
                 text = str(message.get("text") or "")
                 matched = _resolved_follow_up_ids(
                     text, children, pending_rows,
@@ -1363,6 +1367,17 @@ async def follow_up_still_pending(user_id: str, item: dict) -> bool:
                     if (topic in prior_text and _recent_resolution_context(prior, message)
                             and _rejected_subject(prior_text, children)):
                         return False
+        if later_turns and row.get("child_id"):
+            # Keep conversational resolution local to each session, but apply
+            # explicit named corrections in event order even across sessions.
+            # Delayed import: summary_facts uses this store's name matching.
+            from backend.nuri_core import summary_facts
+
+            if not summary_facts.compatible_check_in(
+                later_turns, children, str(row["child_id"]),
+                (row.get("topic") or "", row.get("note") or "", draft),
+            ):
+                return False
         if item.get("_claimed"):
             # The chat/background writer can close or revise the reminder while
             # we read the sessions. Never send a draft for a different snapshot.

@@ -46,7 +46,7 @@ def test_proactive_delivery(monkeypatch, change):
     assert compose.await_count == int(change not in {"opted_out", "unavailable", "no_opt_in"})
     if change == "ok":
         smtp.assert_called_once_with("parent@example.test", "NURI 想问问你", "Synthetic check-in")
-        current.assert_awaited_once_with("u1", notice)
+        current.assert_awaited_once_with("u1", notice, draft="Synthetic check-in")
         asked.assert_awaited_once()
     else:
         smtp.assert_not_called()

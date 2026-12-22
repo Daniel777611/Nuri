@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Sequence
+from datetime import datetime
 
 from backend.nuri_core import brain_v2, family_store
 
@@ -249,6 +250,27 @@ def compatible_summary(summary: str, claims: dict[str, bool]) -> str:
     if not summary or not claims:
         return summary
     return summary if _matches(_normalize(summary), claims, require_new=False) else ""
+
+
+def compatible_check_in(
+    turns: Sequence[tuple[datetime, dict]], children: list[dict], child_id: str,
+    fields: Sequence[str],
+) -> bool:
+    """Check every post-creation parent turn in the bounded dispatch window."""
+    latest: dict[str, datetime] = {}
+    for moment, message in sorted(turns, key=lambda pair: pair[0], reverse=True):
+        # The reply prompt can crop history. A delivery check cannot silently
+        # lose an earlier correction or truncate an ambiguous subject.
+        if len(message.get("text") or "") > _RECENT_PARENT_CHARS:
+            return False
+        claims = recent_child_claims([message], children).get(child_id, {})
+        # A newer reversal supersedes the old value. In a tie neither
+        # session wins: a draft must agree with both statements.
+        relevant = {term: value for term, value in claims.items()
+                    if latest.setdefault(term, moment) == moment}
+        if relevant and any(field and not compatible_summary(field, relevant) for field in fields):
+            return False
+    return True
 
 
 def compatible_memories(block: str, claims: dict[str, bool]) -> str:

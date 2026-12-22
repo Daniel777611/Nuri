@@ -9700,7 +9700,7 @@ async def admin_trigger_daily_push(_: None = Depends(_require_admin)):
                         continue
                     if not await _daily_contact_allowed(sb, uid, user["email"]):
                         continue
-                    if not await core_family_store.follow_up_still_pending(uid, follow_up):
+                    if not await core_family_store.follow_up_still_pending(uid, follow_up, draft=text):
                         continue
                     if not await _daily_contact_allowed(sb, uid, user["email"]):
                         continue
