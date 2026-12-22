@@ -284,7 +284,7 @@ _INSTRUCTIONS = """把家长选择的 NURI 答复整理成可执行、适合打�
 
 
 _MINUTE_RANGE = re.compile(
-    r"(?<![\d:：.])(?:第\s*)?(\d{1,3})\s*[-–—~～至到]\s*(\d{1,3})\s*"
+    r"(?<![\d.])(?<!\d[:：])(?:第\s*)?(\d{1,3})\s*[-–—~～至到]\s*(\d{1,3})\s*"
     r"(分钟|分鐘|min(?:ute)?s?\b)", re.I,
 )
 
@@ -297,6 +297,9 @@ def _time_slots(reply: str) -> list[str]:
     slots = []
     end = 0
     for match in matches:
+        # "步骤：0–3分钟" starts a slot. "9: 00–3分钟" starts with a clock.
+        if re.search(r"\d[ \t]*[:：][ \t]*$", reply[max(0, match.start() - 16):match.start()]):
+            return []
         start, stop = map(int, match.group(1, 2))
         if start != end or stop <= start:
             return []

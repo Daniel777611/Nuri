@@ -144,3 +144,20 @@ def test_alternate_plans_keep_matching_times_without_duplicate_columns(api, sour
 def test_explicit_time_column_removal_is_not_format_only(api, instruction):
     result = _request(api, CLOCK, instruction, _plan())
     assert result.status_code == 200 and result.json()["plans"] == [_plan()]
+
+
+@pytest.mark.parametrize("instruction,slots", [
+    ("压缩到两步：0-2分钟，2-4分钟。", ["0–2分钟", "2–4分钟"]),
+    ("換成兩步：0-2分鐘，2-4分鐘。", ["0–2分鐘", "2–4分鐘"]),
+    ("Two steps:0–2 min, 2–4 min.", ["0–2 min", "2–4 min"]),
+    ("安排：0-2分钟，接着：2-4分钟。", ["0–2分钟", "2–4分钟"]),
+])
+def test_adjacent_label_colon_is_not_a_wall_clock(api, instruction, slots):
+    result = _request(api, "共三步：" + MINUTES, instruction, _plan(length=2))
+    assert result.status_code == 200
+    assert [r[0] for r in result.json()["plans"][0]["rows"]] == slots
+
+
+@pytest.mark.parametrize("prefix", ["9:", "09：", "9: ", "9：  ", "1.", "09 : "])
+def test_no_partial_minute_timeline_from_clock_or_decimal(prefix):
+    assert plans._time_slots(prefix + "00-3分钟，3-5分钟") == []
