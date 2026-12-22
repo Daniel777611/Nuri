@@ -1,0 +1,202 @@
+#if !targetEnvironment(simulator)
+#error("Offline QA is simulator-only")
+#endif
+
+// Fixtures live exclusively in an unsigned simulator copy. NO real products,
+// remote calls, existing accounts, purchase links, push or model requests.
+final class ProductFixture: URLProtocol {
+    static let scenario = ProcessInfo.processInfo.arguments.first {
+        ["ready","swipe","catalog","off","historyOff","history","empty","unavailable",
+         "badImage","noImage","http","fallback","noConsent","denied"].contains($0)
+    } ?? "ready"
+    static let account = "qa-" + UUID().uuidString.lowercased()
+    static let sessionID = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
+    static let question = scenario == "catalog" ? "请给我这两本书的商品链接。" : "这本绘本在哪里买更划算？"
+    static let photos = [
+        "https://i5.walmartimages.com/asr/qa-orchard-1.png",
+        "https://target.scene7.com/is/image/Target/qa-orchard-2.png",
+        "https://m.media-amazon.com/images/I/qa-orchard-3.png"
+    ]
+    private static let lock = NSLock()
+    private static var firstTurn: String?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    // Deliberately non-square local PNGs. The spine and colored corners make
+    // cropping or a reused thumbnail easy to spot in the simulator.
+    private static func artwork(_ index: Int) -> Data {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        return UIGraphicsImageRenderer(size: CGSize(width: 120, height: 148), format: format).pngData { context in
+            let g = context.cgContext
+            let colors: [UIColor] = [.systemTeal, .systemOrange, .systemIndigo]
+            g.setFillColor(colors[index].cgColor)
+            g.fill(CGRect(x: 0, y: 0, width: 120, height: 148))
+            g.setFillColor(UIColor.black.withAlphaComponent(0.16).cgColor)
+            g.fill(CGRect(x: 0, y: 0, width: 7, height: 148))
+            g.setFillColor(UIColor.white.withAlphaComponent(0.92).cgColor)
+            g.fillEllipse(in: CGRect(x: 17, y: 30, width: 92, height: 92))
+            g.setFillColor(UIColor.brown.cgColor)
+            g.fill(CGRect(x: 57, y: 76, width: 11, height: 42))
+            g.setFillColor(UIColor.systemGreen.cgColor)
+            for (x,y) in [(29,57), (55,57), (42,39)] {
+                g.fillEllipse(in: CGRect(x: CGFloat(x), y: CGFloat(y), width: 40, height: 40))
+            }
+            g.setFillColor(UIColor.systemRed.cgColor)
+            for (x,y) in [(51,53), (72,62), (41,73), (63,80)] {
+                g.fillEllipse(in: CGRect(x: CGFloat(x), y: CGFloat(y), width: 9, height: 9))
+            }
+            g.setFillColor(UIColor.white.cgColor)
+            for i in 0...index {
+                g.fillEllipse(in: CGRect(x: CGFloat(58 - 7 * index + 14 * i), y: 129, width: 9, height: 9))
+            }
+        }
+    }
+
+    override func startLoading() {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        let url = request.url!
+        let s = Self.scenario
+        let auth = request.value(forHTTPHeaderField: "Authorization")
+        let closed = ["off","historyOff","noConsent","denied"].contains(s)
+        func send(_ data: Data, _ type: String = "application/json", _ status: Int = 200) {
+            let headers = ["Content-Type": type, "Content-Length": String(data.count)]
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
+            client!.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client!.urlProtocol(self, didLoad: data)
+            client!.urlProtocolDidFinishLoading(self)
+        }
+        func json(_ object: Any) -> Data { try! JSONSerialization.data(withJSONObject: object) }
+        guard url.host == "offline.invalid" else {
+            precondition(!closed && auth == nil && request.value(forHTTPHeaderField: "Cookie") == nil)
+            guard let idx = Self.photos.firstIndex(of: url.absoluteString) else { preconditionFailure("Unexpected resource") }
+            if s == "badImage" && idx == 0 { send(Data(), "image/png", 404); return }
+            send(Self.artwork(idx), "image/png")
+            return
+        }
+        precondition(auth == "Bearer " + Self.account)
+        if url.path == "/api/privacy" {
+            precondition(s != "noConsent" && s != "denied")
+            send(json(["allow_history_training": true, "allow_external_content_research": !closed]))
+            return
+        }
+        if url.path == "/api/chat/sessions" || url.path == "/api/chat/main/preview" {
+            send(json(["id": Self.sessionID, "session_id": Self.sessionID]))
+            return
+        }
+        let path = "/api/chat/sessions/\(Self.sessionID)/messages"
+        precondition(url.path == path || url.path == path + "/stream")
+        let status = s == "catalog" ? "links_only" : s == "empty" ? "no_results" : s == "unavailable" ? "unavailable" : "ready"
+        let shops = ["Walmart", "Target", "Amazon"]
+        let pages = ["https://www.walmart.com/ip/qa-orchard/10000001", "https://www.target.com/p/qa-orchard/-/A-10001", "https://www.amazon.com/dp/B000000001"]
+        let prices = ["7.99","9.50","10.00"]
+        let names = ["小小果园", s == "catalog" ? "苹果树的四季" : "小小果园", "小小果园"]
+        let count = status == "ready" ? 3 : status == "links_only" ? 2 : 0
+        var offers: [[String:Any]] = []
+        var lines: [String] = []
+        for i in 0..<count {
+            var item: [String:Any] = ["title": names[i], "retailer": shops[i], "url": pages[i], "image_url": Self.photos[i]]
+            if s == "noImage" && i == 0 { item["image_url"] = NSNull() }
+            if status == "ready" {
+                item["price_amount"] = prices[i]
+                item["currency"] = "USD"
+                item["availability"] = "in_stock"
+            }
+            offers.append(item)
+            lines.append("\(names[i])\n[商品页](\(pages[i])) · [查看图片](\(Self.photos[i]))")
+        }
+        var transition: [String:Any] = ["kind": "product_comparison", "status": status, "offers": offers]
+        if status == "ready" {
+            transition["checked_at"] = "2026-12-21T16:11:00.000Z"
+            transition["best_price_url"] = pages[0]
+        }
+        let answer = s == "catalog" ? lines.joined(separator: "\n\n") : count > 0 ? "找到了三家商店的同款绘本，价格和库存如下。" : ""
+        func rows(_ turn: String, _ text: String) -> [[String:Any]] {
+            var draft = AlphaChatDraft(text: text, photos: [], locale: Locale(identifier: "zh-CN"))!
+            draft.clientMessageID = turn
+            let ref = AlphaRetryTurn(draft, session: Self.sessionID, afterID: nil)
+            let user: [String:Any] = ["role": "user", "id": ref.userMessageID, "text": text]
+            var reply: [String:Any] = ["role": "ai", "id": ref.replyID, "text": answer, "transition": transition]
+            if s == "off" || s == "noConsent" {
+                reply.removeValue(forKey: "transition")
+                reply["text"] = "未启用联网搜索。你可以先比较各家商店的运费和折扣。"
+            }
+            return [user,reply]
+        }
+        if request.httpMethod == "GET" {
+            let history = ["history","historyOff","denied"].contains(s)
+            send(json(["messages": history ? rows("qa-earlier", Self.question) : []]))
+            return
+        }
+        var data = request.httpBody ?? Data()
+        if data.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = stream.read(&buf, maxLength: buf.count)
+                if n <= 0 { break }
+                data.append(contentsOf: buf.prefix(n))
+            }
+        }
+        let body = try! JSONSerialization.jsonObject(with: data) as! [String:Any]
+        let turn = body["client_message_id"] as! String
+        precondition(closed ? body["compare_products"] == nil : (body["compare_products"] as? Bool == true))
+        if let first = Self.firstTurn {
+            precondition(s == "fallback" && turn == first && url.path == path)
+        }
+        Self.firstTurn = turn
+        if s == "fallback" && url.path.hasSuffix("/stream") {
+            send(Data(), "application/json", 405)
+            return
+        }
+        let pair = rows(turn, body["text"] as! String)
+        var payload: [String:Any] = ["user_message": pair[0], "ai_messages": [pair[1]]]
+        if s == "http" || s == "fallback" {
+            send(json(payload))
+        } else {
+            payload["type"] = "done"
+            let done = "data: " + String(decoding: json(payload), as: UTF8.self) + "\r\n\r\n"
+            send(Data((done + done).utf8), "text/event-stream")
+        }
+    }
+}
+
+struct ProductFixtureRoot: View {
+    @MainActor private func rail(in view: UIView) -> UIScrollView? {
+        if let scroll = view as? UIScrollView, scroll.bounds.width > 160,
+           scroll.contentSize.width > scroll.bounds.width + 80, scroll.bounds.height > 100 {
+            return scroll
+        }
+        for child in view.subviews {
+            if let found = rail(in: child) { return found }
+        }
+        return nil
+    }
+
+    var body: some View {
+        AlphaChat(userID: ProductFixture.account, token: ProductFixture.account, onUnauthorized: {},
+                  aiAllowed: ProductFixture.scenario != "denied", onBack: {})
+            .environment(\.locale, Locale(identifier: "zh-CN"))
+            .environment(\.openURL, OpenURLAction { _ in .discarded })
+            .task { @MainActor in
+                guard ProductFixture.scenario == "swipe" else { return }
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                for _ in 0..<25 {
+                    guard !Task.isCancelled else { return }
+                    for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+                        guard let window = scene.windows.first(where: { $0.isKeyWindow }),
+                              let scroll = rail(in: window) else { continue }
+                        let step = min(220, max(128, (window.bounds.width * 0.49).rounded())) + 8
+                        let x = min(scroll.contentSize.width - scroll.bounds.width, step)
+                        scroll.setContentOffset(CGPoint(x: x, y: scroll.contentOffset.y), animated: true)
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 160_000_000)
+                }
+            }
+    }
+}

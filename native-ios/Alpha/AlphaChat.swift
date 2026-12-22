@@ -118,7 +118,7 @@ struct AlphaChat: View {
                 } else {
                     if let onBack { header(onBack) }
                     if !aiAllowed { consentNotice }
-                    transcript
+                    transcript(width: chat.size.width)
                     // Start opening before the first TextEditor/font layout. Local typing
                     // can overlap the request, but sending still needs a verified session.
                     if model.sessionID != nil || (push == nil && aiAllowed && (model.loading || model.error != nil)) {
@@ -268,7 +268,7 @@ struct AlphaChat: View {
             if branchPresented || model.sessionID != nil {
                 VStack(spacing: 16) {
                     branchHeader
-                    transcript
+                    transcript(width: width)
                 }
                 .padding(.bottom, aiAllowed && model.sessionID != nil ? pushComposerHeight : 0)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -599,7 +599,7 @@ struct AlphaChat: View {
         return model.remoteBranchTurn
     }
 
-    private var transcript: some View {
+    private func transcript(width: CGFloat) -> some View {
         ScrollViewReader { scroll in
             ScrollView {
                 LazyVStack(spacing: push == nil ? 16 : 24) {
@@ -631,7 +631,7 @@ struct AlphaChat: View {
                     ForEach(model.rows) { row in
                         switch row {
                         case .message(let message):
-                            chatMessage(message).id(message.id)
+                            chatMessage(message, width: width).id(message.id)
                                 .disabled(model.sessionID == nil)
                         case .retry(let turn):
                             if aiAllowed { retryBubble(turn) }
@@ -732,9 +732,9 @@ struct AlphaChat: View {
     }
 
     @ViewBuilder
-    private func chatMessage(_ message: AlphaChatMessage) -> some View {
+    private func chatMessage(_ message: AlphaChatMessage, width: CGFloat) -> some View {
 #if !NURI_PUBLIC
-        let products = push == nil && message.role == "ai" ? message.transition?.comparison : nil
+        let products = push == nil && message.role == "ai" ? message.comparison : nil
         let displaysProducts = products != nil
 #else
         let displaysProducts = false
@@ -788,62 +788,95 @@ struct AlphaChat: View {
             let user = message.role == "user"
             let allowActions = !user && message.transition?.kind != "card_opened"
                 && UUID(uuidString: message.id) != nil
-            bubble(user: user, onAvatar: allowActions ? { toggleActions(for: message.id) } : nil) {
-                if message.hasPhotos {
-                    ChatPhotoThumbnails(message: message, model: model) {
-                        stopReading()
-                        selectedPhotoMessage = message
+            let onAvatar: (() -> Void)? = allowActions ? { toggleActions(for: message.id) } : nil
+#if !NURI_PUBLIC
+            let hasCards = products?.offers.isEmpty == false
+            let prose = products?.replyText(message.text) ?? message.text
+#else
+            let hasCards = false
+            let prose = message.text
+#endif
+            let showBubble = !hasCards || message.hasPhotos || prose?.isEmpty == false
+            VStack(alignment: .leading, spacing: 0) {
+                if showBubble {
+                    bubble(user: user, onAvatar: onAvatar) {
+                        if message.hasPhotos {
+                            ChatPhotoThumbnails(message: message, model: model) {
+                                stopReading()
+                                selectedPhotoMessage = message
+                            }
+                        }
+                        if let text = prose, !text.isEmpty, !(message.hasPhotos && text == "[图片]") {
+                            messageText(text, rich: !user, settled: push == nil && !user)
+                        }
+#if !NURI_PUBLIC
+                        if let products, !hasCards, prose?.isEmpty != false {
+                            Text(products.status == "unavailable"
+                                 ? t("Product search is temporarily unavailable.", "商品查询暂时不可用。", "商品查詢暫時不可用。")
+                                 : t("No matching products found.", "未找到匹配的商品。", "未找到符合的商品。"))
+                        }
+#endif
+                        if !hasCards, let title = message.transition?.label, !title.isEmpty {
+                            Text(title).font(.system(size: 14, weight: .medium))
+                        }
+                        if allowActions && !hasCards { chatActions(message) }
                     }
-                }
-                if let text = message.text, !text.isEmpty, !(message.hasPhotos && text == "[图片]") {
-                    messageText(text, rich: !user, settled: push == nil && !user)
                 }
 #if !NURI_PUBLIC
-                if let products {
-                    AlphaProductCards(comparison: products, language: chatLanguage,
-                                      showThumbnails: aiAllowed && scenePhase == .active && model.productImagesAllowed,
-                                      hasReply: message.text?.isEmpty == false)
-                }
-#endif
-                if let title = message.transition?.label, !title.isEmpty {
-                    Text(title).font(.system(size: 14, weight: .medium))
-                }
-                if allowActions {
-                    if actionMessageID == message.id, let text = message.text, !text.isEmpty {
-                        HStack(spacing: 0) {
-                            Spacer()
-                            buttonIcon("doc.on.doc", label: t("Copy reply", "复制回复")) {
-                                UIPasteboard.general.string = text
-                                copiedReply = true
-                            }
-                            buttonIcon(message.reported == true ? "flag.fill" : "flag",
-                                       label: message.reported == true ? t("Reply reported", "已举报这条回复") : t("Report reply", "举报这条回复")) {
-                                reportMessage = message
-                            }.disabled(message.reported == true)
+                if let products, hasCards {
+                    HStack(alignment: .top, spacing: 0) {
+                        if showBubble {
+                            Color.clear.frame(width: 44, height: 1).accessibilityHidden(true)
+                        } else {
+                            chatAvatar(onAvatar)
+                        }
+                        VStack(alignment: .leading, spacing: 0) {
+                            AlphaProductCards(comparison: products, language: chatLanguage,
+                                              showThumbnails: aiAllowed && scenePhase == .active && model.productImagesAllowed,
+                                              viewportWidth: width)
+                            if allowActions { chatActions(message) }
                         }
                     }
-                    HStack(spacing: 0) {
-                        if aiAllowed, message.text?.isEmpty == false, recording == nil, transcribeID == nil {
-                            buttonIcon(readingReplyID == message.id ? "stop.circle" : "speaker.wave.2",
-                                       label: readingReplyID == message.id ? t("Stop reading", "停止朗读") : readReplyLabel) {
-                                readReply(message)
-                            }
-                            if readingReplyID == message.id {
+                }
+#endif
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func chatActions(_ message: AlphaChatMessage) -> some View {
+        if actionMessageID == message.id, let text = message.text, !text.isEmpty {
+            HStack(spacing: 0) {
+                Spacer()
+                buttonIcon("doc.on.doc", label: t("Copy reply", "复制回复")) {
+                    UIPasteboard.general.string = text
+                    copiedReply = true
+                }
+                buttonIcon(message.reported == true ? "flag.fill" : "flag",
+                           label: message.reported == true ? t("Reply reported", "已举报这条回复") : t("Report reply", "举报这条回复")) {
+                    reportMessage = message
+                }.disabled(message.reported == true)
+            }
+        }
+        HStack(spacing: 0) {
+            if aiAllowed, message.text?.isEmpty == false, recording == nil, transcribeID == nil {
+                buttonIcon(readingReplyID == message.id ? "stop.circle" : "speaker.wave.2",
+                           label: readingReplyID == message.id ? t("Stop reading", "停止朗读") : readReplyLabel) {
+                    readReply(message)
+                }
+                if readingReplyID == message.id {
 #if NURI_PUBLIC
-                                Text(t("On device", "设备朗读", "裝置朗讀")).font(.caption)
-                                    .foregroundStyle(ChatStyle.secondary).lineLimit(1)
+                    Text(t("On device", "设备朗读", "裝置朗讀")).font(.caption)
+                        .foregroundStyle(ChatStyle.secondary).lineLimit(1)
 #else
-                                Text(t("AI voice", "AI 语音")).font(.caption)
-                                    .foregroundStyle(ChatStyle.secondary).lineLimit(1)
+                    Text(t("AI voice", "AI 语音")).font(.caption)
+                        .foregroundStyle(ChatStyle.secondary).lineLimit(1)
 #endif
-                            }
-                        }
-                        Spacer(minLength: 0)
-                        ratingButton(.like, message: message)
-                        ratingButton(.dislike, message: message)
-                    }
                 }
             }
+            Spacer(minLength: 0)
+            ratingButton(.like, message: message)
+            ratingButton(.dislike, message: message)
         }
     }
 
@@ -1102,6 +1135,20 @@ struct AlphaChat: View {
         }
     }
 
+    private func chatAvatar(_ onAvatar: (() -> Void)?) -> some View {
+        ZStack(alignment: .topLeading) {
+            Color.clear.frame(width: 44, height: 44)
+            if let onAvatar {
+                Button(action: onAvatar) { avatar(size: 36).frame(width: 44, height: 44, alignment: .leading) }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(t("Reply actions", "回复操作"))
+            } else {
+                avatar(size: 36).padding(.top, 4)
+            }
+        }
+        .padding(.top, 8)
+    }
+
     private func bubble<Content: View>(user: Bool, fill: Bool = true, onAvatar: (() -> Void)? = nil,
                                        @ViewBuilder content: () -> Content) -> some View {
         HStack(alignment: .top, spacing: 0) {
@@ -1109,17 +1156,7 @@ struct AlphaChat: View {
                 Color.clear.frame(width: 44, height: 1).accessibilityHidden(true)
                 Spacer(minLength: 0)
             } else {
-                ZStack(alignment: .topLeading) {
-                    Color.clear.frame(width: 44, height: 44)
-                    if let onAvatar {
-                        Button(action: onAvatar) { avatar(size: 36).frame(width: 44, height: 44, alignment: .leading) }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(t("Reply actions", "回复操作"))
-                    } else {
-                        avatar(size: 36).padding(.top, 4)
-                    }
-                }
-                .padding(.top, 8)
+                chatAvatar(onAvatar)
             }
             VStack(alignment: .leading, spacing: 4, content: content)
                 .padding(.horizontal, 16)
@@ -3276,18 +3313,23 @@ private final class AlphaChatModel: ObservableObject {
 
     var hasProductImages: Bool {
         pushID == nil && messages.contains {
-            $0.role == "ai" && $0.transition?.comparison?.offers.contains(where: { $0.thumbnail != nil }) == true
+            $0.role == "ai" && $0.comparison?.offers.contains(where: { $0.thumbnail != nil }) == true
         }
     }
 
     private var privacyRevision = 0
+    private var submittingPrivacyRevision: Int?
 
     // Sending and reopening history can overlap. A late response may never
     // override a newer denial or a consent change.
-    private func allowsProducts(aiAllowed: Bool) async -> Bool {
+    private func allowsProducts(aiAllowed: Bool, sending: Bool = false) async -> Bool {
         guard !Task.isCancelled else { return false }
         privacyRevision &+= 1
         let revision = privacyRevision
+        if sending { submittingPrivacyRevision = revision }
+        defer {
+            if submittingPrivacyRevision == revision { submittingPrivacyRevision = nil }
+        }
         let consent = Alpha0Style.consentKey(userID)
         guard aiAllowed, !userID.isEmpty, UserDefaults.standard.bool(forKey: consent) else {
             productImagesAllowed = false
@@ -3309,7 +3351,9 @@ private final class AlphaChatModel: ObservableObject {
         guard !Task.isCancelled else { return }
         if !aiAllowed {
             endProductImages()
-        } else if hasProductImages {
+        } else if hasProductImages && submittingPrivacyRevision != privacyRevision {
+            // A concurrent history refresh must not cancel the send's consent check.
+            // That same check also updates the image policy for the visible messages.
             _ = await allowsProducts(aiAllowed: true)
         }
     }
@@ -3345,7 +3389,7 @@ private final class AlphaChatModel: ObservableObject {
                 var compare = false
 #if !NURI_PUBLIC
                 if plainMain {
-                    compare = await allowsProducts(aiAllowed: aiAllowed)
+                    compare = await allowsProducts(aiAllowed: aiAllowed, sending: true)
                 }
 #endif
                 try Task.checkCancellation()
@@ -3675,14 +3719,6 @@ private struct AlphaChatMessage: Decodable, Identifiable {
         let items: [Item]?
         let post: Resource?
         let video: Resource?
-#if !NURI_PUBLIC
-        let status: String?
-        let offers: [AlphaProductOffer]?
-        var comparison: AlphaProductComparison? {
-            guard kind == "product_comparison" else { return nil }
-            return AlphaProductComparison(status: status, rows: offers)
-        }
-#endif
 
         var label: String? { post?.headline ?? post?.title ?? video?.title ?? title }
     }
@@ -3691,6 +3727,9 @@ private struct AlphaChatMessage: Decodable, Identifiable {
     let role: String
     let text: String?
     let transition: Transition?
+#if !NURI_PUBLIC
+    private(set) var comparison: AlphaProductComparison?
+#endif
     let imageAvailable: Bool?
     let imageBase64: String?
     let imagesBase64: [String]?
@@ -3743,6 +3782,11 @@ private struct AlphaChatMessage: Decodable, Identifiable {
         role = try values.decode(String.self, forKey: .role)
         text = try values.decodeIfPresent(String.self, forKey: .text)
         transition = try? values.decode(Transition.self, forKey: .transition)
+#if !NURI_PUBLIC
+        if role == "ai", transition?.kind == "product_comparison" {
+            comparison = try? values.decode(AlphaProductComparison.self, forKey: .transition)
+        }
+#endif
         client_message_id = try? values.decode(String.self, forKey: .client_message_id)
         generation_id = try? values.decode(String.self, forKey: .generation_id)
         state = try? values.decode(String.self, forKey: .state)
