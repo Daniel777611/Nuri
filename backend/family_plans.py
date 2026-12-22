@@ -278,6 +278,7 @@ _INSTRUCTIONS = """把家长选择的 NURI 答复整理成可执行、适合打�
 标题点明各自策略，备注写适用条件，标明备选建议，不虚构家庭成员、资源或家长已同意。
 若所有做法均已限定，无法给出不同选项，返回 clarification 说明需要放宽哪项要求。
 修改：只返回家长要求改变的单元格和必须同步变更的关联单元格。行列均从0开始，不含标题行。
+以原表为准，明确要求保留的行、列或单元格不可改动，即使是关联修改也不能覆盖。要求冲突时先澄清。
 不能在原表内完成的修改应说明原因，不要捏造行列。"""
 
 
@@ -366,15 +367,29 @@ def _same_actions(left, right) -> bool:
     return True
 
 
+def _label_pattern(label: str) -> str:
+    if re.fullmatch(r"[a-z0-9_ ]+", label):
+        return r"(?<![a-z0-9_])" + re.escape(label) + r"(?![a-z0-9_])"
+    return re.escape(label)
+
+
 def _mentioned(value: str, instruction: str) -> bool:
     """Match a visible table label, with word boundaries for Latin labels."""
     label = unicodedata.normalize("NFKC", value).casefold().strip()
     request = unicodedata.normalize("NFKC", instruction).casefold()
-    if len(label) < 2:
-        return False
-    if re.fullmatch(r"[a-z0-9_ ]+", label):
-        return bool(re.search(r"(?<![a-z0-9_])" + re.escape(label) + r"(?![a-z0-9_])", request))
-    return label in request
+    return len(label) >= 2 and bool(re.search(_label_pattern(label), request))
+
+
+def _mentioned_columns(base: Plan, request: str) -> set[int]:
+    # "Task notes" alone must not also select "Task". Match longest first
+    # at each position; "Task and Task notes" still selects both.
+    labels = [unicodedata.normalize("NFKC", heading).casefold().strip() for heading in base.columns]
+    patterns = [_label_pattern(s) for s in sorted(labels, key=len, reverse=True) if len(s) >= 2]
+    if not patterns:
+        return set()
+    text = unicodedata.normalize("NFKC", request).casefold()
+    found = set(re.findall("|".join(patterns), text))
+    return {i for i, label in enumerate(labels) if label in found}
 
 
 _CHANGE_TO = re.compile(
@@ -400,8 +415,14 @@ def _mask_edit_values(text: str) -> str:
 
 
 _NEGATED_EDIT = re.compile(
-    r"不要|[别別](?=把|改|[换換]|$)|不准|禁止|不[把将將]|保持不[变變]|不改[动動]|照[旧舊]|不[变變]"
-    r"|\b(?:do not|don['’]t|never|unchanged)\b", re.I,
+    r"不要|[别別](?=把|改|[换換动動]|$)|不准|禁止|不[把将將动動]|不改[动動]?|照[旧舊]|不[变變]|保留"
+    r"|\b(?:do not|don['’]t|never|unchanged|keep|preserve|leave .+ alone)\b", re.I,
+)
+# Unlike assignment boundaries, "and column 2" can continue a protection
+# list ("keep row 1 and column 2 unchanged"). Quoted values stay masked.
+_GUARD_BREAK = re.compile(
+    r"[,，。;；\n]|\.(?=\s|$)|但(?:是)?|\bbut\b|(?:然后|然後|[并並再])(?=[把将將第])"
+    r"|\band\s+(?=(?:change|set|update|adjust|do not|don['’]t|never|keep|leave|preserve)\b)", re.I,
 )
 
 
@@ -458,7 +479,7 @@ def _compound_targets(base: Plan, instruction: str) -> dict[tuple[int, int], str
 
 def _edit_scope(base: Plan, request: str) -> tuple[set[int], set[int], str | None]:
     """Use explicit headings, row labels and time cells as edit bounds."""
-    columns = {i for i, label in enumerate(base.columns) if _mentioned(label, request)}
+    columns = _mentioned_columns(base, request)
     rows = {i for i, row in enumerate(base.rows) if _mentioned(row[0], request)}
     temporal_cells = {(r, c) for r, row in enumerate(base.rows) for c, value in enumerate(row)
                       if (re.search(r"(?<!\d)\d{1,2}:\d{2}(?!\d)", value) or _MINUTE_RANGE.search(value))
@@ -472,7 +493,7 @@ def _edit_scope(base: Plan, request: str) -> tuple[set[int], set[int], str | Non
         target = request[:changes[0].start()]
         value = request[changes[0].end():].strip()
         target_rows = {i for i, row in enumerate(base.rows) if _mentioned(row[0], target)}
-        target_columns = {i for i, label in enumerate(base.columns) if _mentioned(label, target)}
+        target_columns = _mentioned_columns(base, target)
         target_temporal = {(r, c) for r, c in temporal_cells
                            if _mentioned(base.rows[r][c], target)}
         target_rows.update(r for r, _ in target_temporal)
@@ -520,31 +541,72 @@ def _edit_scope(base: Plan, request: str) -> tuple[set[int], set[int], str | Non
 
 class _Revision(NamedTuple):
     targets: dict[tuple[int, int], str]
-    rows: set[int]
-    columns: set[int]
+    allowed: set[tuple[int, int]]
     replacement: str | None
 
 
+def _cells(base: Plan, rows: set[int], columns: set[int]) -> set[tuple[int, int]]:
+    return {(r, c) for r in (rows or range(len(base.rows)))
+            for c in (columns or range(len(base.columns)))}
+
+
+def _protected_cells(base: Plan, clause: str) -> set[tuple[int, int]]:
+    # Resolve against the original grid. "row 1 column 2" is a cell;
+    # "row 1 and column 2" protects both axes in their entirety.
+    clause = re.sub(
+        r"\b(rows?|columns?)\s*(\d+)\s+(?:and|or)\s+(\d+)\b",
+        lambda m: f"{m[1].rstrip('sS')} {m[2]} and {m[1].rstrip('sS')} {m[3]}", clause, flags=re.I,
+    )
+    clause = re.sub(
+        r"第\s*(\d+|[一二两三四五六七八九十]{1,3})\s*[、和与與及]\s*第?\s*(\d+|[一二两三四五六七八九十]{1,3})\s*([行排列])",
+        r"第\1\3和第\2\3", clause,
+    )
+    parts = re.split(r"[和与與及、]|\b(?:and|or)\b", clause, flags=re.I)
+    scopes = [_edit_scope(base, part)[:2] for part in parts]
+    if len(parts) > 1 and all(rows or cols for rows, cols in scopes):
+        # A single shared qualifier: "08:00 Owner and Task", or
+        # "08:00 and 09:00 Owner". Two independent cells stay independent.
+        if scopes[0][0] and all(cols for _, cols in scopes) and not any(r for r, _ in scopes[1:]):
+            return _cells(base, scopes[0][0], set().union(*(c for _, c in scopes)))
+        if scopes[-1][1] and all(rows for rows, _ in scopes) and not any(c for _, c in scopes[:-1]):
+            return _cells(base, set().union(*(r for r, _ in scopes)), scopes[-1][1])
+        return set().union(*(_cells(base, rows, cols) for rows, cols in scopes))
+    rows, columns = scopes[0] if len(parts) == 1 else _edit_scope(base, clause)[:2]
+    if rows or columns:
+        return _cells(base, rows, columns)
+    if re.search(r"其他|其它|其[余餘]|剩下|\b(?:rest|others?|everything else)\b", clause, re.I):
+        return set()  # The positive selector already restricts the edit.
+    raise HTTPException(422, "Specify which row or column to keep unchanged.")
+
+
 def _revision(base: Plan, instruction: str) -> _Revision:
-    # A standalone "keep ... unchanged" clause isn't permission to edit it.
-    # Keep punctuation inside quoted values or coordinate pairs intact.
+    protected = set()
     masked = _mask_edit_values(instruction)
     request = instruction
     if _NEGATED_EDIT.search(masked):
         parts = []
         start = 0
-        for boundary in _EDIT_BREAK.finditer(masked + ";"):
+        for boundary in _GUARD_BREAK.finditer(masked + ";"):
             clause = masked[start:boundary.start()]
-            if not _NEGATED_EDIT.search(clause) or _CHANGE_TO.search(clause):
-                parts.append(instruction[start:boundary.start()])
+            original = instruction[start:boundary.start()]
+            if _NEGATED_EDIT.search(clause) and not _CHANGE_TO.search(clause):
+                protected.update(_protected_cells(base, original))
+            else:
+                parts.append(original)
             start = boundary.end()
         request = "，".join(filter(str.strip, parts))
     if not request.strip():
         raise HTTPException(422, "Specify which cell to change.")
     targets = _compound_targets(base, request)
     if targets:
-        return _Revision(targets, set(), set(), None)
-    return _Revision({}, *_edit_scope(base, request))
+        if protected.intersection(targets):
+            raise HTTPException(422, "A requested cell must also remain unchanged.")
+        return _Revision(targets, set(targets), None)
+    rows, columns, replacement = _edit_scope(base, request)
+    allowed = _cells(base, rows, columns) - protected
+    if not allowed:
+        raise HTTPException(422, "Specify a change outside the protected cells.")
+    return _Revision({}, allowed, replacement)
 
 
 _COUNT_WORDS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
@@ -580,13 +642,11 @@ def _draft_result(body: Draft, result: dict, *, slots: list[str] | None = None,
     if body.base:
         data = body.base.model_dump()
         touched = set()
-        targets, rows, columns, replacement = revision or _revision(body.base, body.instruction)
+        targets, allowed, replacement = revision or _revision(body.base, body.instruction)
         for patch in result["edits"]:
             r, c = patch["row"], patch["column"]
             if (type(r) is not int or type(c) is not int or
-                    not 0 <= r < len(data["rows"]) or not 0 <= c < len(data["columns"])
-                    or (r, c) in touched or (rows and r not in rows)
-                    or (columns and c not in columns) or (targets and (r, c) not in targets)):
+                    (r, c) in touched or (r, c) not in allowed):
                 raise ValueError("Invalid edit")
             touched.add((r, c))
             data["rows"][r][c] = patch["value"]
