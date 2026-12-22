@@ -10,7 +10,7 @@ import json
 import re
 import time
 import unicodedata
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NamedTuple
 from uuid import UUID, uuid4
 
 import anyio
@@ -377,23 +377,87 @@ def _mentioned(value: str, instruction: str) -> bool:
     return label in request
 
 
-_CHANGE_TO = re.compile(r"改成|改为|换成|改到|改至|替换为|\bto\b", re.I)
+_CHANGE_TO = re.compile(
+    r"改成|改[为為]|[换換]成|改到|改至|替[换換][为為]|\bto\b(?!\s+(?:change|set|update|edit|replace)\b)", re.I,
+)
+_QUOTED_EDIT = re.compile(r'"[^"\n]*"|“[^”\n]*”|「[^」\n]*」')
+_EDIT_BREAK = re.compile(
+    r"[,，。;；\n]|\.(?=\s|$)|(?:然后|然後|[并並再])(?=[把将將第])"
+    r"|\band\s+(?=(?:change|set|row|column|then|do not|don['’]t|never)\b|\d{1,2}:\d{2})", re.I,
+)
 _ORDINAL = re.compile(
     r"第\s*(\d+|[一二两三四五六七八九十]{1,3})\s*(行|排|列)|\b(row|column)\s*(\d+)\b", re.I,
 )
+_PAIR = re.compile(rf"(?:{_ORDINAL.pattern})\s*[,，]\s*(?:{_ORDINAL.pattern})", re.I)
 
 
-def _edit_scope(body: Draft) -> tuple[set[int], set[int], str | None]:
+def _mask_edit_values(text: str) -> str:
+    # Preserve offsets: "Walk to school, then read" is one cell, not a
+    # second instruction. Slice literals from the original, not the mask.
+    masked = _QUOTED_EDIT.sub(lambda m: " " * len(m[0]), text)
+    # The comma in "don't change row 2, column 3" doesn't end the prohibition.
+    return _PAIR.sub(lambda m: re.sub(r"[,，]", " ", m[0]), masked)
+
+
+_NEGATED_EDIT = re.compile(
+    r"不要|[别別](?=把|改|[换換]|$)|不准|禁止|不[把将將]|保持不[变變]|不改[动動]|照[旧舊]|不[变變]"
+    r"|\b(?:do not|don['’]t|never|unchanged)\b", re.I,
+)
+
+
+def _edit_markers(masked: str) -> list[re.Match]:
+    markers = []
+    for match in _CHANGE_TO.finditer(masked):
+        # A second "to" in a value ("Go to school") isn't another assignment.
+        if (markers and match[0].lower() == "to"
+                and not _EDIT_BREAK.search(masked, markers[-1].end(), match.start())):
+            continue
+        markers.append(match)
+    return markers
+
+
+def _compound_targets(base: Plan, instruction: str) -> dict[tuple[int, int], str]:
+    """Pair each explicit value with its own target, never a row/column product."""
+    masked = _mask_edit_values(instruction)
+    changes = _edit_markers(masked)
+    if len(changes) < 2:
+        if changes and _NEGATED_EDIT.search(masked[:changes[0].start()].strip()):
+            raise HTTPException(422, "Specify which cell to change.")
+        return {}
+    targets = {}
+    protected = set()
+    start = 0
+    for i, change in enumerate(changes):
+        last = i == len(changes) - 1
+        stop = len(instruction) if last else changes[i + 1].start()
+        boundary = _EDIT_BREAK.search(masked, change.end(), stop)
+        if not boundary and not last:
+            raise HTTPException(422, "Separate each change and specify its row and column.")
+        end = boundary.start() if boundary else stop
+        selector = instruction[start:change.end()].strip()
+        prohibited = _NEGATED_EDIT.search(masked[start:change.start()].strip())
+        start = boundary.end() if boundary else stop
+        # Never infer the target row from a time inside the new cell value.
+        rows, columns, _ = _edit_scope(base, selector)
+        if len(rows) != 1 or len(columns) != 1:
+            raise HTTPException(422, "Specify one row and column for each change.")
+        key = (next(iter(rows)), next(iter(columns)))
+        if prohibited:
+            protected.add(key)
+            continue
+        value = instruction[change.end():end].strip()
+        if _QUOTED_EDIT.fullmatch(value):
+            value = value[1:-1].strip()
+        if not value or key in targets:
+            raise HTTPException(422, "Specify a single new value for each cell.")
+        targets[key] = value
+    if not targets or protected.intersection(targets):
+        raise HTTPException(422, "Specify which cell to change.")
+    return targets
+
+
+def _edit_scope(base: Plan, request: str) -> tuple[set[int], set[int], str | None]:
     """Use explicit headings, row labels and time cells as edit bounds."""
-    base = body.base
-    if not base or not body.instruction:
-        return set(), set(), None
-    # "Change caregiver; keep time and activity unchanged" does not make
-    # time and activity editable simply because their headings occur too.
-    clauses = re.split(r"[,，。;；\n]", body.instruction)
-    request = "，".join(x for x in clauses if not re.search(
-        r"保持不变|不要改|别改|不改动|不要动|照旧|不变|\bunchanged\b", x, re.I,
-    )) or body.instruction
     columns = {i for i, label in enumerate(base.columns) if _mentioned(label, request)}
     rows = {i for i, row in enumerate(base.rows) if _mentioned(row[0], request)}
     temporal_cells = {(r, c) for r, row in enumerate(base.rows) for c, value in enumerate(row)
@@ -401,7 +465,7 @@ def _edit_scope(body: Draft) -> tuple[set[int], set[int], str | None]:
                       and _mentioned(value, request)}
     rows.update(r for r, _ in temporal_cells)
     replacement = None
-    changes = list(_CHANGE_TO.finditer(request))
+    changes = _edit_markers(_mask_edit_values(request))
     target = request
     simple = ""
     if len(changes) == 1:
@@ -454,6 +518,35 @@ def _edit_scope(body: Draft) -> tuple[set[int], set[int], str | None]:
     return rows, columns, replacement
 
 
+class _Revision(NamedTuple):
+    targets: dict[tuple[int, int], str]
+    rows: set[int]
+    columns: set[int]
+    replacement: str | None
+
+
+def _revision(base: Plan, instruction: str) -> _Revision:
+    # A standalone "keep ... unchanged" clause isn't permission to edit it.
+    # Keep punctuation inside quoted values or coordinate pairs intact.
+    masked = _mask_edit_values(instruction)
+    request = instruction
+    if _NEGATED_EDIT.search(masked):
+        parts = []
+        start = 0
+        for boundary in _EDIT_BREAK.finditer(masked + ";"):
+            clause = masked[start:boundary.start()]
+            if not _NEGATED_EDIT.search(clause) or _CHANGE_TO.search(clause):
+                parts.append(instruction[start:boundary.start()])
+            start = boundary.end()
+        request = "，".join(filter(str.strip, parts))
+    if not request.strip():
+        raise HTTPException(422, "Specify which cell to change.")
+    targets = _compound_targets(base, request)
+    if targets:
+        return _Revision(targets, set(), set(), None)
+    return _Revision({}, *_edit_scope(base, request))
+
+
 _COUNT_WORDS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
                 "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 _EXACT_STEPS = re.compile(
@@ -479,7 +572,7 @@ def _required_steps(source: str) -> int | None:
 
 
 def _draft_result(body: Draft, result: dict, *, slots: list[str] | None = None,
-                  source: str = "") -> list[Plan]:
+                  source: str = "", revision: _Revision | None = None) -> list[Plan]:
     if not isinstance(result, dict):
         raise ValueError("Invalid plan result")
     if result.get("clarification"):
@@ -487,17 +580,19 @@ def _draft_result(body: Draft, result: dict, *, slots: list[str] | None = None,
     if body.base:
         data = body.base.model_dump()
         touched = set()
-        rows, columns, replacement = _edit_scope(body)
+        targets, rows, columns, replacement = revision or _revision(body.base, body.instruction)
         for patch in result["edits"]:
             r, c = patch["row"], patch["column"]
             if (type(r) is not int or type(c) is not int or
                     not 0 <= r < len(data["rows"]) or not 0 <= c < len(data["columns"])
                     or (r, c) in touched or (rows and r not in rows)
-                    or (columns and c not in columns)):
+                    or (columns and c not in columns) or (targets and (r, c) not in targets)):
                 raise ValueError("Invalid edit")
             touched.add((r, c))
             data["rows"][r][c] = patch["value"]
         updated = Plan.model_validate(data)
+        if any(updated.rows[r][c] != value for (r, c), value in targets.items()):
+            raise ValueError("Explicit replacement mismatch")
         if replacement and any(updated.rows[r][c] != replacement for r, c in touched):
             raise ValueError("Explicit replacement mismatch")
         if updated == body.base:
@@ -552,6 +647,10 @@ async def _draft(body: Draft, reply: str, uid: str) -> list[Plan]:
     content = json.dumps(data, ensure_ascii=False)
     if _unsafe(content):
         raise HTTPException(422, "This safety-sensitive request cannot be made into a plan")
+    try:
+        revision = _revision(body.base, instruction) if body.base else None
+    except ValueError:
+        raise HTTPException(422, "Specify an existing row and column.") from None
     if runtime.aoai is None:
         raise HTTPException(503, "Plan generation unavailable")
     started = time.perf_counter()
@@ -571,7 +670,7 @@ async def _draft(body: Draft, reply: str, uid: str) -> list[Plan]:
             raise ValueError("Incomplete or refused completion")
         if not isinstance(message.content, str) or not message.content.strip():
             raise ValueError("Empty completion")
-        plans = _draft_result(body, json.loads(message.content), slots=slots, source=reply)
+        plans = _draft_result(body, json.loads(message.content), slots=slots, source=reply, revision=revision)
         if any(_unsafe(plan.model_dump_json()) for plan in plans):
             raise HTTPException(422, "This result requires review before use")
         return plans
