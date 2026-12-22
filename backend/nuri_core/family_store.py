@@ -1264,6 +1264,37 @@ async def close_resolved_follow_ups(
         return 0
 
 
+_CHECK_IN_TURN_LIMIT = 256
+
+
+async def _check_in_history(sb, user_id: str, item_time: datetime) -> Optional[dict[str, list[dict]]]:
+    """Return complete, owner-scoped evidence or None (defer, never guess)."""
+    # A reply in an old session can be newer than the reminder. Fetch by
+    # message time, including enough prior context for a bare "已经好了".
+    since = item_time - _RESOLUTION_CONTEXT_WINDOW
+    result = await anyio.to_thread.run_sync(
+        lambda: sb.table("chat_messages")
+        .select("session_id,role,text,created_at,chat_sessions!inner(user_id)", count="exact")
+        .eq("chat_sessions.user_id", user_id).eq("role", "user")
+        .gte("created_at", since.isoformat()).order("created_at")
+        .limit(_CHECK_IN_TURN_LIMIT).execute()
+    )
+    # A row cap, partial response or missing count is not a clean history.
+    rows = result.data
+    if not isinstance(rows, list) or result.count != len(rows) or len(rows) > _CHECK_IN_TURN_LIMIT:
+        return None
+    sessions: dict[str, list[dict]] = {}
+    for message in rows:
+        session = message.get("chat_sessions")
+        sid = message.get("session_id")
+        if (not isinstance(session, dict) or session.get("user_id") != user_id
+                or not isinstance(sid, str) or not sid or message.get("role") != "user"
+                or not isinstance(message.get("text"), str)):
+            return None
+        sessions.setdefault(sid, []).append(message)
+    return sessions
+
+
 async def follow_up_still_pending(user_id: str, item: dict, *, draft: str = "") -> bool:
     """Recheck a composed check-in immediately before delivery.
 
@@ -1321,29 +1352,26 @@ async def follow_up_still_pending(user_id: str, item: dict, *, draft: str = "") 
         item_time = _resolution_time(created_at)
         if item_time is None:
             return False
-        sessions = await anyio.to_thread.run_sync(
-            lambda: sb.table("chat_sessions").select("id")
-            .eq("user_id", user_id).order("created_at", desc=True).limit(2).execute()
-        )
         children = await load_children(user_id)
+        sessions = await _check_in_history(sb, user_id, item_time)
+        if sessions is None:
+            return False
         later_turns = []
-        for session in sessions.data or []:
-            messages = await anyio.to_thread.run_sync(
-                lambda sid=session["id"]: sb.table("chat_messages").select("text,created_at")
-                .eq("session_id", sid).eq("role", "user")
-                .order("created_at", desc=True).limit(20).execute()
-            )
-            timed = [(_resolution_time(m.get("created_at")), m) for m in messages.data or []]
+        for messages in sessions.values():
+            timed = [(_resolution_time(m.get("created_at")), m) for m in messages]
             if any(moment is None for moment, _ in timed):
                 return False
-            # The filtered select above projects only text and timestamp.
-            turns = [dict(message, role="user") for _, message in sorted(timed, key=lambda pair: pair[0])]
-            for index, message in enumerate(turns):
-                message_time = _resolution_time(message.get("created_at"))
+            timed.sort(key=lambda pair: pair[0])
+            turns = [message for _, message in timed]
+            for index, (message_time, message) in enumerate(timed):
                 if message_time <= item_time:
                     continue
                 later_turns.append((message_time, message))
-                text = str(message.get("text") or "")
+                text = message["text"]
+                # Ordinary turns are still evidence for corrections and for
+                # the next turn, but need no topic-by-topic resolution pass.
+                if not (_RESOLVED_RE.search(text) or _GENERIC_RESOLUTION.fullmatch(text.strip())):
+                    continue
                 matched = _resolved_follow_up_ids(
                     text, children, pending_rows,
                     prior=turns[index - 1] if index else None, current=message,
@@ -1392,7 +1420,7 @@ async def follow_up_still_pending(user_id: str, item: dict, *, draft: str = "") 
             ))
         return True
     except Exception as e:
-        print(f"[warn] follow_up_still_pending: {e}")
+        print(f"[warn] follow_up_still_pending: {type(e).__name__}")
         return False
 
 

@@ -82,6 +82,39 @@ class _Query:
         return _Result((result[0] if result else None) if self.max_rows == 1 else result)
 
 
+class MessageQuery(_Query):
+    """In-memory message/session join shared by the check-in tests."""
+
+    def __init__(self, db):
+        super().__init__(db.messages)
+        self.owners = {s["id"]: s["user_id"] for s in db.sessions}
+
+    def select(self, columns, *, count=None):
+        if "chat_sessions!inner(user_id)" in columns:
+            self.rows = [
+                {**m, "chat_sessions": {"user_id": self.owners[m["session_id"]]},
+                 "chat_sessions.user_id": self.owners[m["session_id"]]}
+                for m in self.rows if m["session_id"] in self.owners
+            ]
+        self.exact = count == "exact"
+        return self
+
+    def gte(self, key, value):
+        self.rows = [m for m in self.rows if m[key] >= value]
+        return self
+
+    def order(self, key, *, desc=False):
+        self.rows = sorted(self.rows, key=lambda m: m[key], reverse=desc)
+        return self
+
+    def execute(self):
+        limit, self.max_rows = self.max_rows, None
+        rows = super().execute().data
+        result = _Result(rows[:limit])
+        result.count = len(rows) if getattr(self, "exact", False) else None
+        return result
+
+
 class _DB:
     def __init__(self, rows=None, sessions=None, messages=None):
         self.rows = list(rows or [])
@@ -89,8 +122,9 @@ class _DB:
         self.messages = list(messages or [])
 
     def table(self, name):
-        return _Query({"follow_ups": self.rows, "chat_sessions": self.sessions,
-                       "chat_messages": self.messages}[name])
+        if name == "chat_messages":
+            return MessageQuery(self)
+        return _Query({"follow_ups": self.rows, "chat_sessions": self.sessions}[name])
 
 
 class BrainCoreV2Tests(unittest.IsolatedAsyncioTestCase):

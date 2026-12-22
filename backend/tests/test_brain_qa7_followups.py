@@ -9,6 +9,7 @@ import pytest
 
 from backend import main, stores
 from backend.nuri_core import family_store
+from backend.tests.test_brain_core_v2 import MessageQuery
 
 
 FIXED = datetime(2026, 12, 20, 8, 0, tzinfo=timezone.utc)
@@ -45,7 +46,7 @@ class Query:
     def gte(self, key, value): self.filters.append(lambda row: str(row.get(key) or "") >= str(value)); return self
     def lt(self, key, value): self.filters.append(lambda row: str(row.get(key)) < str(value)); return self
     def lte(self, key, value): self.filters.append(lambda row: str(row.get(key)) <= str(value)); return self
-    def order(self, key, **_): self.order_by.append(key); return self
+    def order(self, key, **options): self.order_by.append((key, options.get("desc", False))); return self
     def limit(self, count): self.maximum = count; return self
     def maybe_single(self): self.maximum = 1; self.single = True; return self
     def update(self, patch): self.patch = patch; return self
@@ -53,8 +54,8 @@ class Query:
 
     def execute(self):
         rows = [row for row in self.rows if all(f(row) for f in self.filters)]
-        if self.order_by:
-            rows.sort(key=lambda row: tuple(str(row.get(k) or "") for k in self.order_by))
+        for key, descending in reversed(self.order_by):
+            rows.sort(key=lambda row: str(row.get(key) or ""), reverse=descending)
         if self.maximum is not None:
             rows = rows[:self.maximum]
         if self.patch is not None:
@@ -79,9 +80,10 @@ class FakeDB:
         self.messages = []
 
     def table(self, name):
+        if name == "chat_messages":
+            return MessageQuery(self)
         return Query({"follow_ups": self.rows, "users": self.users,
-                      "app_settings": self.settings, "chat_sessions": self.sessions,
-                      "chat_messages": self.messages}[name])
+                      "app_settings": self.settings, "chat_sessions": self.sessions}[name])
 
 
 def test_claim_blocks_second_same_day_scheduler_even_with_another_due_item(monkeypatch):
