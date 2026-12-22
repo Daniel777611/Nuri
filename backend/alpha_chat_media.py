@@ -7,6 +7,7 @@ import logging
 import re
 import unicodedata
 from dataclasses import dataclass, replace
+from datetime import date
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
@@ -924,6 +925,7 @@ async def find_chat_media(
     existing: list[SearchResult],
     authority_only: bool = False,
     history=(),
+    on: date | None = None,
 ) -> dict | None:
     """Only verified public resources reach cards. No transcript is sent."""
     locale = locales.normalize_preferred_locale(locale)
@@ -971,8 +973,8 @@ async def find_chat_media(
         if _MEDICAL_TEXT.search(diagnostic_text) or _MILESTONE_CLINICAL.search(diagnostic_text):
             medical = True
         else:
-            relevant = [message for message in recent if _MILESTONE_TOPIC.terms.search(message)]
-            months = alpha_milestones.child_age(text, children, relevant)
+            relevant = [previous_request] if previous_request and _MILESTONE_TOPIC.terms.search(previous_request) else []
+            months = alpha_milestones.child_age(accepted, children, relevant, on=on)
             cards = alpha_milestones.reviewed_cards(months, content_locale, kinds, explicit=explicit)
             if cards:
                 return {"kind": "chat_media", "catalog": "cdc_milestones", "items": cards[:_MAX_ITEMS]}
@@ -1002,7 +1004,7 @@ async def find_chat_media(
             return []
         context_request = accepted if direct_query else previous_request
         named_book = _book_subject(context_request, children) if topic is _READING_VIDEO_TOPIC else ""
-        months = alpha_milestones.child_age(context_request, children, []) if topic in (
+        months = alpha_milestones.child_age(context_request, children, [], on=on) if topic in (
             _READING_VIDEO_TOPIC, _EARLY_LEARNING_VIDEO_TOPIC,
         ) and not named_book else None
         limit = _MAX_ITEMS if len(kinds) == 1 else 3

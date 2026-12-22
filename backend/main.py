@@ -6600,6 +6600,7 @@ def _turn_product_recommendations(body: UserMessageIn, turn: _Turn) -> product_r
     if _turn_shopping_enabled(body) or local_only:
         return product_recommendations.requested_recommendations(
             body.text, turn.msgs, children=list(turn.context_hints.get("children") or []),
+            on=turn.temporal.user_local.date() if getattr(turn, "temporal", None) else None,
         )
     return None
 
@@ -6688,6 +6689,7 @@ async def _find_turn_chat_media(body: UserMessageIn, turn: _Turn, rc: _ReplyCont
             existing=list(rc.search_results),
             authority_only=risk in {"medical", "referral"},
             history=getattr(turn, "msgs", ()),
+            on=turn.temporal.user_local.date() if getattr(turn, "temporal", None) else None,
         )
     except Exception as exc:
         logger.warning("alpha_chat_media_unavailable", extra={"error_type": type(exc).__name__})

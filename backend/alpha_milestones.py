@@ -3,9 +3,11 @@
 import re
 import unicodedata
 from dataclasses import dataclass
+from datetime import date
 
 from .feed.daily_video import thumbnail_url, watch_url
-from .nuri_core.family_store import age_in_months
+from .nuri_core import brain_v2
+from .nuri_core.family_store import age_in_months, child_mentions
 
 
 _CDC_LIBRARY = "https://www.cdc.gov/act-early/milestones-in-action/"
@@ -98,38 +100,62 @@ _AGE_IN_YEARS = re.compile(
 )
 
 
+_ELAPSED_BEFORE = re.compile(
+    r"(?:(?<!接)近|过去|過去|连续|連續|持续|持續|这|這|用了|等了|长达|長達|接下来|接下來|"
+    r"\b(?:past|last|next|previous|another|every|during|after|within|in|for(?:\s+(?:about|almost|nearly))?))\s*$",
+    re.I,
+)
+_ELAPSED_AFTER = re.compile(
+    r"\s*(?:前|[之以]?[后後]|以[來来]|一直|[内內]|[沒没]|都|时间|時間|"
+    r"(?:ago|later|straight|in a row|from now|before|of (?!age\b))\b)", re.I,
+)
+
+
+def _age_claim(text: str, match: re.Match) -> bool:
+    before, after = text[max(0, match.start() - 32):match.start()], text[match.end():match.end() + 32]
+    if re.search(r"(?:不是|并非|並非|\bnot)\s*$", before, re.I):
+        return False
+    # "for an 8-month-old" and "for 8 months old" are ages, unlike "for 8 months".
+    if re.match(r"\s*(?:[-– ]?old\b|of age\b|大(?![家人]))", after, re.I):
+        return True
+    return not (_ELAPSED_BEFORE.search(before) or _ELAPSED_AFTER.match(after))
+
+
 def _stated_age(text: str) -> int | None:
     text = unicodedata.normalize("NFKC", text)
     years = list(_AGE_IN_YEARS.finditer(text))
     # Exclude the month part already read as part of a combined age.
     months = [match for match in _AGE_IN_MONTHS.finditer(text)
               if not any(year.start() <= match.start() < year.end() for year in years)]
-    ages = {12 * int(match[1]) + int(match[2] or 0) for match in years}
-    ages.update(int(match[1]) for match in months)
+    ages = {12 * int(match[1]) + int(match[2] or 0) for match in years if _age_claim(text, match)}
+    ages.update(int(match[1]) for match in months if _age_claim(text, match))
     return next(iter(ages)) if len(ages) == 1 else None
 
 
-def child_age(text: str, children: list, recent_requests: list[str]) -> int | None:
-    """Resolve a specifically requested age or an unambiguous saved child."""
-    if (specified := _stated_age(text)) is not None:
-        return specified
-    born = [(str(row.get("nickname") or "").strip(), age_in_months(row.get("birth_date")))
-            for row in children if isinstance(row, dict)]
-    for message in (text, *recent_requests):
-        mentioned = [
-            age for name, age in born if len(name) >= 2
-            and re.search(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", message, re.I)
-        ]
-        if mentioned:
-            return mentioned[0] if len(mentioned) == 1 else None
-    ages = {age for _, age in born if age is not None}
-    if len(ages) == 1:
-        return next(iter(ages))
-    if not ages:
-        for message in recent_requests:
+def child_age(text: str, children: list, recent_requests: list[str], *, on: date | None = None) -> int | None:
+    """Use the parent's request or the grounded child's local-day age.
+
+    Only pass parent requests for the same resource, newest first. On a link
+    retry, skip neutral intervening requests, never a change of subject.
+    """
+    rows = [row for row in children if isinstance(row, dict)]
+    child = None
+    for message in (text, *recent_requests[:8]):
+        target = brain_v2.ground_turn([], message, rows)
+        names = child_mentions(message, rows)
+        # Never carry an age from a rejected sibling or a different subject.
+        if len(names) <= 1 and not (names and (target.ambiguous or target.mixed_subjects)):
             if (specified := _stated_age(message)) is not None:
                 return specified
-    return None
+        if target.ambiguous:
+            return None
+        child = target.child
+        if names or target.corrected:
+            break
+    if not child:
+        return None
+    birth = child.get("birth_date")
+    return age_in_months(birth, on=on) if on is not None else age_in_months(birth)
 
 
 def _age_title(months: int, locale: str) -> str:

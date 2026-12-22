@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from urllib.parse import parse_qsl, urlsplit
 
 import httpx
@@ -337,9 +337,10 @@ def block_exact_fallback(text: str) -> bool:
     )
 
 
-def _previous_selection(history: list) -> tuple[tuple[str, ...], str]:
-    """Recover a subject locally, following only adjacent product-card replies."""
+def _previous_selection(history: list) -> tuple[tuple[str, ...], str, list[str]]:
+    """Recover item names and, separately, only their adjacent parent requests."""
     recent = _recent_turns(history)
+    parents = []
     i = len(recent) - 1
     while i >= 0 and recent[i].get("role") == "ai":
         row = recent[i]
@@ -356,7 +357,9 @@ def _previous_selection(history: list) -> tuple[tuple[str, ...], str]:
             if re.search(r"推荐|推薦|\brecommend(?:ations?)?\b", clean, re.I) or any(
                 _match_position(item, clean) < len(clean.casefold()) for item in _CATALOG
             ):
-                return categories, clean
+                if i and recent[i - 1].get("role") == "user":
+                    parents.append(recent[i - 1].get("text") or "")
+                return categories, clean, parents
             break
         if transition.get("status") not in (None, "ready", "links_only") or transition.get("is_medication"):
             break
@@ -367,15 +370,17 @@ def _previous_selection(history: list) -> tuple[tuple[str, ...], str]:
                 or _MEDICAL_USE.search(prompt) or _PUBLIC_ITEM_ID.search(prompt)):
             break
         clean, declined, categories = _selection(prompt)
+        parents.append(clean)
         if categories:
-            return categories, clean
+            return categories, clean, parents
         if declined or not _reference(clean):
             break
         i -= 2
-    return (), ""
+    return (), "", []
 
 
-def requested_recommendations(text: str, history: list, *, children: list | None = None) -> DiscoveryRequest | None:
+def requested_recommendations(text: str, history: list, *, children: list | None = None,
+                              on: date | None = None) -> DiscoveryRequest | None:
     """Use the latest same-session reply locally to resolve a short follow-up."""
     if (not 4 <= len(text) <= 400 or _MEDICAL_USE.search(text) or _MEDICINE_FOR_CONDITION.search(text)
             or _RESTRICTED.search(text) or _PUBLIC_ITEM_ID.search(text) or _NON_PRODUCT_MEDIA.search(text)):
@@ -413,15 +418,17 @@ def requested_recommendations(text: str, history: list, *, children: list | None
     if not (wants_recommendations or wants_attachments or wants_price and follow_up or generic_buy):
         return None
     prior = ""
+    parents = []
     if (follow_up or link_follow_up) and (wants_attachments or wants_price) and not excluded:
-        previous, context = _previous_selection(history)
+        previous, context, requests = _previous_selection(history)
         if not categories:
             categories = previous
+            parents = requests
         if categories and categories == previous:
             prior = context
     if not categories:
         return None
-    age = child_age(text, children or [], [prior] if prior else [])
+    age = child_age(text, children or [], parents, on=on)
     return DiscoveryRequest(categories, text, prior, age_months=age)
 
 
@@ -432,7 +439,8 @@ def exact_catalog_request(text: str) -> DiscoveryRequest | None:
     categories = tuple(dict.fromkeys(
         item.category for item in _CATALOG if _match_position(item, text) < len(text.casefold())
     ))
-    return DiscoveryRequest(categories, text, "", exact_only=True) if categories else None
+    return DiscoveryRequest(categories, text, "", age_months=child_age(text, [], []),
+                            exact_only=True) if categories else None
 
 
 def attachment_only(request: DiscoveryRequest) -> bool:
@@ -596,8 +604,6 @@ async def recommendation_transition(request: DiscoveryRequest, reply: str, *, lo
     stores = _market_stores(f"{request.text}\n{request.previous_reply}", locale)
     search = None if catalog_only or request.selected_url else (provider if provider is not None else get_provider())
     age = request.age_months
-    if age is None:
-        age = child_age(request.text, [], [request.previous_reply, reply])
 
     async def category_cards(http: httpx.AsyncClient | None, category: str):
         limit = 2 if category == "toys" and len(request.categories) > 1 else 4
