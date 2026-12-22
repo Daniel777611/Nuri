@@ -64,7 +64,7 @@ _SUBJECTS = {
     "cabinet_locks": "childproof cabinet locks",
 }
 _RECOMMEND = re.compile(
-    r"\b(?:recommend(?:ation|ations)?|suggest(?:ion|ions)?|looking for|find me|"
+    r"\b(?:recommend(?:ation|ations)?|suggest(?:ion|ions)?|looking for|find me|show me|"
     r"give me (?:some|a few|a couple of|your|a)|i(?:'m| am) after|i need|which .{1,45} should i get)\b|"
     r"推荐|推薦|建议|建議|(?:哪些|什么|什麼|哪款|哪种|哪種).{0,10}(?:适合|適合|好用)|"
     r"有什么|有什麼|有哪些|帮我找|幫我找|(?:给|給)我(?:找|挑|[选選]|[一几幾]?[个個本款件套])|"
@@ -183,14 +183,124 @@ def _categories(text: str) -> tuple[str, ...]:
     return tuple(category for category, pattern in _TOPICS.items() if pattern.search(text))
 
 
+_DECLINE = re.compile(
+    r"(?<!要)不要|不用|不想|不再|不[买買]|不需要|不[选選]|不是|[别別](?:再|推|找|[给給])|停止|"
+    r"\b(?:no(?![ -](?:drill|screw|tools?))(?: more)?|not(?! sure)|don['’]t|do not|stop|skip|instead of|rather than)\b", re.I,
+)
+_SWITCH = re.compile(
+    r"改成|改[为為]|[换換]成|只要|只看|只[选選]|"
+    r"\b(?:switch to|change to|only|instead(?! of)|just (?:recommend|show))\b", re.I,
+)
+_CLAUSES = re.compile(
+    r"[,，。;；!?！？\n]|\.(?=\s|$)|但(?:是)?|\bbut\b|(?=\b(?:instead of|rather than)\b|改成|改[为為]|[换換]成|只要|只看)",
+    re.I,
+)
+
+
+def _subjects(text: str) -> tuple[str, ...]:
+    named = (item.category for item in _CATALOG if _match_position(item, text) < len(text.casefold()))
+    return tuple(dict.fromkeys((*_categories(text), *named)))
+
+
+def _selection(text: str) -> tuple[str, bool, tuple[str, ...]]:
+    """Keep positive clauses only. A new explicit switch supersedes earlier choices."""
+    if not (_DECLINE.search(text) or _SWITCH.search(text)):
+        return text, False, _subjects(text)
+    kept = []
+    veto = set()
+    excluded = False
+    for part in _CLAUSES.split(text):
+        if not part.strip():
+            continue
+        subjects = _subjects(part)
+        if _DECLINE.search(part) and (subjects or _ATTACHMENT.search(part) or _BUY.search(part)
+                                      or _RECOMMEND.search(part)):
+            excluded = True
+            veto.update(subjects)
+            if not subjects:
+                kept.clear()
+            continue
+        if subjects and _SWITCH.search(part):
+            kept.clear()
+        kept.append(part.strip())
+    clean = "，".join(kept)
+    return clean, excluded, tuple(category for category in _subjects(clean) if category not in veto)
+
+
+def _reference(text: str) -> bool:
+    return bool((_FOLLOW_UP.search(text) or _LINK_FOLLOW_UP.search(text))
+                and (_ATTACHMENT.search(text) or _PRICE.search(text)))
+
+
+def declined_shopping(text: str) -> bool:
+    """Don't re-route a rejected product link to media or general web research."""
+    return bool(len(text) <= 400 and _DECLINE.search(text) and not _NON_PRODUCT_MEDIA.search(text)
+                and (_subjects(text) or _BUY.search(text)) and _selection(text)[1])
+
+
+def block_exact_fallback(text: str) -> bool:
+    """An opt-out or an ungrounded 'how much are these?' is not a SKU."""
+    return _selection(text)[1] or (
+        _reference(text) and not _subjects(text) and not _PUBLIC_ITEM_ID.search(text)
+        and bool(re.search(r"\b(?:those|these|them|previous|above|ones|earlier)\b|这些|這些|那些|上述|刚才|剛才|上面", text, re.I))
+    )
+
+
+def _previous_selection(history: list) -> tuple[tuple[str, ...], str]:
+    """Recover a subject locally, following only adjacent product-card replies."""
+    recent = history[-8:]
+    for key in ("session_id", "user_id"):
+        if len({row[key] for row in recent if row.get(key)}) > 1:
+            return (), ""
+    i = len(recent) - 1
+    if i >= 0 and recent[i].get("role") == "user":  # current request
+        i -= 1
+    while i >= 0 and recent[i].get("role") == "ai":
+        row = recent[i]
+        answer = row.get("text") or ""
+        transition = row.get("transition")
+        kind = transition.get("kind") if isinstance(transition, dict) else None
+        if kind != "product_comparison":
+            # A casual mention (e.g. how to tidy up toys) isn't a recommendation.
+            if i and recent[i - 1].get("role") == "user" and _selection(recent[i - 1].get("text") or "")[1]:
+                break
+            clean, declined, categories = _selection(answer)
+            if kind or declined or _NON_PRODUCT_MEDIA.search(answer) or _RESTRICTED.search(answer):
+                break
+            if re.search(r"推荐|推薦|\brecommend(?:ations?)?\b", clean, re.I) or any(
+                _match_position(item, clean) < len(clean.casefold()) for item in _CATALOG
+            ):
+                return categories, clean
+            break
+        if transition.get("status") not in (None, "ready", "links_only") or transition.get("is_medication"):
+            break
+        if i < 1 or recent[i - 1].get("role") != "user":
+            break
+        prompt = recent[i - 1].get("text") or ""
+        if (_NON_PRODUCT_MEDIA.search(prompt) or _RESTRICTED.search(prompt)
+                or _MEDICAL_USE.search(prompt) or _PUBLIC_ITEM_ID.search(prompt)):
+            break
+        clean, declined, categories = _selection(prompt)
+        if categories:
+            return categories, clean
+        if declined or not _reference(clean):
+            break
+        i -= 2
+    return (), ""
+
+
 def requested_recommendations(text: str, history: list, *, children: list | None = None) -> DiscoveryRequest | None:
     """Use the latest same-session reply locally to resolve a short follow-up."""
     if (not 4 <= len(text) <= 400 or _MEDICAL_USE.search(text) or _MEDICINE_FOR_CONDITION.search(text)
             or _RESTRICTED.search(text) or _PUBLIC_ITEM_ID.search(text) or _NON_PRODUCT_MEDIA.search(text)):
         return None
+    text, excluded, categories = _selection(text)
+    if not text:
+        return None
     named = tuple(item for item in _CATALOG if _match_position(item, text) < len(text.casefold()))
-    categories = tuple(dict.fromkeys((*_categories(text), *(item.category for item in named))))
     wants_recommendations = _RECOMMEND.search(text)
+    if not wants_recommendations and categories and (excluded or _SWITCH.search(text)):
+        wants_recommendations = bool(_previous_selection(history)[0])
     wants_attachments = _ATTACHMENT.search(text)
     follow_up = _FOLLOW_UP.search(text)
     link_follow_up = _LINK_FOLLOW_UP.search(text)
@@ -206,25 +316,12 @@ def requested_recommendations(text: str, history: list, *, children: list | None
     if not (wants_recommendations or wants_attachments or wants_price and follow_up or generic_buy):
         return None
     prior = ""
-    if (wants_attachments or wants_price) and (follow_up or link_follow_up or not wants_recommendations):
-        recent = history[-8:]
-        for index in range(len(recent) - 1, -1, -1):
-            row = recent[index]
-            if row.get("role") != "ai":
-                continue
-            prior = row.get("text") or ""
-            transition = row.get("transition")
-            if isinstance(transition, dict) and transition.get("kind") == "product_comparison":
-                # Direct card replies need not repeat the category in prose.
-                # Recover it from the user request that produced those cards.
-                subject = next((item.get("text") or "" for item in reversed(recent[:index])
-                                if item.get("role") == "user"), "")
-                prior = f"{subject}\n{prior}"
-            break
-    if not categories and (follow_up or link_follow_up) and not _NON_PRODUCT_MEDIA.search(prior):
-        prior_matches = tuple(item.category for item in _CATALOG if _match_position(item, prior) < len(prior.casefold()))
-        if follow_up or prior_matches or _RECOMMEND.search(prior):
-            categories = tuple(dict.fromkeys((*_categories(prior), *prior_matches)))
+    if (follow_up or link_follow_up) and (wants_attachments or wants_price) and not excluded:
+        previous, context = _previous_selection(history)
+        if not categories:
+            categories = previous
+        if categories and categories == previous:
+            prior = context
     if not categories:
         return None
     age = child_age(text, children or [], [prior] if prior else [])
