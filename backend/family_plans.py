@@ -266,7 +266,8 @@ _INSTRUCTIONS = """把家长选择的 NURI 答复整理成可执行、适合打�
 新建：按 variants 数量给出实质不同的方案，每套含标题、2到8个互不重复的列名、1到60行、
 每行与列数相同的非空文本，每格不超过240字，最多8条备注。用短语，按任务包含时间、分工和注意事项。
 保留答复中明确的时间、步骤数和照护者限制。相对时长不可换成假定的钟点，不增派家庭成员。
-不要把概述、总时长或备注另算作执行步骤。若给出多套，所有方案均须遵守相同限制。
+不要把概述、总时长或备注另算作执行步骤。每个执行步骤对应一行，step_limits 是行数的上下限。
+家长给出的新步骤数或新时间表优先于原答复。若给出多套，所有方案均须遵守相同限制。
 若有 fixed_time_slots，所有方案每段对应一行，顺序、时长和行数不变。系统会自动添加时间列，
 你只写其他列（2 至 7 列），不要另写时间或改变时段。不同策略应在这些时段内完成。
 多套时，第一套忠实整理，其他套在不违背已知要求的前提下，提出不同的执行选择。
@@ -305,25 +306,65 @@ def _time_slots(reply: str) -> list[str]:
     return slots
 
 
+# Only bind a wall clock when it labels a list of actions. Times occurring
+# in conversation, ambiguous AM/PM, overnight and mixed axes need context.
+_HM = r"(?:[01]?\d|2[0-3])[:：][0-5]\d"
+_CLOCK_SLOT = re.compile(rf"(?<![\d:：])({_HM})(?:[ \t]*[-–—~～至到][ \t]*({_HM}))?(?!\d)")
+_MERIDIEM = re.compile(r"\s*[ap]\.?\s*m\b", re.I)
+
+
+def _clock_key(match: re.Match) -> tuple[str, ...]:
+    return tuple(time.replace("：", ":").zfill(5) for time in match.groups() if time)
+
+
+def _clock_slots(text: str) -> list[str]:
+    slots = []
+    for line in text.splitlines():
+        if not re.search(r"\d+[:：]\d+", line):
+            continue
+        line = re.sub(r"^\s*(?:(?:[-*•|]|\d+[.)、])\s*)?", "", line).replace("**", "")
+        match = _CLOCK_SLOT.match(line)
+        if not match or _CLOCK_SLOT.search(line, match.end()):
+            return []
+        action = line[match.end():].strip(" \t:：|")
+        if not action or _MERIDIEM.match(action) or re.match(r"[-–—~～至到]|\d|to\b", action, re.I):
+            return []
+        key = _clock_key(match)
+        if len(key) == 2 and key[1] <= key[0]:
+            return []
+        if slots and (len(key) != len(slots[-1]) or key[0] <= slots[-1][0] or key[0] < slots[-1][-1]):
+            return []
+        slots.append(key)
+    return ["–".join(key) for key in slots] if 2 <= len(slots) <= 60 else []
+
+
 def _pin_time_slots(plan: Plan, slots: list[str]) -> Plan:
     if len(plan.rows) != len(slots):
         raise ValueError("Unmatched time slots")
     timing = [i for i, title in enumerate(plan.columns)
-              if re.fullmatch(r"时间|時間|时段|時段|time|time slot|minutes?", title, re.I)]
+              if re.fullmatch(r"时间|時間|时段|時段|时间段|時間段|time|timing|time slots?|minutes?", title, re.I)]
     if len(timing) > 1:
         raise ValueError("Ambiguous time column")
     idx = timing[0] if timing else None
     columns = [name for i, name in enumerate(plan.columns) if i != idx]
     rows = []
+    clock = bool(_CLOCK_SLOT.fullmatch(slots[0]))
+    pattern = _CLOCK_SLOT if clock else _MINUTE_RANGE
     for slot, row in zip(slots, plan.rows):
-        if idx is not None and not _MINUTE_RANGE.fullmatch(row[idx]):
+        if idx is not None and not pattern.fullmatch(row[idx]):
             raise ValueError("Conflicting time column")
-        expected = tuple(map(int, _MINUTE_RANGE.fullmatch(slot).group(1, 2)))
-        if any(tuple(map(int, m.group(1, 2))) != expected
-               for cell in row for m in _MINUTE_RANGE.finditer(cell)):
-            raise ValueError("Conflicting step duration")
+        if any("–".join(_clock_key(m)) != slot or _MERIDIEM.match(cell, m.end())
+               for cell in row for m in _CLOCK_SLOT.finditer(cell)):
+            raise ValueError("Conflicting clock time")
+        if not clock:
+            expected = tuple(map(int, pattern.fullmatch(slot).group(1, 2)))
+            if any(tuple(map(int, m.group(1, 2))) != expected
+                   for cell in row for m in _MINUTE_RANGE.finditer(cell)):
+                raise ValueError("Conflicting step duration")
         rows.append([slot] + [cell for i, cell in enumerate(row) if i != idx])
     title = "Time" if slots[0].endswith(" min") else ("時間" if "分鐘" in slots[0] else "时间")
+    if clock:
+        title = "时间" if re.search(r"[\u3400-\u9fff]", "".join(plan.columns)) else "Time"
     return Plan(title=plan.title, columns=[title, *columns], rows=rows, notes=plan.notes)
 
 
@@ -611,10 +652,19 @@ def _revision(base: Plan, instruction: str) -> _Revision:
 
 _COUNT_WORDS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
                 "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
-_EXACT_STEPS = re.compile(
-    r"(?:只(?:做|要|需)?|仅(?:做|需)?|共|分成|分为|分|改成|改为|调整为)\s*"
-    r"(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*(?:个)?(?:步(?:骤|驟)?)"
+_EN_COUNTS = {word: n for n, word in enumerate((
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+))}
+_STEP_REQUEST = re.compile(
+    r"(?P<op>最多|至多|不超过|不超過|至少|最少|只(?:做|要|需)?|[仅僅](?:做|需)?|共|分[成为為]?|"
+    r"改[成为為]|[调調]整[为為]|[压壓][缩縮][至到成]|保留|"
+    r"\b(?:at most|no more than|up to|at least|no fewer than|exactly|only|just|into|"
+    r"change to|reduce to|make it|keep|a total of))\s*"
+    r"(?P<n>\d{1,4}|[一二两兩三四五六七八九十]{1,3}|" + "|".join(_EN_COUNTS) + r")"
+    r"\s*(?:[个個]?步(?:骤|驟)?|steps?\b)", re.I,
 )
+_MAX_STEPS = {"最多", "至多", "不超过", "不超過", "at most", "no more than", "up to"}
+_MIN_STEPS = {"至少", "最少", "at least", "no fewer than"}
 
 
 def _integer(amount: str) -> int | None:
@@ -628,9 +678,71 @@ def _integer(amount: str) -> int | None:
     return None
 
 
-def _required_steps(source: str) -> int | None:
-    match = _EXACT_STEPS.search(source)
-    return _integer(match[1]) if match else None
+def _step_limits(text: str) -> tuple[int, int] | None:
+    """A later correction supersedes the former count, not a later negation."""
+    text = _QUOTED_EDIT.sub(" ", text)
+    exact = low = high = None
+    end = 0
+    for match in _STEP_REQUEST.finditer(text):
+        before = text[max(0, match.start() - 30):match.start()]
+        if re.search(r"(?:不再|不想|不要|不是|不用|不|别|別|\bnot|\bdon['’]t split(?: it)?)\s*$", before, re.I):
+            continue
+        raw = match["n"].lower().replace("兩", "两")
+        n = _EN_COUNTS[raw] if raw in _EN_COUNTS else _integer(raw)
+        if n is None:
+            continue
+        if end and re.search(r"现在|現在|改成|改[为為]|改用|\b(?:now|instead|actually|no,)\s", text[end:match.start()], re.I):
+            exact = low = high = None
+        end = match.end()
+        op = match["op"].lower()
+        if op.startswith(("改", "压", "壓", "调", "調", "change", "reduce")):
+            low = high = None
+        if op in _MAX_STEPS:
+            high = n
+        elif op in _MIN_STEPS:
+            low = n
+        else:
+            exact = n
+    if exact is None and low is None and high is None:
+        return None
+    minimum = max(1, low or 0)
+    maximum = min(60, high) if high is not None else 60
+    if exact is not None:
+        return max(minimum, exact), min(maximum, exact)
+    return minimum, maximum
+
+
+_KEEP_TIME = re.compile(
+    r"(?:保留|保持|沿用|不要改|[别別]改|照原|按原)[^，,。；;\n]{0,10}[时時][间間段长長]|"
+    r"[时時][间間段长長][^，,。；;\n]{0,8}(?:不[变變动動改]|照[旧舊]|保留)|"
+    r"\b(?:keep|retain|preserve|don['’]t change|do not change)\b[^,;.\n]{0,24}\b(?:times?|timing|schedule)\b|"
+    r"\b(?:times?|timing|schedule)\b[^,;.\n]{0,16}\bunchanged\b", re.I,
+)
+_NEW_TIME = re.compile(
+    r"延[长長]|[缩縮]短|(?:[调調]整|去掉|删除|删掉|不要|不保留|刪除)[时時][间間段]|[时時][间間段长長].{0,6}(?:改|[换換])|"
+    r"\d\s*(?:分[钟鐘]|小[时時]|[:：]\d|minutes?\b|hours?\b)|"
+    r"\b(?:change|adjust|shorten|extend|remove|drop|omit|skip)\b[^,;.\n]{0,20}\b(?:times?|timing|schedule)\b",
+    re.I,
+)
+
+
+def _draft_timeline(instruction: str, reply: str, limits: tuple[int, int] | None) -> list[str]:
+    instruction = _QUOTED_EDIT.sub(" ", instruction)
+    old = _time_slots(reply) or _clock_slots(reply)
+    new = _time_slots(instruction) or _clock_slots(instruction)
+    keep = _KEEP_TIME.search(instruction) and not re.search(
+        r"不(?:要)?保留|不要沿用|\b(?:do not|don['’]t) (?:keep|preserve)\b", instruction, re.I,
+    )
+    if keep and not old and (len(_CLOCK_SLOT.findall(reply)) >= 2 or len(_MINUTE_RANGE.findall(reply)) >= 2):
+        raise ValueError("Ambiguous timeline")
+    if keep and old and new and new != old:
+        raise ValueError("Conflicting timelines")
+    if new:
+        return new
+    fits = not limits or limits[0] <= len(old) <= limits[1]
+    if keep or (fits and not _NEW_TIME.search(instruction)):
+        return old
+    return []
 
 
 def _draft_result(body: Draft, result: dict, *, slots: list[str] | None = None,
@@ -661,10 +773,10 @@ def _draft_result(body: Draft, result: dict, *, slots: list[str] | None = None,
     plans = [Plan.model_validate(item) for item in result["plans"]]
     if slots:
         plans = [_pin_time_slots(p, slots) for p in plans]
-    required = _required_steps(body.instruction or "")
-    if required is None:
-        required = _required_steps(source)
-    if required is not None and any(len(plan.rows) != required for plan in plans):
+    limits = _step_limits(body.instruction or "")
+    if not limits and not slots:
+        limits = _step_limits(source)
+    if limits and any(not limits[0] <= len(plan.rows) <= limits[1] for plan in plans):
         raise ValueError("Explicit step count mismatch")
     # Pairwise for up to three options. Synonymous rewrites still require review.
     actions = [_execution(plan) for plan in plans]
@@ -697,13 +809,22 @@ async def _draft(body: Draft, reply: str, uid: str) -> list[Plan]:
     # A request for a table, translation or a printable copy is not a request
     # to drop the original timeline. A new explicit schedule takes priority.
     instruction = body.instruction or ""
-    slots = [] if body.base else _time_slots(instruction)
-    if (not body.base and not slots and _required_steps(instruction) is None
-            and not re.search(r"时间|时长|分钟|小时|延长|缩短|[0-9]:[0-9]|\b(?:time|timing|hours?|minutes?|steps?)\b",
-                              instruction, re.I)):
-        slots = _time_slots(reply)
-    if slots:
-        data["fixed_time_slots"] = slots
+    slots = []
+    if not body.base:
+        limits = _step_limits(instruction)
+        try:
+            slots = _draft_timeline(instruction, reply, limits)
+        except ValueError:
+            raise HTTPException(422, "Specify one unambiguous schedule to keep.") from None
+        if slots:
+            data["fixed_time_slots"] = slots
+        elif not limits:
+            limits = _step_limits(reply)
+        if limits:
+            low, high = limits
+            if low > high or (slots and not low <= len(slots) <= high):
+                raise HTTPException(422, "Choose a step count compatible with the timeline (1–60).")
+            data["step_limits"] = {"min": low, "max": high}
     content = json.dumps(data, ensure_ascii=False)
     if _unsafe(content):
         raise HTTPException(422, "This safety-sensitive request cannot be made into a plan")
