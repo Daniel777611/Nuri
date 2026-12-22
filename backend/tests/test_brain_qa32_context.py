@@ -125,10 +125,14 @@ def test_switch_and_references_survive_persistence_and_cross_transport_retry(alp
         ("帮我把阅读安排到周末。", None),
         ("这些多少钱？", None),
         ("不要再推荐玩具了。", None),
+        ("推荐绘本的图片和链接", "books"),
+        ("只要第二本的图片和链接", "books"),
+        ("这个多少钱？", "books"),
     ]
 
     async def scenario():
         base = f"/api/chat/sessions/{session}/messages"
+        chosen = None
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as http:
             for i, (text, category) in enumerate(turns):
                 body = {"text": text, "compare_products": True, "include_media": False,
@@ -153,6 +157,10 @@ def test_switch_and_references_survive_persistence_and_cross_transport_retry(alp
                         assert cards and saved["transition"]["offers"] == cards["offers"], (i, calls)
                         expected = {item.title for item in products._CATALOG if item.category == category}
                         assert cards["offers"]
+                        if text == "推荐绘本的图片和链接":
+                            chosen = cards["offers"][1]
+                        if text in ("只要第二本的图片和链接", "这个多少钱？"):
+                            assert cards["offers"] == [chosen]
                         for offer in cards["offers"]:
                             assert offer["title"] in expected
                             assert offer["image_url"].startswith("https://") and offer["url"].startswith("https://")

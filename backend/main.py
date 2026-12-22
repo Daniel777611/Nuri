@@ -6579,6 +6579,7 @@ def _is_product_turn(body: UserMessageIn, turn: _Turn) -> bool:
     if not runtime.alpha_features_available() or not body.text or body.image_base64:
         return False
     if (product_recommendations.declined_shopping(body.text)
+            or product_recommendations.refers_to_cards(body.text, turn.msgs)
             or product_recommendations.requested_recommendations(body.text, turn.msgs)):
         return True
     return is_product_request(body.text) and "video" not in _turn_media_kinds(body, turn)
@@ -6658,7 +6659,8 @@ async def _find_turn_attachment(body: UserMessageIn, turn: _Turn, rc: _ReplyCont
 def _turn_media_kinds(body: UserMessageIn, turn: _Turn) -> tuple[str, ...]:
     if not (body.include_media and runtime.alpha_features_available() and body.text and not body.image_base64):
         return ()
-    if product_recommendations.declined_shopping(body.text):
+    if (product_recommendations.declined_shopping(body.text)
+            or product_recommendations.refers_to_cards(body.text, getattr(turn, "msgs", ()))):
         return ()
     return alpha_chat_media.requested_media(body.text, getattr(turn, "msgs", ()))
 

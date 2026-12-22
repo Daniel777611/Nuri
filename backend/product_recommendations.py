@@ -75,13 +75,14 @@ _ATTACHMENT = re.compile(r"\b(?:photos?|images?|pictures?|links?|thumbnails?)\b|
 _LINK_FOLLOW_UP = re.compile(
     r"(?:链接|連結|鏈接|网址|網址).{0,8}(?:在(?:哪|哪里|哪裡)|在哪|呢)"
     r"|^(?:我(?:就)?要的是|都[说說]了).{0,10}(?:链接|連結|鏈接)"
-    r"|\b(?:where(?:'s|\s+(?:is|are))|send|give)\b.{0,40}\b(?:links?|urls?)\b",
+    r"|\b(?:where(?:'s|\s+(?:is|are))|send|give|just)\b.{0,40}\b(?:links?|urls?)\b"
+    r"(?!\s+(?:for|to|of)\s+\S)",
     re.I,
 )
 _PRICE = re.compile(r"\b(?:cheapest|price|prices|how much|cost)\b|比价|比價|价格|價格|多少钱|多少錢|售价|售價", re.I)
 _NON_PRODUCT_MEDIA = re.compile(r"\b(?:videos?|articles?|tutorials?)\b|视频|影片|視訊|文章|教程|教學", re.I)
 _FOLLOW_UP = re.compile(
-    r"\b(?:those|these|them|previous|above|ones|earlier|just)\b|这些|這些|那些|上述|刚才|剛才|上面|只要|要图|要圖|给我图|給我圖|的时候|的時候",
+    r"\b(?:those|these|them|previous|above|ones|earlier)\b|这些|這些|那些|上述|刚才|剛才|上面|只要|要图|要圖|给我图|給我圖|的时候|的時候",
     re.I,
 )
 _US_STORES = ("barnesandnoble.com", "bookshop.org", "target.com", "walmart.com", "amazon.com", "ikea.com", "lego.com",
@@ -177,6 +178,7 @@ class DiscoveryRequest:
     previous_reply: str
     exact_only: bool = False
     age_months: int | None = None
+    selected_url: str | None = None
 
 
 def _categories(text: str) -> tuple[str, ...]:
@@ -238,23 +240,107 @@ def declined_shopping(text: str) -> bool:
                 and (_subjects(text) or _BUY.search(text)) and _selection(text)[1])
 
 
+# Resolve positions against the immediately preceding rendered list, never the catalog order.
+_ORDINAL = re.compile(
+    r"(?:第\s*(?P<cn>\d+|[零一二三四五六七八九十两兩]+)|(?P<last>最[后後]一?))\s*"
+    r"(?:[个個款本件张張项項]|[链鏈]接|連結|商品)(?!月|孩子)|"
+    r"\b(?P<en>first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|last|\d+(?:st|nd|rd|th))"
+    r"(?=\s+(?:one|item|product|listing|card|link|book|picture|photo|image|option|offer|choice)\b)",
+    re.I,
+)
+_RANKS = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth")
+_SINGLE = re.compile(
+    r"^(?:请|請|那|我想知道)?(?:这|這|那)[个個款本件](?:的)?(?:多少[钱錢]|[价價]格|[图圖]片|[链鏈]接|連結)|"
+    r"\b(?:this one|that one|how much is it|does it cost)\b", re.I,
+)
+_FIRST_BOOK = re.compile(r"(?:推荐|推薦|[宝寶][宝寶]的?)\s*第一本(?:绘本|繪本|[书書])|\b(?:baby|child|kid)['’]s first book\b", re.I)
+
+
+def _position(token: re.Match, count: int) -> int:
+    """One-based; malformed numbers and zero never index from the end."""
+    if token["last"] or (token["en"] or "").lower() == "last":
+        return count
+    word = (token["cn"] or token["en"]).lower()
+    if word in _RANKS:
+        return _RANKS.index(word) + 1
+    if word in ("两", "兩"):
+        return 2
+    if len(word) == 1 and word in "一二三四五六七八九十":
+        return "一二三四五六七八九十".index(word) + 1
+    digits = word if token["cn"] else word[:-2]
+    return int(digits) if digits.isdecimal() and len(digits) <= 3 else 0
+
+
+def _recent_turns(history: list) -> list:
+    recent = history[-8:]
+    for key in ("session_id", "user_id"):
+        if len({row[key] for row in recent if row.get(key)}) > 1:
+            return []
+    return recent[:-1] if recent and recent[-1].get("role") == "user" else recent
+
+
+def _last_cards(history: list) -> dict | None:
+    recent = _recent_turns(history)
+    if len(recent) < 2 or recent[-2].get("role") != "user" or recent[-1].get("role") != "ai":
+        return None
+    card = recent[-1].get("transition")
+    return card if isinstance(card, dict) and card.get("kind") == "product_comparison" else None
+
+
+def _positional(text: str) -> bool:
+    return bool(len(text) <= 400 and not _NON_PRODUCT_MEDIA.search(text) and not _FIRST_BOOK.search(text)
+                and _ORDINAL.search(text)
+                and (_PRICE.search(text) or _ATTACHMENT.search(text) or _BUY.search(text)))
+
+
+def refers_to_cards(text: str, history: list) -> bool:
+    # Unresolved card references must not become independent media or web searches.
+    return bool((_positional(text) or _SINGLE.search(text) and _PRICE.search(text))
+                and (_PRICE.search(text) or _last_cards(history)))
+
+
+def _pick_card(text: str, card: dict, categories: tuple[str, ...]) -> DiscoveryRequest | None:
+    if card.get("status") not in ("ready", "links_only") or card.get("is_medication"):
+        return None
+    offers = card.get("offers")
+    if not isinstance(offers, list) or not offers:
+        return None
+    positions = list(_ORDINAL.finditer(text))
+    if len(positions) > 1 or (not positions and len(offers) != 1):
+        return None
+    index = _position(positions[0], len(offers)) if positions else 1
+    if not 1 <= index <= len(offers):
+        return None
+    offer = offers[index - 1]
+    if not isinstance(offer, dict) or not isinstance(offer.get("url"), str):
+        return None
+    checked = retailer_listing_url(offer["url"])
+    if not checked or checked[0] != offer["url"] or _RESTRICTED.search(_clean_text(offer.get("title"), 180)):
+        return None
+    url = checked[0]
+    item = next((entry for entry in _CATALOG if entry.retailer_url == url), None)
+    if categories and (not item or item.category not in categories):
+        return None
+    if any(entry != item and _match_position(entry, text) < len(text.casefold()) for entry in _CATALOG):
+        return None
+    return DiscoveryRequest((item.category,) if item else (), text, "", exact_only=True, selected_url=url)
+
+
+def _points_back(text: str) -> bool:
+    return bool(_reference(text) or (_SINGLE.search(text) and (_PRICE.search(text) or _ATTACHMENT.search(text))))
+
+
 def block_exact_fallback(text: str) -> bool:
     """An opt-out or an ungrounded 'how much are these?' is not a SKU."""
-    return _selection(text)[1] or (
-        _reference(text) and not _subjects(text) and not _PUBLIC_ITEM_ID.search(text)
-        and bool(re.search(r"\b(?:those|these|them|previous|above|ones|earlier)\b|这些|這些|那些|上述|刚才|剛才|上面", text, re.I))
+    return _positional(text) or _selection(text)[1] or (
+        _points_back(text) and not _subjects(text) and not _PUBLIC_ITEM_ID.search(text)
     )
 
 
 def _previous_selection(history: list) -> tuple[tuple[str, ...], str]:
     """Recover a subject locally, following only adjacent product-card replies."""
-    recent = history[-8:]
-    for key in ("session_id", "user_id"):
-        if len({row[key] for row in recent if row.get(key)}) > 1:
-            return (), ""
+    recent = _recent_turns(history)
     i = len(recent) - 1
-    if i >= 0 and recent[i].get("role") == "user":  # current request
-        i -= 1
     while i >= 0 and recent[i].get("role") == "ai":
         row = recent[i]
         answer = row.get("text") or ""
@@ -294,9 +380,20 @@ def requested_recommendations(text: str, history: list, *, children: list | None
     if (not 4 <= len(text) <= 400 or _MEDICAL_USE.search(text) or _MEDICINE_FOR_CONDITION.search(text)
             or _RESTRICTED.search(text) or _PUBLIC_ITEM_ID.search(text) or _NON_PRODUCT_MEDIA.search(text)):
         return None
+    by_position = _positional(text)
     text, excluded, categories = _selection(text)
     if not text:
         return None
+    if by_position:
+        cards = _last_cards(history)
+        if not cards or not _positional(text):
+            return None
+        return _pick_card(text, cards, categories)
+    if not excluded and not categories and _points_back(text):
+        cards = _last_cards(history)
+        offers = cards.get("offers") if cards else None
+        if isinstance(offers, list) and len(offers) == 1:
+            return _pick_card(text, cards, ())
     named = tuple(item for item in _CATALOG if _match_position(item, text) < len(text.casefold()))
     wants_recommendations = _RECOMMEND.search(text)
     if not wants_recommendations and categories and (excluded or _SWITCH.search(text)):
@@ -497,7 +594,7 @@ async def recommendation_transition(request: DiscoveryRequest, reply: str, *, lo
         }, bool(markup), fallback.verified_at if fallback else None)
 
     stores = _market_stores(f"{request.text}\n{request.previous_reply}", locale)
-    search = None if catalog_only else (provider if provider is not None else get_provider())
+    search = None if catalog_only or request.selected_url else (provider if provider is not None else get_provider())
     age = request.age_months
     if age is None:
         age = child_age(request.text, [], [request.previous_reply, reply])
@@ -530,6 +627,14 @@ async def recommendation_transition(request: DiscoveryRequest, reply: str, *, lo
         return [result for result in results if result]
 
     async def get_cards(http: httpx.AsyncClient | None):
+        if request.selected_url:
+            # Revalidate only this exact edition. Never reuse stored price, stock,
+            # merchant image or title, or silently substitute a similar product.
+            item = next((entry for entry in _CATALOG if entry.retailer_url == request.selected_url), None)
+            if not item and http is None:
+                return []
+            card = await inspect(http, request.selected_url, item)
+            return [card] if card else []
         groups = await asyncio.gather(*(category_cards(http, category) for category in request.categories))
         return [result for group in groups for result in group]
 
