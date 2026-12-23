@@ -204,14 +204,25 @@ def needs_in(text: str) -> list[str]:
 # Only an explicit preference or resolution changes push eligibility. A
 # symptom such as "睡不着" / "can't sleep" must remain a positive need signal.
 _CLAUSE = re.compile(r"[，,。.!！？?；;\n]|(?:但是|不过|然而|但|\bbut\b|\bhowever\b)", re.I)
+_PUSH_CHARS = str.maketrans("給別薦暫關閉復繼續們’", "给别荐暂关闭复继续们'")
+_STOP_VERB = r"(?:不要|不想|不需要|不用|无需|别|停止|暂停|关闭)你?再?(?:给我们?再?)?"
+_STOP_ALL = re.compile(
+    _STOP_VERB + r"(?:所有|全部|一切|任何)(?:推送|推荐|通知)(?:了|吧)?$"
+    r"|" + _STOP_VERB + r"(?:推送?|推荐|发送?)(?:所有|全部|一切|任何)(?:内容|文章|消息|通知|推荐)(?:了|吧)?$"
+    r"|\b(?:stop|pause|no more|don't send|do not send)\s+all\s+"
+    r"(?:push(?: notifications?)?|notifications?|posts?|recommendations?|content)(?: please)?$", re.I)
 _GLOBAL_STOP = re.compile(
-    r"(?:不(?:要|想)(?:再)?(?:推|推荐|收到|看)(?:送)?(?:任何|所有|全部|一切)(?:内容|文章|消息|推荐)?)"
+    _STOP_VERB + r"(?:推送?|推荐|收到|看)(?:任何|所有|全部|一切)(?:内容|文章|消息|推荐)?"
     r"|(?:停止|关闭)(?:所有|全部|一切|任何)?(?:推送|推荐)"
-    r"|(?:(?:不要|不想|别|停止|暂停|关闭)(?:再)?(?:给我)?(?:推送|推|推荐|发)(?:了|啦|消息|通知|内容|文章|推荐)?$)"
+    r"|" + _STOP_VERB + r"(?:推送?|推荐|发)(?:消息|通知|内容|文章|推荐)?(?:了|啦)?$"
     r"|(?:stop|no more|don't send|do not send)\s+(?:all\s+)?(?:push|posts?|recommendations?|content)", re.I)
-_GLOBAL_RESUME = re.compile(r"(?:恢复|继续|重新开始)(?:所有|全部)?(?:推送|推荐)|(?:resume|restart)\s+(?:all\s+)?(?:push|recommendations?)", re.I)
+# Only a direct affirmative command can lift a veto. In particular, don't
+# match a substring of "don't resume" or treat an unknown topic as "all".
+_RESUME = re.compile(
+    r"(?:现在)?(?:请你?|麻烦你?)?(?:帮我)?(?:恢复|继续|重新开始)(?:所有|全部)?(?:推送|推荐|通知)(?:吧|了)?"
+    r"|(?:please\s+)?(?:resume|restart)\s+(?:all\s+)?(?:push(?: notifications?)?|notifications?|recommendations?)\b(?: please)?", re.I)
 _TOPIC_STOP = re.compile(
-    r"(?:不(?:要|想)(?:再)?(?:推|推荐|收到|看)(?:送)?|别(?:再)?(?:推|推荐)|停止(?:推|推荐))"
+    _STOP_VERB + r"(?:推送|推荐|推(?!车|車)|发送|发(?=.{0,16}(?:内容|文章|视频|消息))|收到|看)"
     r"|(?:(?:不需要|无需|不用).{0,16}(?:建议|帮助|推送|推荐|内容|资讯)|(?:建议|帮助|推送|推荐|内容|资讯).{0,16}(?:不需要|无需|不用)|不需要$)"
     r"|(?:don't|do not|no more|stop|not interested in|no need for)\b", re.I)
 _RESOLVED = re.compile(
@@ -235,22 +246,29 @@ def _need_events(text: str) -> dict[str, str]:
     """Explicit changes in one text, per clause and subject, in reading order."""
     events: dict[str, str] = {}
     for clause in _CLAUSE.split(text or ""):
-        clause = clause.strip()
+        clause = clause.strip().translate(_PUSH_CHARS)
         if not clause:
             continue
-        if _GLOBAL_STOP.search(clause):
-            events["*"] = "suppress"
-        elif _GLOBAL_RESUME.search(clause):
-            events["*"] = "resume"
         need_ids = needs_in(clause)
+        # A push verb can appear before OR after the topic. "Stop
+        # recommendations about sleep" is not an account-wide command.
+        if _STOP_ALL.search(clause):
+            events["*"] = "suppress"
+            continue
+        stop = _GLOBAL_STOP.search(clause)
+        resume = _RESUME.match(clause)
         if not need_ids:
+            if stop:
+                events["*"] = "suppress"
+            elif resume and resume.end() == len(clause):
+                events["*"] = "resume"
             continue
         # Resolution/stop takes precedence inside a clause; a later clause or
         # turn can explicitly reopen the need. Ordinary negative symptoms do
         # neither, even though they contain "不" / "not".
         resolved = _RESOLVED.search(clause) and not _UNRESOLVED.search(clause)
-        state = "suppress" if (_TOPIC_STOP.search(clause) or resolved) else (
-            "resume" if _RENEWED.search(clause) else "")
+        state = "suppress" if (stop or _TOPIC_STOP.search(clause) or resolved) else (
+            "resume" if (resume or _RENEWED.search(clause)) else "")
         if state:
             events.update({need_id: state for need_id in need_ids})
     return events

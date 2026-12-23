@@ -124,6 +124,61 @@ def test_corrected_need_resumes_but_must_pass_exact_age_before_and_after_pick(ho
     assert home.generate()[0] is None
 
 
+@pytest.mark.parametrize("stop", [
+    "别再给我推睡眠内容了", "不用再给我推睡眠了", "麻煩不要再給我推薦睡眠文章",
+    "睡眠相关的文章就别推了", "停止推送睡眠内容", "Stop recommendations about sleep",
+    "Please don’t send me sleep tips", "请暂停给我推荐睡眠视频",
+    "我不需要你再推睡眠了", "Stop all recommendations about sleep",
+])
+def test_selective_stop_rechecks_queue_and_keeps_unrelated_service(home, stop):
+    home.chat("孩子最近睡眠有问题，反复夜醒")
+    card, plan = home.generate()
+    home.db[dv.TABLE].append(dict(id="queued", user_id=UID, day=DAY.isoformat(), status="ready",
+                                  card=card, query=policy.receipt(plan, card)))
+    home.chat("孩子最近睡眠有问题，反复夜醒", stop, "最近想看学步和走路的内容")
+    assert any(p.need_id == "walking" for p in home.plans())
+    assert not asyncio.run(policy.queued_allowed(
+        home.sb, UID, {"daily_video_id": "queued"}, {}, DAY, NOW))
+    assert not asyncio.run(policy.care_allowed(UID, "Sleep tips", NOW))
+    assert asyncio.run(policy.care_allowed(UID, "Walking tips", NOW))
+    items = [{"id": 1, "title": "Sleep workshop"}, {"id": 2, "title": "Walking games"}]
+    assert asyncio.run(policy.activities_for(home.sb, UID, items, DAY, NOW)) == items[1:]
+
+
+@pytest.mark.parametrize("resume", ["恢复推送睡眠内容", "Resume recommendations about sleep"])
+def test_scoped_resume_cannot_reenable_everything(home, resume):
+    home.chat("停止所有推送", resume, "孩子刚学走路")
+    assert home.plans() == []
+    assert not asyncio.run(policy.care_allowed(UID, "Walking tips", NOW))
+
+
+@pytest.mark.parametrize("reply", [
+    "别恢复推送", "暂时不要恢复所有推荐", "Please don’t resume recommendations",
+    "Do not restart all recommendations", "Resume recommendations about astronomy",
+])
+def test_negation_or_unknown_topic_is_not_permission_to_restart(home, reply):
+    home.chat("关闭全部推送", reply, "孩子学步")
+    assert home.plans() == []
+
+
+@pytest.mark.parametrize("stop", [
+    "孩子走路之后请暂停所有推送", "睡眠好了请停止所有推送",
+    "睡眠好了别再给我推任何内容了",
+    "Sleep is fine so stop all notifications", "Please stop all recommendations",
+])
+def test_explicit_all_stop_wins_over_incidental_topic(home, stop):
+    home.chat(stop, "喜欢学步游戏")
+    assert home.plans() == []
+    home.chat(stop, "请恢复所有推送", "正在学步")
+    assert any(p.need_id == "walking" for p in home.plans())
+
+
+def test_topic_restart_preserves_other_optouts(home):
+    home.chat("孩子夜醒", "别再推睡眠", "不要推荐学步", "恢复推送睡眠内容")
+    topics = {p.need_id for p in home.plans()}
+    assert "sleep" in topics and "walking" not in topics
+
+
 def test_cached_and_queued_rechecked_after_change(home):
     home.chat("孩子睡眠没有改善，还是经常夜醒")
     card, plan = home.generate()
