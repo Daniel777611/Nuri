@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 
 @MainActor
 struct AlphaCommunityCompose: View {
@@ -15,7 +16,30 @@ struct AlphaCommunityCompose: View {
     let language: String
     let canShareQuestion: () -> Bool
     let onUnauthorized: () -> Void
+    let openMyQuestions: (() -> Void)?
     let onSent: (String) -> Void
+
+    init(target: Target, token: String, language: String, canShareQuestion: @escaping () -> Bool,
+         onUnauthorized: @escaping () -> Void, openMyQuestions: (() -> Void)? = nil,
+         onSent: @escaping (String) -> Void) {
+        self.target = target
+        self.token = token
+        self.language = language
+        self.canShareQuestion = canShareQuestion
+        self.onUnauthorized = onUnauthorized
+        self.openMyQuestions = openMyQuestions
+        self.onSent = onSent
+    }
+
+    @State private var resultID: String?
+    @State private var recipientCount: Int?
+    @State private var finished = false
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var voiceID: UUID?
+    @State private var voiceJob: Task<Void, Never>?
+    @State private var recorder: AVAudioRecorder?
+    @State private var recordingEnded = false
+    @State private var transcribing = false
 
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
@@ -54,25 +78,10 @@ struct AlphaCommunityCompose: View {
         NavigationView {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    if case .response(_, let question, _) = target {
-                        Text(question)
-                            .font(.headline)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding()
-                            .background(.white.opacity(0.68), in: RoundedRectangle(cornerRadius: 18))
-                    }
-                    if profile != .available {
-                        profileStatus
-                    } else if reviewing {
-                        review
+                    if sending || resultID != nil {
+                        receipt
                     } else {
-                        editor
-                    }
-                    if let message {
-                        Text(message)
-                            .font(.footnote)
-                            .foregroundStyle(ink)
-                            .accessibilityAddTraits(.updatesFrequently)
+                        form
                     }
                 }
                 .padding(20)
@@ -83,20 +92,111 @@ struct AlphaCommunityCompose: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(text("取消", "Cancel")) { dismiss() }
-                        .disabled(sending || pending != nil)
+                    if resultID == nil && !sending {
+                        Button(text("取消", "Cancel")) { dismiss() }
+                            .disabled(pending != nil)
+                    }
                 }
             }
         }
         .navigationViewStyle(.stack)
-        .interactiveDismissDisabled(sending || pending != nil)
+        .interactiveDismissDisabled(sending || pending != nil || resultID != nil)
         .task { await loadProfile() }
+        .onDisappear { discardVoice() }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background || (phase != .active && (recorder != nil || transcribing)) {
+                discardVoice()
+            }
+        }
         .sheet(isPresented: $editingProfile) {
             AlphaCommunityProfileEditor(token: token, language: language, onUnauthorized: onUnauthorized) {
                 profile = .available
                 message = nil
             }
         }
+    }
+
+    @ViewBuilder
+    private var form: some View {
+        if case .response(_, let question, _) = target {
+            Text(question)
+                .font(.headline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+                .background(.white.opacity(0.68), in: RoundedRectangle(cornerRadius: 18))
+        }
+        if profile != .available {
+            profileStatus
+        } else if reviewing {
+            review
+        } else {
+            editor
+        }
+        if let message {
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(ink)
+                .accessibilityAddTraits(.updatesFrequently)
+                .accessibilityIdentifier("final-bottle-send-error")
+        }
+    }
+
+    private var receipt: some View {
+        VStack(spacing: 24) {
+            VStack(spacing: 12) {
+                Text(sending ? text("正在发送", "Sending")
+                     : target.isQuestion ? text("发送成功", "Sent successfully") : text("你的经验已经送到了", "Your experience has been shared"))
+                    .font(.system(size: 20, weight: .medium))
+                Group {
+                    if sending { ProgressView().scaleEffect(1.4) }
+                    else {
+                        Image(systemName: "checkmark.circle").font(.system(size: 48))
+                            .foregroundStyle(coral)
+                    }
+                }.frame(width: 128, height: 128)
+                if !sending {
+                    Text(receiptDescription).font(.system(size: 14))
+                        .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
+            }
+            .padding(24).frame(maxWidth: 354)
+            .background(Color.white.opacity(0.8), in: RoundedRectangle(cornerRadius: 28))
+            .shadow(color: ink.opacity(0.09), radius: 8, y: 2)
+            .accessibilityIdentifier(sending ? "final-community-sending" : "final-community-sent")
+            if !sending {
+                HStack {
+                    if target.isQuestion, openMyQuestions != nil {
+                        AlphaFriendsButton(text("我的问题", "My questions"), secondary: true) { finish(openList: true) }
+                            .accessibilityIdentifier("final-bottle-sent-my-questions")
+                    }
+                    AlphaFriendsButton(text("完成", "Done")) { finish(openList: false) }
+                        .accessibilityIdentifier("final-bottle-sent-done")
+                }
+            }
+        }
+        .padding(.top, 60)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var receiptDescription: String {
+        if !target.isQuestion {
+            return text("谢谢你，把自己走过的路分享给另一位家长。", "Thank you for sharing your experience with another parent.")
+        }
+        guard let count = recipientCount else {
+            return text("问题已保存，暂时无法确认送达人数。", "Your question was saved. Recipient count unavailable.")
+        }
+        if count == 0 {
+            return text("社区里暂时没有能收到这个问题的家长。", "No parents can receive this question yet.")
+        }
+        return text("已送达 \(count) 位家长，请静静等待回复。", "Delivered to \(count) \(count == 1 ? "parent" : "parents"). Please wait for replies.")
+    }
+
+    private func finish(openList: Bool) {
+        guard let resultID, !sending, !finished else { return }
+        finished = true
+        dismiss()
+        onSent(resultID)
+        if openList { openMyQuestions?() }
     }
 
     @ViewBuilder
@@ -128,9 +228,13 @@ struct AlphaCommunityCompose: View {
                 .frame(minHeight: 160)
                 .background(.white.opacity(0.68), in: RoundedRectangle(cornerRadius: 16))
                 .accessibilityLabel(title)
-            Text("\(draftCount) / \(target.characterLimit)")
-                .font(.caption)
-                .foregroundStyle(draftCount > target.characterLimit ? .red : .secondary)
+            HStack {
+                Text("\(draftCount) / \(target.characterLimit)")
+                    .font(.caption)
+                    .foregroundStyle(draftCount > target.characterLimit ? .red : .secondary)
+                Spacer(minLength: 4)
+                voiceControl
+            }
             if target.isQuestion {
                 Toggle(text("匿名提问", "Ask anonymously"), isOn: $anonymous)
                 Toggle(text("显示孩子的年龄", "Show my child's age"), isOn: $showChildAge)
@@ -143,8 +247,136 @@ struct AlphaCommunityCompose: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(coral)
-            .disabled(!validDraft)
+            .disabled(!validDraft || voiceID != nil)
         }
+    }
+
+    @ViewBuilder
+    private var voiceControl: some View {
+        if let id = voiceID {
+            if let recorder {
+                Button(recordingEnded ? text("转写", "Transcribe") : text("停止并转写", "Stop and transcribe")) {
+                    voiceJob?.cancel()
+                    voiceJob = Task { await transcribe(recorder, id: id) }
+                }
+                .accessibilityIdentifier("alpha-bottle-voice-transcribe")
+                .frame(minHeight: 44)
+            } else {
+                ProgressView(transcribing ? text("正在转写…", "Transcribing…") : text("正在准备…", "Preparing…"))
+            }
+            Button(text("取消", "Cancel")) { discardVoice() }
+                .frame(minHeight: 44)
+        } else if canShareQuestion() {
+            Button {
+                guard voiceID == nil, canShareQuestion(), scenePhase == .active else { return }
+                let id = UUID()
+                voiceID = id
+                message = nil
+                voiceJob = Task { await recordVoice(id) }
+            } label: {
+                Image(systemName: "mic").font(.title3).frame(width: 44, height: 44)
+            }
+            .accessibilityLabel(text("语音输入", "Voice input"))
+            .accessibilityIdentifier("final-question-mic")
+        }
+    }
+
+    private func recordVoice(_ id: UUID) async {
+        let audio = AVAudioSession.sharedInstance()
+        let granted = await withCheckedContinuation { reply in
+            audio.requestRecordPermission { reply.resume(returning: $0) }
+        }
+        guard !Task.isCancelled, voiceID == id else { return }
+        guard granted, scenePhase == .active, canShareQuestion() else {
+            if !granted { message = text("请在设置中允许使用麦克风。", "Allow microphone access in Settings.") }
+            discardVoice()
+            return
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(id.uuidString + ".m4a")
+        do {
+            try audio.setCategory(.playAndRecord, mode: .spokenAudio, options: [.defaultToSpeaker])
+            try audio.setActive(true)
+            let value = try AVAudioRecorder(url: url, settings: [
+                AVFormatIDKey: Int(kAudioFormatMPEG4AAC), AVSampleRateKey: 16_000,
+                AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 24_000
+            ])
+            guard value.record(forDuration: 120) else { throw AlphaAPIError.invalidResponse }
+            recorder = value
+            try? await Task.sleep(nanoseconds: 120_000_000_000)
+            guard !Task.isCancelled, voiceID == id, recorder === value else { return }
+            value.stop()
+            recordingEnded = true
+            try? audio.setActive(false, options: .notifyOthersOnDeactivation)
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            try? audio.setActive(false, options: .notifyOthersOnDeactivation)
+            message = text("无法开始录音，请重试。", "Could not start recording. Try again.")
+            discardVoice()
+        }
+    }
+
+    private func transcribe(_ value: AVAudioRecorder, id: UUID) async {
+        guard voiceID == id, !Task.isCancelled, recorder === value else { return }
+        value.stop()
+        recorder = nil
+        transcribing = true
+        if !recordingEnded {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        defer {
+            if voiceID == id {
+                voiceID = nil
+                voiceJob = nil
+                transcribing = false
+                recordingEnded = false
+            }
+        }
+        do {
+            let bytes: Data
+            do {
+                defer { try? FileManager.default.removeItem(at: value.url) }
+                bytes = try Data(contentsOf: value.url)
+            }
+            guard !bytes.isEmpty, bytes.count <= 1_000_000, canShareQuestion(), scenePhase == .active else {
+                throw AlphaAPIError.invalidRequest
+            }
+            struct Speech: Encodable {
+                let client_request_id: String
+                let audio_base64: String
+                let locale: String
+                let ai_consent_version: String
+            }
+            struct SpeechResult: Decodable { let draft_text: String }
+            let body = Speech(client_request_id: id.uuidString.lowercased(),
+                              audio_base64: "data:audio/mp4;base64," + bytes.base64EncodedString(),
+                              locale: AlphaFriendCopy(language: language).serverLanguage,
+                              ai_consent_version: AlphaAPI.aiConsentVersion)
+            let result: SpeechResult = try await api.send("/community/v1/transcriptions", token: token, timeout: 45, body: body)
+            guard !Task.isCancelled, voiceID == id, canShareQuestion(), scenePhase == .active else { return }
+            let line = result.draft_text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { throw AlphaAPIError.invalidResponse }
+            draft = [draft, line].filter { !$0.isEmpty }.joined(separator: " ")
+        } catch {
+            guard !Task.isCancelled, voiceID == id else { return }
+            if let failure = error as? AlphaAPIError, case .unauthorized = failure { onUnauthorized() }
+            else { message = text("未能转写，请重试或输入文字。", "Could not transcribe. Try again or type instead.") }
+        }
+    }
+
+    private func discardVoice() {
+        voiceJob?.cancel()
+        voiceJob = nil
+        voiceID = nil
+        transcribing = false
+        if let recorder {
+            recorder.stop()
+            try? FileManager.default.removeItem(at: recorder.url)
+            if !recordingEnded {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
+        recorder = nil
+        recordingEnded = false
     }
 
     private var review: some View {
@@ -236,7 +468,7 @@ struct AlphaCommunityCompose: View {
     }
 
     private func submit() async {
-        guard reviewing, !sending, !polishing, validSelection else { return }
+        guard resultID == nil, reviewing, !sending, !polishing, validSelection else { return }
         if target.isQuestion && !canShareQuestion() {
             message = text("请先在设置中允许使用 Nuri AI，再发送漂流瓶问题。", "Allow Nuri AI in Settings before sending a question.")
             return
@@ -257,6 +489,7 @@ struct AlphaCommunityCompose: View {
                     "/community/v1/questions", token: token, body: QuestionRequest(submission: submission)
                 )
                 sentID = result.question.id
+                recipientCount = result.delivery?.verifiedCount
             case .response(let deliveryID, _, let expectedVersion):
                 guard let uuid = UUID(uuidString: deliveryID) else { throw AlphaAPIError.invalidRequest }
                 let result: ResponseResult = try await api.send(
@@ -265,9 +498,10 @@ struct AlphaCommunityCompose: View {
                 )
                 sentID = result.reply.id
             }
+            guard !Task.isCancelled, pending?.requestID == submission.requestID,
+                  UUID(uuidString: sentID) != nil else { throw AlphaAPIError.invalidResponse }
             pending = nil
-            dismiss()
-            onSent(sentID)
+            resultID = sentID
         } catch AlphaAPIError.unauthorized {
             onUnauthorized()
         } catch let AlphaAPIError.http(status, _) where (400..<500).contains(status) && status != 408 {
@@ -282,7 +516,7 @@ struct AlphaCommunityCompose: View {
     }
 
     private func text(_ chinese: String, _ english: String) -> String {
-        language.lowercased().hasPrefix("zh") ? chinese : english
+        AlphaFriendCopy(language: language)(chinese, english)
     }
 }
 
@@ -369,7 +603,18 @@ private extension AlphaCommunityCompose {
             let id: String
             enum CodingKeys: String, CodingKey { case id = "question_id" }
         }
+        struct Delivery: Decodable {
+            let recipient_count: Int
+            let state: String?
+            var verifiedCount: Int? {
+                guard recipient_count >= 0,
+                      state == nil || state == (recipient_count > 0 ? "delivered" : "no_recipients")
+                else { return nil }
+                return recipient_count
+            }
+        }
         let question: Question
+        let delivery: Delivery?
     }
 
     struct ResponseResult: Decodable {
@@ -409,6 +654,7 @@ struct AlphaCommunityProfileEditor: View {
     private let selected = Color(red: 193 / 255, green: 160 / 255, blue: 221 / 255)
 
     private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var visibleCity: String { city.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var trimmedAbout: String { about.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var nameTooLong: Bool {
         guard trimmedName != profile?.displayName else { return false }
@@ -444,7 +690,7 @@ struct AlphaCommunityProfileEditor: View {
                             .background(coral, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .disabled(saving || loading || conflict || trimmedName.isEmpty || nameTooLong || trimmedAbout.unicodeScalars.count > 300)
+                    .disabled(saving || loading || conflict || trimmedName.isEmpty || nameTooLong || trimmedAbout.unicodeScalars.count > 300 || visibleCity.unicodeScalars.count > 60)
                     .padding(.vertical, 8)
                     .accessibilityIdentifier("alpha0-community-profile-save")
                 }
@@ -484,7 +730,14 @@ struct AlphaCommunityProfileEditor: View {
                         .font(.system(size: 30, weight: .bold)).textContentType(.nickname)
                         .accessibilityLabel(text("社区名字", "Community name"))
                         .accessibilityIdentifier("alpha0-community-profile-name")
-                    if !city.isEmpty { Text(city).font(.subheadline).foregroundStyle(.secondary) }
+                    TextField(text("公开城市（可选）", "Public city (optional)"), text: $city)
+                        .textContentType(.addressCity)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    if visibleCity.unicodeScalars.count > 60 {
+                        Text(text("城市名最多 60 个字符。", "City must be 60 characters or less."))
+                            .font(.caption).foregroundStyle(.red)
+                    }
                     Text(text("社区名字会同步为你的账号昵称。", "Your community name is also your account name."))
                         .font(.footnote).foregroundStyle(.secondary)
                     if nameTooLong {
@@ -582,7 +835,8 @@ struct AlphaCommunityProfileEditor: View {
                 profile = nil
                 name = account.nickname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 about = ""
-                city = String(String.UnicodeScalarView((account.city ?? "").trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.prefix(60)))
+                // A private account city is not consent to publish a community location.
+                city = ""
                 gender = nil
                 intents = Set((initialIntents ?? []).compactMap(Intent.init(rawValue:)))
             }
@@ -599,18 +853,26 @@ struct AlphaCommunityProfileEditor: View {
 
     private func save() async {
         guard loaded, !loading, !saving, !conflict, !trimmedName.isEmpty, !nameTooLong,
-              trimmedAbout.unicodeScalars.count <= 300 else { return }
+              visibleCity.unicodeScalars.count <= 60, trimmedAbout.unicodeScalars.count <= 300 else { return }
         saving = true
         error = nil
         defer { saving = false }
         do {
             let body = ProfilePatch(
                 displayName: profile?.displayName == trimmedName ? nil : trimmedName,
-                about: trimmedAbout, city: profile == nil ? city : nil, gender: gender,
+                about: trimmedAbout, city: profile?.city == visibleCity ? nil : visibleCity, gender: gender,
                 intents: Intent.allCases.filter(intents.contains), expectedVersion: profile?.version
             )
+            try AlphaSession.requireCurrentAccount(token: token)
             let result: ProfileResponse = try await api.send("/community/v1/profiles/me", method: "PATCH", token: token, body: body)
+            try AlphaSession.requireCurrentAccount(token: token)
             guard result.exists, let saved = result.profile, saved.version > 0 else { throw AlphaAPIError.invalidResponse }
+            let check: ProfileResponse = try await api.get("/community/v1/profiles/me", token: token)
+            try AlphaSession.requireCurrentAccount(token: token)
+            guard check.exists, let stored = check.profile, stored.version == saved.version,
+                  stored.displayName == trimmedName, stored.city == visibleCity,
+                  stored.about == body.about, body.gender == nil || stored.gender == body.gender,
+                  Set(stored.intents) == Set(body.intents.map(\.rawValue)) else { throw AlphaAPIError.invalidResponse }
             onSaved()
             dismiss()
         } catch AlphaAPIError.unauthorized {
@@ -669,7 +931,6 @@ private extension AlphaCommunityProfileEditor {
 
     struct Account: Decodable {
         let nickname: String?
-        let city: String?
     }
 
     struct Profile: Decodable {

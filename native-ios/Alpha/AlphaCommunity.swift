@@ -14,6 +14,7 @@ struct AlphaCommunity: View {
     @State private var page: AlphaCommunityPage = .questions
     @State private var mine: AlphaBottlePreview<AlphaBottleQuestion> = .loading
     @State private var received: AlphaBottlePreview<AlphaBottleDelivery> = .loading
+    @State private var showingMine = false
     @State private var composing = false
     @State private var editingProfile = false
     @State private var previewRevision = UUID()
@@ -76,7 +77,8 @@ struct AlphaCommunity: View {
                 token: service.token,
                 language: language,
                 canShareQuestion: canShareQuestion,
-                onUnauthorized: service.onUnauthorized
+                onUnauthorized: service.onUnauthorized,
+                openMyQuestions: { showingMine = true }
             ) { _ in
                 Task { await loadPreviews() }
             }
@@ -138,8 +140,9 @@ struct AlphaCommunity: View {
                 AlphaFriendsButton(t("向家长提问", "Ask parents")) { composing = true }
                     .accessibilityIdentifier("alpha0-community-ask")
                 Rectangle().fill(AlphaBottleStyle.purple.opacity(0.20)).frame(height: 1)
-                NavigationLink {
-                    AlphaMyBottles(chinese: chinese, service: service).navigationBarHidden(false)
+                NavigationLink(isActive: $showingMine) {
+                    AlphaMyBottles(chinese: chinese, service: service) { await loadPreviews() }
+                        .navigationBarHidden(false)
                 } label: {
                     previewRow(title: t("我的问题", "My questions"), body: mineBody, note: mineNote)
                 }
@@ -202,6 +205,7 @@ struct AlphaCommunity: View {
 
     private var mineNote: String? {
         guard case .loaded(let question?) = mine else { return nil }
+        if question.status == "closed" { return t("已关闭", "Closed") }
         let count = question.replyCount
         return count > 0 ? t("\(count) 位家长分享了经验", count == 1 ? "1 parent replied" : "\(count) parents replied") : t("等待回复", "Waiting for replies")
     }
@@ -286,77 +290,339 @@ struct AlphaCommunityHubCard: ViewModifier {
     }
 }
 
+private struct AlphaBottleBatch: Encodable {
+    enum Action: String, Codable { case close, delete }
+    struct Item: Encodable, Equatable {
+        let question_id: String
+        let expected_version: Int?
+    }
+    struct Receipt: Decodable {
+        struct Entry: Decodable {
+            let question_id: String
+            let ok: Bool
+            let status: String?
+            let version: Int?
+        }
+        let action: Action
+        let results: [Entry]
+        let all_succeeded: Bool
+    }
+
+    let action: Action
+    let items: [Item]
+    let confirmed = true
+    let client_request_id = UUID().uuidString.lowercased()
+
+    init?(action: Action, questions: [AlphaBottleQuestion], selection: Set<String>) {
+        let chosen = questions.filter { selection.contains($0.id) }
+        guard (1...50).contains(selection.count), chosen.count == selection.count,
+              Set(chosen.map(\.id)) == selection, chosen.allSatisfy({ $0.permits(action) }) else { return nil }
+        self.action = action
+        items = chosen.map { Item(question_id: $0.id, expected_version: $0.version) }
+    }
+
+    // A 200 can contain both successes and failures. Never apply an unconfirmed result.
+    func acceptedVersions(_ receipt: Receipt) throws -> [String: Int] {
+        guard receipt.action == action, receipt.results.count == items.count,
+              Set(receipt.results.map(\.question_id)) == Set(items.map(\.question_id)),
+              receipt.all_succeeded == receipt.results.allSatisfy(\.ok) else { throw AlphaAPIError.invalidResponse }
+        var accepted: [String: Int] = [:]
+        for row in receipt.results where row.ok {
+            guard row.status == (action == .close ? "closed" : "deleted"),
+                  let version = row.version, version >= 1 else { throw AlphaAPIError.invalidResponse }
+            accepted[row.question_id] = version
+        }
+        return accepted
+    }
+}
+
+@MainActor
 private struct AlphaMyBottles: View {
     let chinese: Bool
     let service: AlphaBottleService
+    let onChange: () async -> Void
     @State private var search = ""
-    @State private var filter = ""
+    @State private var questions: [AlphaBottleQuestion] = []
+    @State private var cursor: String?
+    @State private var loading = true
+    @State private var revision = UUID()
+    @State private var loadError: String?
+    @State private var failedCursor: String?
     @FocusState private var searching: Bool
-
-    private var searchTerm: String {
+    @State private var selecting = false
+    @State private var selected: Set<String> = []
+    @State private var asking: AlphaBottleBatch?
+    @State private var unconfirmed: AlphaBottleBatch?
+    @State private var saving = false
+    @State private var notice: String?
+    private var copy: AlphaFriendCopy { .init(language: service.language) }
+    private var term: String {
         String(search.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.prefix(100))
     }
 
-    private var emptyMessage: String {
-        if filter.isEmpty { return chinese ? "还没有漂流瓶" : "No bottles yet" }
-        return chinese ? "没有找到匹配的问题" : "No matching questions"
+    var body: some View {
+        ZStack {
+            VStack(spacing: 0) {
+                searchBar
+                if !selecting, !questions.isEmpty {
+                    Text(copy("\(questions.count) 个漂流瓶", "\(questions.count) \(questions.count == 1 ? "bottle" : "bottles")")
+                         + (cursor == nil ? "" : "+"))
+                        .font(.footnote).foregroundStyle(AlphaBottleStyle.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 24).padding(.top, 12)
+                }
+                if let notice {
+                    Text(notice).font(.footnote).foregroundStyle(AlphaBottleStyle.purple)
+                        .multilineTextAlignment(.center).padding(10)
+                        .accessibilityIdentifier("alpha-bottle-transition-result")
+                }
+                list
+                if selecting { footer }
+            }
+            .disabled(saving || asking != nil)
+            .accessibilityHidden(asking != nil)
+            if let asking { confirmation(asking) }
+        }
+        .background { AlphaBottleBackdrop() }
+        .navigationTitle(copy("我的问题", "My questions"))
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(asking != nil || saving)
+        .task(id: term) {
+            let current = term
+            questions = []
+            cursor = nil
+            unconfirmed = nil
+            selected = []
+            selecting = false
+            asking = nil
+            notice = nil
+            loadError = nil
+            loading = true
+            revision = UUID()
+            if !current.isEmpty { try? await Task.sleep(nanoseconds: 300_000_000) }
+            guard !Task.isCancelled, term == current else { return }
+            await load()
+        }
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
+    private var searchBar: some View {
+        HStack(spacing: 12) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(AlphaBottleStyle.secondary)
-                    .accessibilityHidden(true)
-                TextField(chinese ? "搜索" : "Search", text: $search)
-                    .focused($searching)
-                    .submitLabel(.search)
-                    .onSubmit {
-                        filter = searchTerm
-                        searching = false
-                    }
-                    .textFieldStyle(.plain)
-                    .frame(minHeight: 44)
+                    .foregroundStyle(AlphaBottleStyle.secondary).accessibilityHidden(true)
+                TextField(copy("搜索", "Search"), text: $search)
+                    .focused($searching).submitLabel(.search)
+                    .onSubmit { searching = false }
+                    .textFieldStyle(.plain).frame(minHeight: 44)
                     .accessibilityIdentifier("alpha0-community-question-search")
                 if !search.isEmpty {
-                    Button {
-                        search = ""
-                        filter = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(AlphaBottleStyle.secondary)
+                    Button { search = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(AlphaBottleStyle.secondary)
                             .frame(width: 44, height: 44).contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(chinese ? "清除搜索" : "Clear search")
+                    .buttonStyle(.plain).accessibilityLabel(copy("清除搜索", "Clear search"))
                     .accessibilityIdentifier("alpha0-community-question-search-clear")
                 }
             }
-            .padding(.leading, 16)
-            .padding(.trailing, 4)
+            .padding(.leading, 16).padding(.trailing, 4)
             .background(.white.opacity(0.8), in: Capsule())
-            .padding(.horizontal, 14)
-            .padding(.top, 12)
-            AlphaBottleList(chinese: chinese, service: service, route: "/me/questions", query: ["q": filter],
-                            empty: emptyMessage) { (_: AlphaBottlePage<AlphaBottleQuestion>?) in
-                EmptyView()
-            } row: { question, _ in
-                NavigationLink {
-                    AlphaBottleReplies(question: question, chinese: chinese, service: service)
-                } label: {
-                    AlphaBottleQuestionCard(question: question, chinese: chinese)
+            Button {
+                searching = false
+                selected = []
+                notice = nil
+                selecting.toggle()
+            } label: {
+                if selecting {
+                    Image(systemName: "xmark").frame(width: 44, height: 44)
+                        .background(.white.opacity(0.8), in: Circle())
+                        .accessibilityLabel(copy("退出选择", "Exit selection"))
+                } else {
+                    Text(copy("选择", "Select")).font(.subheadline)
+                        .padding(.horizontal, 12).frame(minHeight: 28)
+                        .background(.white.opacity(0.8), in: Capsule()).frame(minHeight: 44)
                 }
-                .buttonStyle(.plain)
+            }
+            .buttonStyle(.plain).foregroundStyle(AlphaBottleStyle.secondary)
+            .disabled(!selecting && questions.isEmpty)
+            .accessibilityIdentifier(selecting ? "final-exit-selection" : "final-select-questions")
+        }
+        .padding(.horizontal, 12).padding(.top, 12)
+    }
+
+    private var list: some View {
+        ScrollView(showsIndicators: false) {
+            LazyVStack(spacing: 16) {
+                ForEach(questions) { question in
+                    if selecting {
+                        Button { toggle(question.id) } label: {
+                            card(question)
+                                .overlay(alignment: .topTrailing) {
+                                    Image(systemName: selected.contains(question.id) ? "checkmark.square.fill" : "square")
+                                        .font(.system(size: 20)).foregroundStyle(AlphaBottleStyle.purple)
+                                        .padding(12).accessibilityHidden(true)
+                                }
+                        }
+                        .accessibilityAddTraits(selected.contains(question.id) ? .isSelected : [])
+                        .disabled(!question.permits(.delete) && !question.permits(.close))
+                    } else {
+                        NavigationLink { AlphaBottleReplies(question: question, chinese: chinese, service: service) }
+                            label: { card(question) }
+                    }
+                }
+                if loading { ProgressView().padding(18) }
+                else if let loadError {
+                    Text(loadError).font(.footnote)
+                    Button(copy("点此重试", "Retry")) { Task { await load(after: failedCursor) } }.frame(minHeight: 44)
+                } else if let cursor {
+                    Button(copy("查看更多", "Load more")) { Task { await load(after: cursor) } }.frame(minHeight: 44)
+                } else if questions.isEmpty {
+                    Text(term.isEmpty ? copy("还没有发出漂流瓶", "No bottles sent yet") : copy("没有匹配的问题", "No matching questions"))
+                        .font(.subheadline).foregroundStyle(AlphaBottleStyle.secondary).padding(20)
+                }
+            }
+            .buttonStyle(.plain).padding(.horizontal, 12).padding(.vertical, 24)
+        }
+        .accessibilityIdentifier("final-my-questions-scroll")
+        .refreshable { await load() }
+    }
+
+    private func card(_ question: AlphaBottleQuestion) -> some View {
+        AlphaBottleQuestionCard(question: question, chinese: chinese, language: service.language, selecting: selecting)
+            .opacity(question.status == "closed" ? 0.74 : 1)
+    }
+
+    private func toggle(_ id: String) {
+        notice = nil
+        if selected.remove(id) == nil {
+            if selected.count < 50 { selected.insert(id) }
+            else { notice = copy("一次最多选择 50 个漂流瓶。", "Select up to 50 bottles at a time.") }
+        }
+    }
+
+    private func batch(_ action: AlphaBottleBatch.Action) -> AlphaBottleBatch? {
+        guard let fresh = AlphaBottleBatch(action: action, questions: questions, selection: selected) else { return nil }
+        if let unconfirmed, unconfirmed.action == action, unconfirmed.items == fresh.items { return unconfirmed }
+        return fresh
+    }
+
+    private var footer: some View {
+        VStack(spacing: 8) {
+            if saving { ProgressView() }
+            Text(copy("已选择 \(selected.count) 个漂流瓶", "\(selected.count) selected")).font(.footnote)
+                .foregroundStyle(AlphaBottleStyle.secondary)
+            HStack {
+                AlphaFriendsButton(copy("关闭漂流瓶", "Close bottles"), secondary: true) {
+                    searching = false
+                    asking = batch(.close)
+                }
+                .disabled(loading || batch(.close) == nil)
+                .accessibilityIdentifier("final-question-close")
+                AlphaFriendsButton(copy("删除漂流瓶", "Delete bottles")) {
+                    searching = false
+                    asking = batch(.delete)
+                }
+                .disabled(loading || batch(.delete) == nil)
+                .accessibilityIdentifier("final-question-delete")
             }
         }
-        .background { AlphaBottleBackdrop() }
-        .navigationTitle(chinese ? "我的问题" : "My questions")
-        .navigationBarTitleDisplayMode(.inline)
-        .task(id: searchTerm) { [term = searchTerm] in
-            guard term != filter else { return }
-            if !term.isEmpty { try? await Task.sleep(nanoseconds: 300_000_000) }
+        .padding(.horizontal, 24).padding(.vertical, 8)
+        .accessibilityIdentifier("final-question-selection-footer")
+    }
+
+    private func confirmation(_ batch: AlphaBottleBatch) -> some View {
+        let closing = batch.action == .close
+        let count = batch.items.count
+        return ZStack {
+            Color.white.opacity(0.5).background(.ultraThinMaterial).ignoresSafeArea()
+            VStack(spacing: 16) {
+                Text(closing ? copy("确定关闭这 \(count) 个漂流瓶？", "Close \(count) selected?")
+                             : copy("确定删除这 \(count) 个漂流瓶？", "Delete \(count) selected?"))
+                    .font(.system(size: 20, weight: .medium))
+                Text(closing ? copy("关闭后不能再收到新的回复。", "Closed bottles receive no new replies.")
+                             : copy("删除后，你和收到问题的家长都看不到它。", "Deleted bottles disappear for you and the parents who received them."))
+                    .font(.subheadline)
+                HStack {
+                    AlphaFriendsButton(copy("取消", "Cancel"), secondary: true) { asking = nil }
+                    AlphaFriendsButton(closing ? copy("确定关闭", "Close") : copy("确定删除", "Delete")) {
+                        guard !saving, asking?.client_request_id == batch.client_request_id else { return }
+                        asking = nil
+                        saving = true
+                        Task { await submit(batch) }
+                    }
+                    .accessibilityIdentifier("final-confirm-questions")
+                }
+            }
+            .padding(24).frame(maxWidth: 354)
+            .background(.white.opacity(0.94), in: RoundedRectangle(cornerRadius: 28))
+            .shadow(color: .black.opacity(0.14), radius: 8, y: 4)
+            .padding(.horizontal, 12)
+        }
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) { asking = nil }
+    }
+
+    private func load(after cursor: String? = nil) async {
+        guard !saving, asking == nil, cursor == nil || !loading else { return }
+        let request = UUID()
+        revision = request
+        let scope = term
+        loading = true
+        loadError = nil
+        defer { if request == revision { loading = false } }
+        do {
+            let page: AlphaBottlePage<AlphaBottleQuestion> = try await service.page(
+                "/me/questions", query: ["q": scope, "status": "all"], cursor: cursor
+            )
+            guard !Task.isCancelled, revision == request, term == scope else { return }
+            var rows = cursor == nil ? [] : questions
+            var seen = Set(rows.map(\.id))
+            for row in page.items where row.isMine && seen.insert(row.id).inserted { rows.append(row) }
+            questions = rows.sorted { a, b in
+                if (a.status == "open") != (b.status == "open") { return a.status == "open" }
+                return (a.createdAt ?? "") > (b.createdAt ?? "")
+            }
+            selected.formIntersection(seen)
+            self.cursor = page.nextCursor
+        } catch {
+            guard !Task.isCancelled, revision == request, term == scope else { return }
+            failedCursor = cursor
+            loadError = service.message(for: error)
+        }
+    }
+
+    private func submit(_ batch: AlphaBottleBatch) async {
+        defer { saving = false }
+        do {
+            let versions = try await service.transition(batch)
             guard !Task.isCancelled else { return }
-            filter = term
+            unconfirmed = nil
+            selected.subtract(versions.keys)
+            if batch.action == .delete {
+                questions.removeAll { versions[$0.id] != nil }
+            } else {
+                for index in questions.indices {
+                    if let version = versions[questions[index].id] {
+                        questions[index].status = "closed"
+                        questions[index].version = version
+                        questions[index].allowedActions?.removeAll { $0 != "delete" }
+                    }
+                }
+                questions.sort { $0.status == "open" && $1.status != "open" }
+            }
+            selecting = !selected.isEmpty
+            notice = selecting
+                ? copy("有 \(selected.count) 个漂流瓶未处理，已保留选择。请刷新后重试。",
+                       "\(selected.count) could not be updated and remain selected. Refresh and retry.")
+                : (batch.action == .close ? copy("已关闭", "Closed") : copy("已删除", "Deleted"))
+            if !versions.isEmpty { await onChange() }
+        } catch {
+            guard !Task.isCancelled else { return }
+            unconfirmed = batch
+            if let failure = error as? AlphaAPIError, case .unauthorized = failure {
+                service.onUnauthorized()
+            } else {
+                notice = copy("暂时无法确认结果，请下拉刷新后再试。", "Couldn’t confirm the result. Pull down to refresh before retrying.")
+            }
         }
     }
 }
@@ -378,7 +644,6 @@ private struct AlphaReceivedBottles: View {
     let service: AlphaBottleService
     let onAnswered: () async -> Void
     @State private var tab = Tab.waiting
-    @State private var respondingTo: AlphaBottleDelivery?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -391,38 +656,23 @@ private struct AlphaReceivedBottles: View {
                             empty: chinese ? "这里还没有问题" : "No questions here yet") { (_: AlphaBottlePage<AlphaBottleDelivery>?) in
                 EmptyView()
             } row: { delivery, _ in
-                VStack(spacing: 6) {
-                    NavigationLink {
-                        AlphaBottleReplies(question: delivery.question, chinese: chinese, service: service)
-                    } label: {
-                        AlphaBottleQuestionCard(question: delivery.question, chinese: chinese)
-                    }
-                    .buttonStyle(.plain)
-                    if tab == .waiting, delivery.isWaiting {
-                        Button(chinese ? "回复这个问题" : "Answer this question") {
-                            respondingTo = delivery
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .accessibilityIdentifier("alpha0-community-answer-\(delivery.id)")
-                    }
+                NavigationLink {
+                    AlphaBottleReplies(question: delivery.question, chinese: chinese, service: service,
+                                       delivery: tab == .waiting ? delivery.receipt : nil,
+                                       onAnswered: {
+                                           tab = .replied
+                                           await onAnswered()
+                                       })
+                } label: {
+                    AlphaBottleQuestionCard(question: delivery.question, chinese: chinese, language: language)
                 }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("alpha0-community-answer-\(delivery.id)")
             }
         }
         .background { AlphaBottleBackdrop() }
         .navigationTitle(chinese ? "收到问题" : "Received questions")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(item: $respondingTo) { delivery in
-            AlphaCommunityCompose(
-                target: .response(deliveryID: delivery.id, question: delivery.question.body, expectedVersion: delivery.version),
-                token: service.token,
-                language: language,
-                canShareQuestion: { false },
-                onUnauthorized: service.onUnauthorized
-            ) { _ in
-                tab = .replied
-                Task { await onAnswered() }
-            }
-        }
     }
 }
 
@@ -430,16 +680,57 @@ private struct AlphaBottleReplies: View {
     let question: AlphaBottleQuestion
     let chinese: Bool
     let service: AlphaBottleService
+    var delivery: AlphaBottleReceipt?
+    var onAnswered: (() async -> Void)?
     var focusReplyID: String?
     var onTargetAppear: (() async -> Void)?
+    @State private var answered = false
+    @State private var composing = false
+
+    private var receipt: AlphaBottleReceipt? { delivery ?? question.delivery }
+    private var awaitingAnswer: Bool { !answered && receipt?.allowsAnswer(to: question) == true }
+
+    @ViewBuilder
+    private func questionHeader(_ current: AlphaBottleQuestion) -> some View {
+        let copy = AlphaFriendCopy(language: service.language)
+        AlphaBottleQuestionCard(question: current, chinese: chinese, language: service.language,
+                                expanded: true, reportService: service)
+        if awaitingAnswer, current.id == question.id, let receipt, receipt.allowsAnswer(to: current) {
+            HStack(spacing: 12) {
+                Image("AlphaChatAvatar").resizable().scaledToFill()
+                    .frame(width: 40, height: 40).clipShape(Circle()).accessibilityHidden(true)
+                Button { composing = true } label: {
+                    Text(copy("你有想法吗？", "Would you like to share?"))
+                        .font(.system(size: 16, weight: .medium)).foregroundStyle(.white)
+                        .padding(.horizontal, 24).frame(minHeight: 44)
+                        .background(Color(red: 193/255, green: 160/255, blue: 221/255), in: Capsule())
+                        .shadow(color: AlphaBottleStyle.purple.opacity(0.18), radius: 8, y: 1)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("final-share-experience")
+                Spacer(minLength: 0)
+            }
+            .sheet(isPresented: $composing) {
+                AlphaCommunityCompose(
+                    target: .response(deliveryID: receipt.id, question: current.body, expectedVersion: receipt.version),
+                    token: service.token, language: service.language, canShareQuestion: service.aiAllowed,
+                    onUnauthorized: service.onUnauthorized
+                ) { _ in
+                    composing = false
+                    answered = true
+                    Task { await onAnswered?() }
+                }
+            }
+        }
+    }
 
     var body: some View {
         AlphaBottleList(chinese: chinese, service: service, route: "/questions/\(question.id)/replies", query: [:],
-                        empty: chinese ? "还没有家长回复" : "No replies yet",
+                        empty: awaitingAnswer ? "" : (chinese ? "还没有家长回复" : "No replies yet"),
                         focusID: focusReplyID, onTargetAppear: onTargetAppear,
                         replyTarget: { $0.postTarget(forQuestion: question.id) },
                         translation: .init(questionID: question.id, original: { $0.body })) { (page: AlphaBottlePage<AlphaBottleReply>?) in
-            AlphaBottleQuestionCard(question: page?.question ?? question, chinese: chinese, expanded: true)
+            questionHeader(page?.question ?? question)
             if let thread = page?.allThread, thread.commentCount > 0 {
                 NavigationLink {
                     AlphaBottleComments(questionID: question.id, threadID: thread.id, chinese: chinese, service: service)
@@ -453,9 +744,14 @@ private struct AlphaBottleReplies: View {
             }
         } row: { reply, translation in
             VStack(alignment: .leading, spacing: 12) {
-                AlphaBottleAuthorLine(parent: reply.author, anonymized: reply.anonymous,
-                                      myLabel: reply.isMine ? (chinese ? "我的回复" : "My reply") : nil,
-                                      chinese: chinese, origin: service.origin)
+                HStack {
+                    AlphaBottleAuthorLine(parent: reply.author, anonymized: reply.anonymous,
+                                          myLabel: reply.isMine ? (chinese ? "我的回复" : "My reply") : nil,
+                                          chinese: chinese, origin: service.origin)
+                    Spacer(minLength: 4)
+                    AlphaBottleReportButton(service: service, kind: "reply", id: reply.id, mine: reply.isMine,
+                                            mayBlock: !reply.anonymous && reply.author?.anonymous == false)
+                }
                 AlphaBottleReplyText(original: reply.body, translation: translation)
                 if UUID(uuidString: reply.threadID) != nil && (reply.commentCount > 0 || reply.canComment) {
                     NavigationLink {
@@ -475,7 +771,9 @@ private struct AlphaBottleReplies: View {
             .padding(16)
             .modifier(AlphaBottleCard())
         }
-        .navigationTitle(chinese ? "漂流瓶回复" : "Bottle replies")
+        .id(answered)
+        .navigationTitle(awaitingAnswer ? AlphaFriendCopy(language: service.language)("收到问题", "Received question")
+                         : AlphaFriendCopy(language: service.language)("漂流瓶回复", "Bottle replies"))
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -498,9 +796,14 @@ private struct AlphaBottleComments: View {
             EmptyView()
         } row: { comment, translation in
             VStack(alignment: .leading, spacing: 10) {
-                AlphaBottleAuthorLine(parent: comment.author, anonymized: comment.author?.anonymous == true,
-                                      myLabel: comment.isMine ? (chinese ? "你的回复" : "Your reply") : nil,
-                                      chinese: chinese, origin: service.origin)
+                HStack {
+                    AlphaBottleAuthorLine(parent: comment.author, anonymized: comment.author?.anonymous == true,
+                                          myLabel: comment.isMine ? (chinese ? "你的回复" : "Your reply") : nil,
+                                          chinese: chinese, origin: service.origin)
+                    Spacer(minLength: 4)
+                    AlphaBottleReportButton(service: service, kind: "comment", id: comment.id, mine: comment.isMine,
+                                            mayBlock: comment.author?.anonymous == false)
+                }
                 AlphaBottleReplyText(original: comment.body, translation: translation)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -650,7 +953,7 @@ private struct AlphaBottleList<Item: Decodable & Identifiable, Header: View, Row
             }
             if !oldestFirst { pagination }
             if loading { ProgressView().padding(18) }
-            if latestPage != nil && items.isEmpty && cursor == nil && error == nil {
+            if !empty.isEmpty && latestPage != nil && items.isEmpty && cursor == nil && error == nil {
                 Text(empty).font(.subheadline).foregroundStyle(AlphaBottleStyle.secondary).padding(20)
             }
             if let error {
@@ -834,20 +1137,68 @@ private struct AlphaBottleList<Item: Decodable & Identifiable, Header: View, Row
     }
 }
 
+private struct AlphaBottleReportButton: View {
+    let service: AlphaBottleService
+    let kind: String
+    let id: String
+    let mine: Bool
+    let mayBlock: Bool
+    @State private var showing = false
+    @State private var submitted = false
+
+    var body: some View {
+        if !mine, UUID(uuidString: id) != nil {
+            let copy = AlphaFriendCopy(language: service.language)
+            Button { showing = true } label: {
+                Text(submitted ? copy("已举报", "Reported") : copy("举报", "Report"))
+                    .font(.footnote).foregroundStyle(AlphaBottleStyle.purple)
+                    .frame(minWidth: 44, minHeight: 44)
+            }
+            .disabled(submitted)
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("final-report-\(kind)-\(id)")
+            .sheet(isPresented: $showing) {
+                AlphaFriendReport(service: AlphaFriendsService(token: service.token, onUnauthorized: service.onUnauthorized),
+                                  copy: copy, kind: kind, id: id, mayBlock: mayBlock) {
+                    submitted = true
+                }
+            }
+        }
+    }
+}
+
 private struct AlphaBottleQuestionCard: View {
     let question: AlphaBottleQuestion
     let chinese: Bool
+    var language: String? = nil
     var expanded = false
+    var reportService: AlphaBottleService?
+    var selecting = false
+    private var copy: AlphaFriendCopy { .init(language: language ?? (chinese ? "zh-CN" : "en")) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(question.isMine ? (chinese ? "我的问题" : "My question") : question.parentName(chinese: chinese))
+                if !question.isMine, !question.anonymous, question.author?.isVirtualParent == true {
+                    Text(question.parentName(chinese: chinese) + copy(" · AI 家长", " · AI parent"))
+                } else {
+                    Text(question.isMine ? (question.anonymous ? copy("匿名提问", "Asked anonymously") : copy("我的问题", "My question"))
+                         : question.parentName(chinese: chinese))
+                }
                 Spacer(minLength: 6)
                 if let date = question.createdDate { Text(date, style: .date) }
+                if let reportService {
+                    AlphaBottleReportButton(service: reportService, kind: "question", id: question.id,
+                                            mine: question.isMine, mayBlock: !question.anonymous && question.author?.anonymous == false)
+                }
             }
+            .padding(.trailing, selecting ? 24 : 0)
             .font(.footnote)
             .foregroundStyle(AlphaBottleStyle.secondary)
+            if !question.isMine, let age = question.ageLabel(copy) {
+                Text(age).font(.footnote).foregroundStyle(AlphaBottleStyle.secondary)
+                    .accessibilityIdentifier("alpha-community-authorized-age")
+            }
             Group {
                 if expanded {
                     Text(question.body).textSelection(.enabled)
@@ -859,7 +1210,11 @@ private struct AlphaBottleQuestionCard: View {
                 .padding(expanded ? 14 : 0)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(expanded ? Color.white.opacity(0.45) : Color.clear, in: RoundedRectangle(cornerRadius: 18))
-            if !expanded {
+            if question.status == "closed" {
+                Text(expanded ? copy("此问题已关闭，不能继续回复。", "This question is closed. Replies are disabled.")
+                              : copy("已关闭", "Closed"))
+                    .font(.footnote).foregroundStyle(AlphaBottleStyle.secondary)
+            } else if !expanded {
                 Label {
                     Text(chinese ? "\(question.replyCount) 条回复" : "\(question.replyCount) \(question.replyCount == 1 ? "reply" : "replies")")
                 } icon: { AlphaBottleIcon() }
@@ -994,15 +1349,23 @@ private struct AlphaBottleParent: Decodable {
 private struct AlphaBottleQuestion: Decodable, Identifiable {
     let id: String
     let body: String
-    let status: String?
+    var status: String?
+    var version: Int?
+    var allowedActions: [String]?
     let replyCount: Int
     let author: AlphaBottleParent?
     let isMine: Bool
     let anonymous: Bool
     let createdAt: String?
+    let showChildAge: Bool?
+    let childAgeMonths: Int?
+    let delivery: AlphaBottleReceipt?
 
     enum CodingKeys: String, CodingKey {
-        case body, author, anonymous, status
+        case body, author, anonymous, status, delivery, version
+        case allowedActions = "allowed_actions"
+        case showChildAge = "show_child_age"
+        case childAgeMonths = "child_age_months"
         case id = "question_id"
         case replyCount = "reply_count"
         case isMine = "is_mine"
@@ -1018,8 +1381,39 @@ private struct AlphaBottleQuestion: Decodable, Identifiable {
         return formatter.date(from: createdAt)
     }
 
+    func permits(_ action: AlphaBottleBatch.Action) -> Bool {
+        guard isMine, UUID(uuidString: id) != nil, status == "open" || status == "closed",
+              allowedActions?.contains(action.rawValue) != false else { return false }
+        return action == .delete || status == "open"
+    }
+
+    func ageLabel(_ copy: AlphaFriendCopy) -> String? {
+        // Only the disclosure on this question authorizes displaying its age.
+        guard showChildAge == true, let months = childAgeMonths, months >= 0 else { return nil }
+        let years = months / 12, rest = months % 12
+        let cn = (years > 0 ? "\(years)岁" : "") + (rest > 0 || years == 0 ? "\(rest)个月" : "")
+        let en = years == 0 ? "\(rest) mo" : "\(years) \(years == 1 ? "yr" : "yrs")" + (rest > 0 ? " \(rest) mo" : "")
+        return copy("孩子年龄：\(cn)", "Child’s age: \(en)")
+    }
+
     func parentName(chinese: Bool) -> String {
         (anonymous ? nil : author?.displayName) ?? (chinese ? "匿名家长" : "Anonymous parent")
+    }
+}
+
+private struct AlphaBottleReceipt: Decodable {
+    let id: String
+    let state: String?
+    let version: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id = "delivery_id"
+        case state, version
+    }
+
+    func allowsAnswer(to question: AlphaBottleQuestion) -> Bool {
+        state == "waiting" && !question.isMine && question.status == "open" &&
+        UUID(uuidString: id) != nil && UUID(uuidString: question.id) != nil
     }
 }
 
@@ -1029,7 +1423,7 @@ private struct AlphaBottleDelivery: Decodable, Identifiable {
     let state: String?
     let version: Int?
 
-    var isWaiting: Bool { (state == nil || state == "waiting") && UUID(uuidString: id) != nil }
+    var receipt: AlphaBottleReceipt { .init(id: id, state: state, version: version) }
 
     enum CodingKeys: String, CodingKey {
         case question, state, version
@@ -1267,6 +1661,13 @@ private struct AlphaBottleService {
             if !Task.isCancelled { _ = message(for: error) }
             return .failed
         }
+    }
+
+    func transition(_ batch: AlphaBottleBatch) async throws -> [String: Int] {
+        let receipt: AlphaBottleBatch.Receipt = try await api.send(
+            "/community/v1/questions/batch-transitions", token: token, body: batch
+        )
+        return try batch.acceptedVersions(receipt)
     }
 
     func postComment(_ request: AlphaBottleCommentRequest, to target: AlphaBottlePostTarget) async throws -> String {

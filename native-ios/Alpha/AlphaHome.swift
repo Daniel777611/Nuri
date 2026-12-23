@@ -676,7 +676,7 @@ private struct AlphaWorkspace: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             mainChat.reset()
         }
-        .sheet(isPresented: $showSettings) {
+        .fullScreenCover(isPresented: $showSettings) {
             AlphaSettings(
                 user: user, token: token, aiAllowed: aiAllowed, onConsentChanged: setPermission,
                 onUserUpdated: { session.updateIdentity($0, expectedToken: token) },
@@ -684,7 +684,7 @@ private struct AlphaWorkspace: View {
                     try await session.signOut()
                     mainChat.clearDraft()
                 }, exitSettings: { showSettings = false }
-            )
+            ).id(user.id)
         }
         .alphaPushRouting(userID: user.id, token: token, aiAllowed: aiAllowed, chinese: chinese,
                           languageCode: languageCode, showingSettings: showSettings, onUnauthorized: expireSession)
@@ -728,11 +728,11 @@ private struct AlphaWorkspace: View {
         GeometryReader { geometry in
             VStack(spacing: 0) {
                 homeHeader
-                recommendations(width: geometry.size.width)
-                Spacer(minLength: 4)
                 homeChatCard
                     .padding(.horizontal, 24)
-                    .padding(.bottom, 9)
+                    .padding(.top, 15)
+                Spacer(minLength: 4)
+                recommendations(width: geometry.size.width)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -757,25 +757,8 @@ private struct AlphaWorkspace: View {
 
     private var profileButton: some View {
             Button { showSettings = true } label: {
-                AsyncImage(url: user.profilePhotoURL) { phase in
-                    if let photo = phase.image {
-                        photo.resizable().scaledToFill()
-                    } else {
-                        ZStack {
-                            Circle().fill(profilePurple)
-                            if let initial = name.first {
-                                Text(String(initial).uppercased())
-                                    .font(.system(size: 18, weight: .medium))
-                                    .foregroundStyle(.white)
-                            } else {
-                                Image(systemName: "person").foregroundStyle(.white)
-                            }
-                        }
-                    }
-                }
-                .frame(width: 32, height: 32)
-                .clipShape(Circle())
-                .frame(width: 44, height: 44)
+                AlphaProfilePortrait(user: user, name: name, size: 32)
+                    .frame(width: 44, height: 44)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(copy("打开设置", "開啟設定", "Open settings"))

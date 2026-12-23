@@ -792,7 +792,6 @@ private struct AlphaFriendDiscovery: View {
     @State private var error: String?
     @State private var loading = false
     @State private var saving = false
-    @State private var editing = false
     @State private var revision = UUID()
 
     private var filters: String { "\(role):\(distance)" }
@@ -807,28 +806,20 @@ private struct AlphaFriendDiscovery: View {
 
     var body: some View {
         Group {
-            if step == .suggestions {
-                suggestionsPage
+            if step == .profile, let owner = availableAccountID {
+                AlphaOwnCommunityProfile(token: service.token, language: copy.serverLanguage,
+                                         owner: owner, onUnauthorized: service.onUnauthorized,
+                                         initialIntents: initialIntents, onContinue: {
+                    initialIntents = nil
+                    showSuggestions()
+                }).id(owner)
+            } else if step == .suggestions {
+                suggestionsPage.modifier(AlphaFriendPageStyle(name: title))
             } else {
                 VStack(spacing: 16) {
                     ScrollView(showsIndicators: false) {
                         VStack(spacing: 16) {
                             if step == .intent { intentOptions }
-                            if step == .profile {
-                                if let parent = profile?.profile {
-                                    HStack {
-                                        Text(copy("我的档案", "My profile")).font(.system(size: 12, weight: .medium))
-                                            .foregroundStyle(AlphaFriendStyle.secondary)
-                                        Spacer()
-                                        Button(copy("编辑", "Edit")) { editing = true }
-                                            .font(.system(size: 12, weight: .medium))
-                                    }
-                                    AlphaFriendProfileCard(parent: parent, copy: copy, own: true)
-                                } else {
-                                    Button(copy("完善我的档案", "Complete my profile")) { editing = true }
-                                        .font(.system(size: 16))
-                                }
-                            }
                             AlphaFriendFeedback(loading: loading, error: error, retry: {
                                 Task { step == .intent ? await finishIntent(skip: false) : await loadProfile() }
                             }, copy: copy)
@@ -836,31 +827,20 @@ private struct AlphaFriendDiscovery: View {
                         .padding(.horizontal, 24).padding(.vertical, 32)
                     }
                     .modifier(AlphaCommunityHubCard())
-                    if step == .intent || step == .profile {
+                    if step == .intent {
                         AlphaFriendsButton(copy("下一步", "Next")) {
-                            if step == .intent {
-                                Task { await finishIntent(skip: false) }
-                            } else if profile?.exists == true {
-                                showSuggestions()
-                            } else { editing = true }
+                            Task { await finishIntent(skip: false) }
                         }
                         .disabled(loading || saving)
-                        .accessibilityIdentifier(step == .intent ? "alpha0-community-intent-next" : "alpha0-community-profile-next")
+                        .accessibilityIdentifier("alpha0-community-intent-next")
                     }
                 }
                 .padding(.horizontal, 12).padding(.top, 16).padding(.bottom, 26)
+                .modifier(AlphaFriendPageStyle(name: title))
             }
         }
-        .modifier(AlphaFriendPageStyle(name: title))
         .task {
             if step == .loading { await loadProfile() }
-        }
-        .sheet(isPresented: $editing) {
-            AlphaCommunityProfileEditor(token: service.token, language: copy.serverLanguage, onUnauthorized: service.onUnauthorized,
-                                        initialIntents: initialIntents) {
-                initialIntents = nil
-                Task { await loadProfile(advance: false) }
-            }
         }
     }
 
@@ -993,7 +973,7 @@ private struct AlphaFriendDiscovery: View {
         .contentShape(Rectangle())
     }
 
-    private func loadProfile(advance: Bool = true) async {
+    private func loadProfile() async {
         guard !loading else { return }
         loading = true
         error = nil
@@ -1011,11 +991,10 @@ private struct AlphaFriendDiscovery: View {
             availableAccountID = resolvedID
             profile = value
             selection = Set((value.profile?.intents ?? []).compactMap(AlphaFriendIntent.init(rawValue:)))
-            guard advance else { return }
             let alreadyChose = !selection.isEmpty || UserDefaults.standard.bool(forKey: intentKey(resolvedID))
             if !alreadyChose { step = .intent }
             else if value.exists { showSuggestions() }
-            else { step = .profile; editing = true }
+            else { step = .profile }
         } catch AlphaAPIError.unauthorized {
             if !Task.isCancelled { service.onUnauthorized() }
         } catch {
@@ -1047,7 +1026,6 @@ private struct AlphaFriendDiscovery: View {
             }
             UserDefaults.standard.set(true, forKey: intentKey(id))
             step = .profile
-            if !profile.exists { editing = true }
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
         }
@@ -1507,7 +1485,7 @@ private struct AlphaFriendParentPage: View {
 }
 
 @MainActor
-private struct AlphaFriendReport: View {
+struct AlphaFriendReport: View {
     let service: AlphaFriendsService
     let copy: AlphaFriendCopy
     let kind: String
@@ -2689,6 +2667,395 @@ struct AlphaFriendNotificationDestination: View {
             }
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
+        }
+    }
+}
+
+// Figma 188:63013 / 188:63068. Private account context is read only on
+// the owner's screen. Do not add these fields to AlphaFriendParent or writes.
+@MainActor
+struct AlphaOwnCommunityProfile: View {
+    let token: String
+    let language: String
+    let owner: String
+    let onUnauthorized: () -> Void
+    var initialIntents: [String]? = nil
+    var onContinue: (() -> Void)? = nil
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var account: Account?
+    @State private var childrenLabel: String?
+    @State private var profile: AlphaFriendParent?
+    @State private var about = ""
+    @State private var intents = Set<AlphaFriendIntent>()
+    @State private var loading = true
+    @State private var saving = false
+    @State private var editing = false
+    @State private var detailPresented = false
+    @State private var error: String?
+    @State private var needsReload = false
+    @State private var generation = UUID()
+    @FocusState private var typing: Bool
+
+    private var copy: AlphaFriendCopy { AlphaFriendCopy(language: language) }
+    private let api = AlphaAPI()
+    private let route = "/community/v1/profiles/me"
+    private let order: [AlphaFriendIntent] = [.talk, .nearby, .casual, .ideas, .similar, .outings]
+
+    private struct Account: Decodable {
+        let user: AlphaUser
+        let hobbies: String?
+        enum Keys: CodingKey { case hobbies }
+        init(from decoder: Decoder) throws {
+            user = try AlphaUser(from: decoder)
+            hobbies = try decoder.container(keyedBy: Keys.self).decodeIfPresent(String.self, forKey: .hobbies)
+        }
+    }
+
+    // Only these two fields can be edited in P41. Account details never cross
+    // the boundary. The existing consent-aware editor handles first creation.
+    private struct Change: Encodable {
+        let about: String?
+        let intents: [String]?
+        let expected_version: Int
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 16) {
+                    if loading {
+                        ProgressView().padding(.top, 36)
+                    } else if let profile {
+                        card(profile)
+                    } else if !needsReload {
+                        AlphaFriendsButton(copy("完善我的档案", "Complete my profile")) { detailPresented = true }
+                            .accessibilityIdentifier("p41-create")
+                    }
+                    if let error {
+                        Text(error).font(.footnote).foregroundStyle(AlphaFriendStyle.secondary)
+                            .multilineTextAlignment(.center).padding(.horizontal)
+                        if needsReload {
+                            AlphaFriendsButton(copy("重新加载档案", "Reload profile"), secondary: true) {
+                                generation = UUID()
+                            }.accessibilityIdentifier("p41-reload")
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 12).padding(.vertical, 16)
+            }
+            if profile != nil && !loading {
+                AlphaFriendsButton(saving ? copy("正在保存…", "Saving…") : copy("保存", "Save")) {
+                    typing = false
+                    if editing { Task { await save() } } else { finish() }
+                }
+                .disabled(saving || needsReload || about.unicodeScalars.count > 300)
+                .padding(.bottom, 6)
+                .accessibilityIdentifier("p41-save")
+            }
+        }
+        .foregroundStyle(AlphaFriendStyle.ink)
+        .background {
+            GeometryReader { geometry in
+                Image("AlphaSettingsBackdrop").resizable().scaledToFill()
+                    .frame(width: geometry.size.width, height: geometry.size.height).clipped()
+                    .overlay(AlphaFriendStyle.cream.opacity(0.78)).overlay(.white.opacity(0.5))
+            }.ignoresSafeArea().accessibilityHidden(true)
+        }
+        .navigationBarHidden(true)
+        .interactiveDismissDisabled(saving)
+        .task(id: generation) { await load() }
+        .sheet(isPresented: $detailPresented) {
+            AlphaCommunityProfileEditor(token: token, language: copy.serverLanguage,
+                                        onUnauthorized: onUnauthorized,
+                                        initialIntents: profile == nil ? initialIntents : nil) {
+                generation = UUID()
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Button {
+                if editing, let profile { reset(profile); typing = false }
+                else { dismiss() }
+            } label: {
+                Image("AlphaSettingsBack").resizable().frame(width: 20, height: 20)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).disabled(saving)
+            .accessibilityLabel(copy("返回", "Back")).accessibilityIdentifier("p41-back")
+            Text(copy("我的档案", "My profile")).font(NuriTheme.font(20))
+                .foregroundStyle(AlphaFriendStyle.secondary).accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            if let user = account?.user {
+                Button { detailPresented = true } label: {
+                    AlphaProfilePortrait(user: user, name: user.nickname ?? profile?.displayName ?? "", size: 32)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(editing || saving || loading || needsReload)
+                .accessibilityLabel(copy("编辑社区名字和身份", "Edit community name and role"))
+                .accessibilityIdentifier("p41-identity")
+            }
+        }
+        .padding(.leading, 12).padding(.trailing, 24).frame(minHeight: 60)
+    }
+
+    private func card(_ parent: AlphaFriendParent) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text(copy("我的档案", "My profile"))
+                Spacer()
+                if editing {
+                    Text(copy("编辑中", "Editing"))
+                } else {
+                    Button(copy("编辑", "Edit")) { editing = true }
+                        .frame(minWidth: 72, minHeight: 40, alignment: .trailing)
+                        .buttonStyle(.plain).accessibilityIdentifier("p41-edit")
+                }
+            }
+            .font(NuriTheme.font(12).weight(.medium)).foregroundStyle(AlphaFriendStyle.secondary)
+            .frame(minHeight: 40)
+            HStack(alignment: .top, spacing: 20) {
+                ZStack(alignment: .topLeading) {
+                    Image("AlphaCommunityProfileBackground").resizable().frame(width: 104, height: 104)
+                    Image("AlphaCommunityProfileHead").resizable().frame(width: 82.333, height: 71.933)
+                        .offset(x: 10.4, y: 32.067)
+                }.frame(width: 104, height: 104).clipShape(Circle()).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(parent.displayName).font(NuriTheme.font(36, bold: true))
+                        .lineLimit(2).minimumScaleFactor(0.58).frame(minHeight: 46)
+                    if !parent.city.isEmpty {
+                        Text(parent.city).font(NuriTheme.font(14).weight(.medium))
+                            .foregroundStyle(AlphaFriendStyle.secondary)
+                    }
+                    if let interests = account?.hobbies?.trimmingCharacters(in: .whitespacesAndNewlines).nonempty {
+                        Text(interests).font(NuriTheme.font(12).weight(.medium))
+                            .foregroundStyle(AlphaFriendStyle.secondary)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            rule
+            Text(copy("我的生活", "My life")).font(NuriTheme.font(18).weight(.medium)).frame(minHeight: 26)
+            HStack(alignment: .top, spacing: 16) {
+                detail(copy("我的小孩", "My children"), childrenLabel ?? copy("正在读取…", "Loading…"))
+                // No lifestyle field exists in either current profile contract.
+                detail(copy("生活节奏", "Daily rhythm"), copy("暂无资料", "Not provided"))
+            }
+            rule
+            VStack(alignment: .leading, spacing: 4) {
+                Text(copy("关于我", "About me")).font(NuriTheme.font(16).weight(.medium)).frame(minHeight: 24)
+                if editing {
+                    aboutField
+                    if about.unicodeScalars.count > 300 {
+                        Text(copy("最多 300 个字符。", "Use up to 300 characters.")).font(.footnote)
+                    }
+                } else {
+                    Text(parent.about.isEmpty ? copy("还没有写介绍", "No introduction yet") : "“\(parent.about)”")
+                        .font(NuriTheme.font(18)).fixedSize(horizontal: false, vertical: true).frame(minHeight: 26)
+                }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(copy("希望和新朋友一起", "With new friends, I'd like to…"))
+                    .font(NuriTheme.font(16).weight(.medium)).frame(minHeight: 24)
+                if editing {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach([0, 3], id: \.self) { first in
+                            HStack(spacing: 8) {
+                                ForEach(first..<(first + 3), id: \.self) { index in
+                                    choice(order[index], width: index == 0 || index == 3 ? 123.33 : 88)
+                                }
+                            }
+                        }
+                    }.padding(.vertical, 4)
+                } else if intents.isEmpty {
+                    Text(copy("暂未选择", "None selected")).font(NuriTheme.font(14))
+                        .foregroundStyle(AlphaFriendStyle.secondary)
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 112, maximum: 123.33), spacing: 8)],
+                              alignment: .leading, spacing: 8) {
+                        ForEach(order.filter(intents.contains), id: \.self) { choice($0, width: 123.33) }
+                    }
+                }
+            }
+        }
+        .disabled(saving || needsReload)
+        .padding(.horizontal, 24).padding(.top, 32).padding(.bottom, editing ? 19 : 22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(AlphaCommunityHubCard())
+    }
+
+    private var rule: some View {
+        Color(red: 77 / 255, green: 64 / 255, blue: 92 / 255).opacity(0.22).frame(height: 1)
+    }
+
+    private func detail(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(NuriTheme.font(16).weight(.medium)).frame(minHeight: 24)
+            Text(value).font(NuriTheme.font(12)).frame(minHeight: 18)
+                .fixedSize(horizontal: false, vertical: true).foregroundStyle(AlphaFriendStyle.secondary)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var aboutField: some View {
+        Group {
+            if #available(iOS 16.0, *) {
+                TextField(copy("写一点关于自己的事", "A little about yourself"), text: $about, axis: .vertical)
+                    .lineLimit(1...7).padding(12)
+            } else {
+                TextEditor(text: $about).padding(4).frame(height: 88)
+            }
+        }
+        .focused($typing).font(NuriTheme.font(14)).foregroundStyle(AlphaFriendStyle.secondary)
+        .frame(minHeight: 44)
+        .background(Color(red: 1, green: 250 / 255, blue: 245 / 255).opacity(0.9))
+        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(AlphaFriendStyle.ink.opacity(0.25)) }
+        .accessibilityLabel(copy("关于我", "About me")).accessibilityIdentifier("p41-about")
+    }
+
+    @ViewBuilder private func choice(_ key: AlphaFriendIntent, width: CGFloat) -> some View {
+        let active = intents.contains(key)
+        let label: String = {
+            switch key {
+            case .talk: return copy("聊聊育儿心事", "Parenting chats")
+            case .nearby: return copy("在我附近", "Nearby")
+            case .casual: return copy("随便聊聊", "Just chat")
+            case .ideas: return copy("交流育儿智慧", "Parenting ideas")
+            case .similar: return copy("经历相似", "Similar lives")
+            case .outings: return copy("一起遛娃", "Outings")
+            }
+        }()
+        let chip = Text(label).font(NuriTheme.font(16)).lineLimit(1).minimumScaleFactor(0.65)
+            .padding(.horizontal, 5).frame(maxWidth: width, minHeight: 36)
+            .foregroundStyle(active ? .white : AlphaFriendStyle.ink)
+            .background(active ? AlphaFriendStyle.selected : AlphaFriendStyle.cream, in: Capsule())
+        if editing {
+            Button {
+                if active { intents.remove(key) } else { intents.insert(key) }
+            } label: { chip.contentShape(Rectangle()) }
+            .buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
+            .accessibilityIdentifier("p41-intent-" + key.rawValue)
+        } else { chip }
+    }
+
+    private func stages(_ rows: [AlphaOnboarding.CloudChild]) -> String {
+        if rows.isEmpty { return copy("暂未添加", "None added") }
+        let today = AlphaOnboarding.today
+        return rows.map { row -> String in
+            guard let value = row.birthDate, let birth = AlphaOnboarding.parseDate(value) else {
+                return copy("年龄待补充", "Age not provided")
+            }
+            if birth > today { return copy("待出生", "Expecting") }
+            let calendar = AlphaOnboarding.calendar
+            let months = calendar.dateComponents([.month], from: birth, to: today).month ?? 0
+            if months < 1 { return copy("未满月", "Under a month") }
+            if months < 24 { return copy("\(months) 个月", months == 1 ? "1 month" : "\(months) months") }
+            let years = months / 12
+            return copy("\(years) 岁", "\(years) years")
+        }.joined(separator: copy("、", ", "))
+    }
+
+    private func reset(_ value: AlphaFriendParent) {
+        profile = value
+        about = value.about
+        intents = Set(value.intents.compactMap(AlphaFriendIntent.init(rawValue:)))
+        editing = false
+        error = nil
+        needsReload = false
+    }
+
+    private func load() async {
+        let request = generation
+        loading = true
+        needsReload = false
+        error = nil
+        account = nil
+        profile = nil
+        childrenLabel = nil
+        editing = false
+        defer { if generation == request { loading = false } }
+        do {
+            let me: Account = try await api.get("/auth/me", token: token)
+            guard !owner.isEmpty, me.user.id == owner else { throw AlphaAPIError.unauthorized }
+            let reply: AlphaFriendProfile = try await api.get(route, token: token)
+            guard generation == request, !Task.isCancelled else { return }
+            account = me
+            guard reply.exists else {
+                guard reply.profile == nil else { throw AlphaAPIError.invalidResponse }
+                return
+            }
+            guard let current = reply.profile, current.visibleID != nil, (current.version ?? 0) > 0 else {
+                throw AlphaAPIError.invalidResponse
+            }
+            reset(current)
+            loading = false
+            do {
+                let rows: [AlphaOnboarding.CloudChild] = try await api.get("/children", token: token)
+                guard generation == request, !Task.isCancelled else { return }
+                childrenLabel = stages(try AlphaOnboarding.CloudChild.checked(rows, owner: owner))
+            } catch AlphaAPIError.unauthorized {
+                throw AlphaAPIError.unauthorized
+            } catch {
+                guard generation == request, !Task.isCancelled else { return }
+                childrenLabel = copy("暂时无法读取", "Unavailable")
+            }
+        } catch AlphaAPIError.unauthorized {
+            if !Task.isCancelled, generation == request { onUnauthorized() }
+        } catch {
+            guard generation == request, !Task.isCancelled else { return }
+            needsReload = true
+            self.error = copy("暂时无法读取档案，请重试。", "Could not load your profile. Try again.")
+        }
+    }
+
+    private func finish() {
+        if let onContinue { onContinue() } else { dismiss() }
+    }
+
+    private func save() async {
+        guard !saving, editing, !loading, !needsReload, account?.user.id == owner,
+              let profile, let version = profile.version, version > 0,
+              let publicID = profile.visibleID, about.unicodeScalars.count <= 300 else { return }
+        let bio = about.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selected = AlphaFriendIntent.allCases.filter(intents.contains).map(\.rawValue)
+        let unknown = profile.intents.filter { AlphaFriendIntent(rawValue: $0) == nil }
+        let desired = selected + unknown
+        let change = Change(about: bio == profile.about ? nil : bio,
+                            intents: Set(desired) == Set(profile.intents) ? nil : desired,
+                            expected_version: version)
+        guard change.about != nil || change.intents != nil else { reset(profile); finish(); return }
+        saving = true
+        error = nil
+        defer { saving = false }
+        do {
+            let current: AlphaUser = try await api.get("/auth/me", token: token)
+            guard current.id == owner else { throw AlphaAPIError.unauthorized }
+            try Task.checkCancellation()
+            let reply: AlphaFriendProfile = try await api.send(route, method: "PATCH", token: token, body: change)
+            guard reply.exists, let updated = reply.profile, updated.visibleID == publicID,
+                  let savedVersion = updated.version, savedVersion > version,
+                  updated.about == bio, Set(updated.intents) == Set(desired) else {
+                throw AlphaAPIError.invalidResponse
+            }
+            let verified: AlphaFriendProfile = try await api.get(route, token: token)
+            guard verified.exists, let stored = verified.profile, stored.visibleID == publicID,
+                  stored.version == savedVersion, stored.about == bio, Set(stored.intents) == Set(desired)
+            else { throw AlphaAPIError.invalidResponse }
+            try Task.checkCancellation()
+            reset(stored)
+            finish()
+        } catch is CancellationError {
+            return
+        } catch AlphaAPIError.unauthorized {
+            onUnauthorized()
+        } catch AlphaAPIError.http(409, _) {
+            needsReload = true
+            error = copy("档案已在其他设备更新，请重新加载。", "Your profile changed on another device. Reload it before editing.")
+        } catch {
+            self.error = copy("暂时无法确认保存，请重试。", "Could not confirm your changes. Please retry.")
         }
     }
 }

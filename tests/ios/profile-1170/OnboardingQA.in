@@ -1,0 +1,72 @@
+#if !targetEnvironment(simulator)
+#error("Onboarding QA requires the offline simulator.")
+#endif
+
+@MainActor
+struct OnboardingQARoot: View {
+    static var completed: String?
+    var body: some View {
+        let user = try! JSONDecoder().decode(AlphaUser.self, from: ProfileFixture.json(ProfileFixture.account))
+        AlphaOnboarding(user: user, token: ProfileFixture.authorization, chinese: true,
+            onCompleted: { account in
+                precondition(account.id == user.id && account.onboardingCompleted == true)
+                Self.completed = ProfileFixture.scenario
+            }, onUnauthorized: { preconditionFailure("Unexpected account change") }, onBack: {})
+    }
+}
+
+private extension AlphaOnboarding {
+    func runSetupFixture() async {
+        let scenario = ProfileFixture.scenario
+        let count = ProfileFixture.count
+        precondition(loaded && !loading && user.id == ProfileFixture.owner && drafts.count == 1)
+        precondition(confirmed.isEmpty && drafts[0].isBlank && user.onboardingCompleted != true)
+        parent.nickname = "示例"
+        advance()
+        precondition(step == .children)
+        advance()
+        precondition(step == .children && issue == .incomplete && count("POST /children") == 0)
+        if scenario == "setupBlank" { ProfileFixture.pass(); return }
+        if scenario == "setupSkip" {
+            skip()
+            precondition(confirmDeferral)
+            confirmDeferral = false
+            includeChildren = false
+            step = .review
+        } else {
+            drafts[0].nickname = "示例甲"
+            advance()
+            precondition(step == .children && issue == .incomplete)
+            drafts[0].date = "2023-02-14"
+            drafts[0].untouchedDate = false
+            drafts[0].gender = .girl
+            if scenario == "setupMulti" {
+                var other = ChildDraft.blank(expecting: true)
+                other.date = ProfileFixture.dueDate
+                other.untouchedDate = false
+                other.nickname = "示例乙"
+                drafts.append(other)
+            }
+            advance()
+            precondition(step == .review)
+        }
+        do {
+            try await finish()
+            precondition(scenario != "setupFailed")
+            precondition(OnboardingQARoot.completed == scenario && count("PUT /auth/me") == 1)
+            precondition(ProfileFixture.account["nickname"] as? String == "示例")
+            let total = scenario == "setupSkip" ? 0 : (scenario == "setupMulti" ? 2 : 1)
+            precondition(count("POST /children") == total && ProfileFixture.kids.count == total)
+            if total > 0 {
+                precondition(ProfileFixture.kids[0]["gender"] as? String == "girl")
+                precondition(ProfileFixture.kids[0]["birth_date"] as? String == "2023-02-14")
+                precondition(count("GET /children") >= 3 && preferences.pending == nil)
+            }
+            if total == 2 { precondition(ProfileFixture.kids[1]["birth_date"] as? String == ProfileFixture.dueDate) }
+        } catch {
+            precondition(scenario == "setupFailed" && OnboardingQARoot.completed != scenario)
+            precondition(count("PUT /auth/me") == 0 && ProfileFixture.kids.isEmpty)
+        }
+        ProfileFixture.pass()
+    }
+}

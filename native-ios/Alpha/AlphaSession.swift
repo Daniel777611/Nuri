@@ -186,12 +186,10 @@ final class AlphaSession: ObservableObject {
         restorationError = nil
     }
 
-    #if NURI_PUBLIC
     static func requireCurrentAccount(token: String) throws {
         try Task.checkCancellation()
         guard !token.isEmpty, try AlphaTokenKeychain().read() == token else { throw CancellationError() }
     }
-    #endif
 
     func updateIdentity(_ identity: AlphaUser, expectedToken: String) {
         guard token == expectedToken, user?.id == identity.id else { return }

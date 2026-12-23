@@ -116,9 +116,15 @@ struct AlphaChat: View {
                 if let push {
                     pushWorkspace(push, width: chat.size.width)
                 } else {
-                    if let onBack { header(onBack) }
-                    if !aiAllowed { consentNotice }
-                    transcript(width: chat.size.width)
+                    VStack(spacing: 0) {
+                        if let onBack { header(onBack) }
+                        if !aiAllowed { consentNotice }
+                        transcript(width: chat.size.width)
+                    }
+                    .frame(height: mainTextExpanded ? 0 : nil)
+                    .clipped()
+                    .accessibilityHidden(mainTextExpanded)
+                    .allowsHitTesting(!mainTextExpanded)
                     // Start opening before the first TextEditor/font layout. Local typing
                     // can overlap the request, but sending still needs a verified session.
                     if model.sessionID != nil || (push == nil && aiAllowed && (model.loading || model.error != nil)) {
@@ -126,10 +132,10 @@ struct AlphaChat: View {
                     }
                 }
             }
-            .accessibilityHidden(expandedEditor || selectingAttachments || attachmentPreview != nil || presentingLiveVoice)
+            .accessibilityHidden((expandedEditor && !mainTextExpanded) || selectingAttachments || attachmentPreview != nil || presentingLiveVoice)
             .onPreferenceChange(AlphaChatAttachAnchor.self) { attachmentAnchor = $0 }
             .overlay {
-                if expandedEditor { fullComposer }
+                if expandedEditor && !mainTextExpanded { fullComposer }
             }
             .overlay {
                 if selectingAttachments { attachmentMenu(width: chat.size.width) }
@@ -677,6 +683,17 @@ struct AlphaChat: View {
                 }
             }
             .modifier(PushTranscriptKeyboard(enabled: push != nil))
+            .background {
+                if push == nil {
+                    GeometryReader { viewport in
+                        Color.clear.preference(key: MainChatViewportHeight.self, value: viewport.size.height)
+                    }
+                }
+            }
+            .onPreferenceChange(MainChatViewportHeight.self) { height in
+                guard push == nil, height > 0, editorFocused, !mainTextExpanded else { return }
+                scroll.scrollTo("chat-bottom", anchor: .bottom)
+            }
             .onChange(of: branchCanScroll) { active in
                 if push != nil {
                     branchMemory.setSuspended(!active)
@@ -1197,18 +1214,17 @@ struct AlphaChat: View {
         .disabled(model.savingRatings.contains(message.id))
     }
 
+    // Keep a single TextEditor (including marked IME text and selection) when
+    // a text-only main conversation grows from a line into half or full height.
+    private var mainTextExpanded: Bool {
+        push == nil && expandedEditor && attachments.isEmpty
+    }
+
     private func composer(width: CGFloat, height: CGFloat, safeBottom: CGFloat) -> some View {
-#if NURI_PUBLIC
-        let usableWidth = max(0, width - 36)
-#else
-        let usableWidth = max(0, width - 36 - 8 - 44)
-#endif
-        // GeometryReader already gives the chat space above the keyboard.
-        // Keep the idle dock aligned with Alpha's home-indicator spacing, but
-        // never extend the controls beyond the keyboard safe area.
         let editing = editorFocused || expandedEditorFocused || safeBottom > 60
-        let bottom = editing ? 12 : max(-15, 12 - safeBottom)
-        return VStack(alignment: .leading, spacing: 8) {
+        let bottom: CGFloat = editing || mainTextExpanded ? 12 : (voiceBusy ? max(8, 42 - safeBottom) : max(-8, 27 - safeBottom))
+        let available = height - (onBack == nil ? 0 : 60)
+        return VStack(alignment: .leading, spacing: 12) {
             if attachmentWork != nil && attachmentSource == nil {
                 HStack(spacing: 8) {
                     ProgressView()
@@ -1218,23 +1234,16 @@ struct AlphaChat: View {
                 .foregroundStyle(ChatStyle.secondary)
                 .padding(12)
             }
-            if recording != nil || transcribeID != nil || recordingRequest != nil {
+            if voiceBusy {
                 voiceComposer
-                    .padding(.leading, 3)
-                    .padding(.trailing, 5)
+                restingVoiceRow
+            } else if attachments.isEmpty {
+                compactComposer(width: max(0, width - 48), available: available, totalHeight: height)
             } else {
                 HStack(alignment: .bottom, spacing: 8) {
-                    if attachments.isEmpty {
-                        compactComposer(width: usableWidth, available: height)
-                    } else {
-                        mediaComposer(available: height)
-                    }
+                    mediaComposer(available: height)
 #if !NURI_PUBLIC
-                    composerIcon("AlphaChatRealtimePulse", size: 22,
-                                 label: t("Live voice", "实时语音", "即時語音"), action: openRealtimeVoice)
-                        .accessibilityIdentifier("alpha-live-voice-open")
-                        .disabled(composerBlocked)
-                        .opacity(composerBlocked ? 0.4 : 1)
+                    realtimeButton
 #endif
                 }
             }
@@ -1249,13 +1258,28 @@ struct AlphaChat: View {
                 .foregroundStyle(ChatStyle.secondary)
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 19)
+        .padding(.horizontal, attachments.isEmpty || voiceBusy ? 24 : 18)
+        .padding(.top, mainTextExpanded ? 0 : 12)
         .padding(.bottom, bottom)
-        .background {
-            Rectangle().fill(.thinMaterial)
-                .overlay(.white.opacity(0.25))
-                .ignoresSafeArea(edges: .bottom)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                if editorFocused || expandedEditorFocused {
+                    Menu {
+                        ForEach(["🙂", "😊", "🥰", "😂", "😢", "❤️", "🙏", "👍"], id: \.self) { emoji in
+                            Button(emoji) { draft += emoji }
+                        }
+                    } label: {
+                        Image(systemName: "face.smiling")
+                    }
+                    .accessibilityLabel(t("Emoji", "表情"))
+                    Spacer()
+                    Button(t("Done", "完成")) {
+                        editorFocused = false
+                        closeExpandedEditor()
+                    }
+                    .accessibilityIdentifier("alpha-chat-keyboard-done")
+                }
+            }
         }
         .overlay(alignment: .top) {
             if copiedReply {
@@ -1271,53 +1295,110 @@ struct AlphaChat: View {
         }
     }
 
-    private func compactComposer(width: CGFloat, available: CGFloat) -> some View {
+#if !NURI_PUBLIC
+    private var realtimeButton: some View {
+        composerIcon("AlphaChatRealtimePulse", size: 22,
+                     label: t("Live voice", "实时语音", "即時語音"), action: openRealtimeVoice)
+            .accessibilityIdentifier("alpha-live-voice-open")
+            .disabled(composerBlocked)
+            .opacity(composerBlocked ? 0.4 : 1)
+    }
+#endif
+
+    private var restingVoiceRow: some View {
+        HStack(spacing: 16) {
+            attachmentButton(iconSize: 20, enclosingCircle: true, measured: false)
+            HStack(spacing: 8) {
+                Text(draft.isEmpty ? t("Say something to Nuri…", "和 Nuri 说点什么…", "和 Nuri 說點什麼…") : draft)
+                    .font(Font(editorFont as CTFont)).foregroundStyle(ChatStyle.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                microphoneButton(compact: true).opacity(0.35)
+            }
+            .padding(.leading, 20).padding(.trailing, 6)
+            .frame(height: 60)
+            .background { material(Capsule()) }
+        }
+        .disabled(true)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func needsHalfEditor(width: CGFloat) -> Bool {
+        guard !draft.isEmpty else { return false }
+        // On a 402pt phone the row is 354pt. Keep 76pt for add + spacing
+        // and 128pt for insets, mic and send, leaving 150pt for a single line.
+        let textWidth = width - 76 - 128
+        return textWidth < 44 || draft.contains(where: \.isNewline)
+            || measuredDraftLines(width: textWidth, lineLimit: 2) > 1
+    }
+
+    private func compactComposer(width: CGFloat, available: CGFloat, totalHeight: CGFloat) -> some View {
         let empty = draft.isEmpty
         let sendVisible = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isSending
-        let left: CGFloat = empty ? 22 : 20
-        let right: CGFloat = sendVisible ? 108 : 50
-        let showExpand = (editorFocused || !empty) && !composerBlocked
-        let actionWidth: CGFloat = showExpand ? (sendVisible ? 50 : 44) : 0
-        let fieldWidth = width - (empty ? 82 : 76) - left
-        let inlineWidth = fieldWidth - right - actionWidth
-        let hasSeparateActions = (showExpand && inlineWidth < 44)
-            || measuredDraftLines(width: inlineWidth, lineLimit: 2) > 1
-        let reservedTrailing: CGFloat = hasSeparateActions ? 50 : right + actionWidth
-        let line = ceil(composerLineHeight)
-        let chrome = empty ? 36 : max(40, 88 - 2 * line)
-        let maxLines = Int(max(1, min(4, floor((available / 2 - chrome) / line))))
-        let lines = measuredDraftLines(width: fieldWidth - reservedTrailing, lineLimit: maxLines)
-        let inlineExpand = showExpand && !hasSeparateActions
-        let inputHeight = CGFloat(lines) * line
-        let rowHeight = max(hasSeparateActions ? inputHeight + 56 : 60, inputHeight + chrome)
-
-        return HStack(alignment: hasSeparateActions ? .bottom : .center, spacing: empty ? 14 : 16) {
-            attachmentButton(iconSize: empty ? 24 : 20, enclosingCircle: true, measured: true)
+        let full = mainTextExpanded
+        let tall = full || needsHalfEditor(width: width)
+        let singleHeight = max(60, ceil(composerLineHeight) + 24)
+        let cardHeight = full ? max(152, totalHeight - 12) : max(164, floor(available / 2))
+        let showRealtime = empty && !editorFocused && !tall && !model.isSending
+        let trailing: CGFloat = sendVisible ? 108 : 50
+        return HStack(alignment: .center, spacing: 16) {
+            if !tall {
+                attachmentButton(iconSize: 20, enclosingCircle: true, measured: true)
+            }
             textInput(expanded: false)
-                .frame(height: inputHeight + 16)
-                .padding(.leading, left)
-                .padding(.trailing, reservedTrailing)
+                .padding(.leading, tall ? 16 : 20)
+                .padding(.trailing, tall ? 16 : trailing)
                 .frame(maxWidth: .infinity)
-                .frame(height: rowHeight, alignment: hasSeparateActions ? .top : .center)
-                .overlay(alignment: hasSeparateActions ? .bottomTrailing : .trailing) {
-                    HStack(spacing: sendVisible ? 6 : 0) {
-                        if inlineExpand { expandButton }
-                        microphoneButton(compact: empty)
-                        sendButton(visible: sendVisible)
-                    }
-                    .padding(.trailing, empty ? 6 : 8)
-                }
+                .frame(height: tall ? max(32, cardHeight - 112) : singleHeight - 20)
+                .frame(height: tall ? cardHeight : singleHeight)
                 .overlay(alignment: .topTrailing) {
-                    if showExpand && hasSeparateActions {
-                        expandButton
-                            .padding(.trailing, 8)
+                    if tall { mainEditorHeader }
+                }
+                .overlay(alignment: tall ? .bottom : .trailing) {
+                    if tall {
+                        HStack(spacing: 0) {
+                            attachmentButton(iconSize: 20, enclosingCircle: false, measured: true)
+                            microphoneButton(compact: false)
+                            Spacer(minLength: 0)
+                            sendButton(visible: sendVisible)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 12)
+                    } else {
+                        HStack(spacing: 6) {
+                            microphoneButton(compact: empty)
+                            sendButton(visible: sendVisible)
+                        }
+                        .padding(.trailing, 8)
                     }
                 }
-                .background { material(RoundedRectangle(cornerRadius: 30)) }
+                .background { material(RoundedRectangle(cornerRadius: tall ? 24 : 30)) }
+#if !NURI_PUBLIC
+            if showRealtime { realtimeButton }
+#endif
         }
-        .padding(.leading, empty ? 3 : 0)
-        .padding(.trailing, empty ? 5 : 0)
         .accessibilityIdentifier("alpha0-chat-composer-row")
+    }
+
+    private var mainEditorHeader: some View {
+        HStack {
+            if mainTextExpanded {
+                Text(t("Edit message", "编辑消息", "編輯訊息"))
+                    .font(.system(size: 16))
+                    .foregroundStyle(ChatStyle.ink)
+            }
+            Spacer(minLength: 0)
+            if mainTextExpanded {
+                composerIcon("AlphaChatComposerCollapse", size: 20,
+                             label: t("Collapse composer", "收起输入", "收起輸入"), action: closeExpandedEditor)
+                    .accessibilityIdentifier("alpha-chat-collapse")
+            } else {
+                expandButton
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
     }
 
     // Match the TextEditor when measuring CJK and mixed-language line breaks.
@@ -1431,7 +1512,11 @@ struct AlphaChat: View {
 
     private func openExpandedEditor() {
         guard !composerBlocked else { return }
-        editorFocused = false
+        if push == nil && attachments.isEmpty {
+            editorFocused = true
+        } else {
+            editorFocused = false
+        }
         expandedEditor = true
     }
 
@@ -1969,6 +2054,11 @@ struct AlphaChat: View {
     private func t(_ english: String, _ chinese: String, _ traditional: String? = nil) -> String {
         localizedChatCopy(chatLanguage, english, chinese, traditional)
     }
+}
+
+private struct MainChatViewportHeight: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
 private struct PushDockHeight: PreferenceKey {

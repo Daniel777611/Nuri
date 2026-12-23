@@ -1,0 +1,162 @@
+
+#if !targetEnvironment(simulator)
+#error("P41 QA must only be compiled in the isolated simulator project.")
+#endif
+
+// Append only to the separate QA copy of AlphaCommunityFriends.swift. The
+// router below runs under ProfileFixture's lock. No URLSession or credentials.
+enum P41QA {
+    static let get = "GET /community/v1/profiles/me"
+    static let patch = "PATCH /community/v1/profiles/me"
+    static let original = "我知道托育附近一家不错的小餐馆。"
+    static let updated = "周末一起去图书馆吧！"
+    static let initialIntents = ["talk_parenting", "nearby_parents"]
+    static let editedIntents = ["talk_parenting", "casual_chat"]
+    @MainActor static var completions = 0
+
+    static func reply(_ op: String, body: [String: Any], ordinal: Int) -> (Int, Any)? {
+        let scenario = ProfileFixture.scenario
+        precondition(scenario.hasPrefix("p41"))
+        let wrongID = "55555555-1111-4333-8444-555555555555"
+        func profile(_ about: String, _ intents: [String], version: Int) -> [String: Any] {
+            let row: [String: Any] = ["version": version, "parent_id": ProfileFixture.ids[4],
+                                      "display_name": "Nina", "city": "Savannah, GA",
+                                      "about": about, "intents": intents]
+            return ["exists": true, "profile": row]
+        }
+        switch op {
+        case "GET /auth/me":
+            if scenario == "p41Owner", ordinal == 2 {
+                return (200, ["id": wrongID, "email": "not-owner@offline.invalid"])
+            }
+            return nil
+        case "GET /children":
+            if scenario == "p41ChildOwner" {
+                return (200, [["user_id": wrongID, "id": ProfileFixture.ids[2], "birth_date": "2022-02-02"]])
+            }
+            return nil
+        case get:
+            if scenario == "p41Missing" { return (200, ["exists": false, "profile": NSNull()] as [String: Any]) }
+            if ordinal == 1 { return (200, profile(original, initialIntents, version: 6)) }
+            precondition(ordinal == 2)
+            if scenario == "p41Conflict" {
+                return (200, profile("来自另一台设备的更新", initialIntents, version: 7))
+            }
+            precondition(scenario == "p41Save" || scenario == "p41Mismatch")
+            return (200, profile(scenario == "p41Mismatch" ? original : updated, editedIntents, version: 7))
+        case patch:
+            precondition(ordinal == 1)
+            precondition(["p41Conflict", "p41Save", "p41Mismatch", "p41Offline"].contains(scenario))
+            // No owner ID, city, child, photo, or hobby data may enter this PATCH.
+            precondition(Set(body.keys) == ["expected_version", "about", "intents"])
+            precondition(body["expected_version"] as? Int == 6)
+            precondition(body["about"] as? String == updated)
+            let sent = body["intents"] as! [String]
+            precondition(sent.count == 2 && Set(sent) == Set(editedIntents))
+            if scenario == "p41Conflict" { return (409, ["detail": "VERSION_CONFLICT"]) }
+            if scenario == "p41Offline" { return (503, ["detail": "offline"]) }
+            return (200, profile(updated, editedIntents, version: 7))
+        default:
+            preconditionFailure("Unapproved P41 operation")
+        }
+    }
+}
+
+@MainActor
+struct P41QARoot: View {
+    var body: some View {
+        AlphaOwnCommunityProfile(token: ProfileFixture.authorization,
+                                 language: "zh-CN", owner: ProfileFixture.owner,
+                                 onUnauthorized: { ProfileFixture.expired() },
+                                 onContinue: { P41QA.completions += 1 })
+    }
+}
+
+private extension AlphaOwnCommunityProfile {
+    @MainActor func runP41Fixture() async {
+        let scenario = ProfileFixture.scenario
+        guard scenario.hasPrefix("p41") else { return }
+        let count = ProfileFixture.count
+        @MainActor func waitFor(_ condition: () -> Bool) async {
+            for _ in 0..<300 {
+                if !loading && !saving && condition() { return }
+                try? await Task.sleep(nanoseconds: 40_000_000)
+            }
+            preconditionFailure("P41 timed out waiting for the requested state")
+        }
+        await waitFor { account != nil && (scenario == "p41Missing" || childrenLabel != nil) }
+        precondition(owner == ProfileFixture.owner && account?.user.id == owner)
+        precondition(!editing && !needsReload && error == nil && P41QA.completions == 0)
+        precondition(count(P41QA.get) == 1 && count(P41QA.patch) == 0)
+        if scenario == "p41Missing" {
+            precondition(profile == nil && !detailPresented && count("GET /children") == 0)
+            precondition(ProfileFixture.calls == ["GET /auth/me", P41QA.get])
+            ProfileFixture.pass()
+            return
+        }
+        guard let initial = profile else { preconditionFailure("Missing initial profile") }
+        precondition(initial.visibleID == ProfileFixture.ids[4] && initial.version == 6)
+        precondition(initial.displayName == "Nina" && about == P41QA.original && intents == [.talk, .nearby])
+        precondition(count("GET /children") == 1)
+        if scenario == "p41ChildOwner" {
+            precondition(childrenLabel == copy("暂时无法读取", "Unavailable"))
+        } else {
+            precondition(childrenLabel?.contains("待出生") == true)
+        }
+        switch scenario {
+        case "p41Read", "p41ChildOwner":
+            break
+        case "p41Edit":
+            editing = true
+            about = P41QA.updated
+            intents = [.casual]
+            reset(initial)
+            precondition(!editing && about == P41QA.original && intents == [.talk, .nearby])
+            editing = true
+        case "p41Long":
+            editing = true
+            about = String(repeating: "字", count: 301)
+            await save()
+            precondition(editing && count("GET /auth/me") == 1)
+        case "p41Owner", "p41Save", "p41Conflict", "p41Mismatch", "p41Offline":
+            editing = true
+            about = " " + P41QA.updated + " "
+            intents.remove(.nearby)
+            intents.insert(.casual)
+            await save()
+            precondition(!saving && count("GET /auth/me") == 2)
+            if scenario == "p41Owner" {
+                precondition(ProfileFixture.unauthorized == 1 && editing && count(P41QA.patch) == 0)
+            } else {
+                precondition(count(P41QA.patch) == 1)
+                switch scenario {
+                case "p41Save":
+                    precondition(!editing && error == nil && !needsReload && profile?.version == 7)
+                    precondition(about == P41QA.updated && intents == [.talk, .casual] && count(P41QA.get) == 2)
+                    precondition(ProfileFixture.calls == ["GET /auth/me", P41QA.get, "GET /children",
+                                                          "GET /auth/me", P41QA.patch, P41QA.get])
+                case "p41Conflict":
+                    precondition(editing && error != nil && needsReload && profile?.version == 6)
+                    await save()
+                    precondition(count(P41QA.patch) == 1 && count(P41QA.get) == 1)
+                    generation = UUID()
+                    await waitFor { profile?.version == 7 && childrenLabel != nil }
+                    precondition(about == "来自另一台设备的更新" && intents == [.talk, .nearby])
+                    precondition(!needsReload && !editing && error == nil && count(P41QA.patch) == 1)
+                default:
+                    precondition(editing && profile?.version == 6 && error != nil && !needsReload)
+                    precondition(about == " " + P41QA.updated + " " && intents == [.talk, .casual])
+                    precondition(count(P41QA.get) == (scenario == "p41Mismatch" ? 2 : 1))
+                }
+            }
+        default:
+            preconditionFailure("Unknown P41 case")
+        }
+        precondition(P41QA.completions == (scenario == "p41Save" ? 1 : 0))
+        precondition(ProfileFixture.unauthorized == (scenario == "p41Owner" ? 1 : 0))
+        if ["p41Read", "p41ChildOwner", "p41Edit", "p41Long"].contains(scenario) {
+            precondition(ProfileFixture.calls == ["GET /auth/me", P41QA.get, "GET /children"])
+        }
+        ProfileFixture.pass()
+    }
+}

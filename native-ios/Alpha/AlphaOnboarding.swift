@@ -325,6 +325,11 @@ struct AlphaOnboarding: View {
             .clipped()
             .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(AlphaEntryStyle.outline).allowsHitTesting(false) }
             .accessibilityIdentifier("onboarding-inline-date-" + row.id)
+            if row.untouchedDate {
+                Button(copy("确认所选日期", "Confirm selected date")) { child.wrappedValue.untouchedDate = false }
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("confirm-child-date")
+            }
             if row.serverID != nil && !row.isValid {
                 Text(copy("请确认有效的出生日期或预产期。", "Confirm a valid date of birth or due date."))
                     .font(.footnote).foregroundStyle(.secondary)
@@ -521,7 +526,7 @@ struct AlphaOnboarding: View {
         case .children:
             guard preferences.pending == nil else { issue = .unconfirmed; return }
             let rows = drafts.filter { !$0.isBlank }
-            guard rows.allSatisfy({ $0.isValid || confirmed[$0.id] == $0.payload }) else {
+            guard !rows.isEmpty, rows.allSatisfy({ ($0.isValid && !$0.untouchedDate) || confirmed[$0.id] == $0.payload }) else {
                 issue = .incomplete
                 return
             }
@@ -558,9 +563,19 @@ struct AlphaOnboarding: View {
         try Task.checkCancellation()
         if includeChildren {
             guard preferences.pending == nil else { throw Issue.unconfirmed }
-            for child in drafts.filter({ !$0.isBlank }) {
-                try await saveChild(child)
-            }
+            let entries = drafts.filter { !$0.isBlank }
+            guard !entries.isEmpty else { throw Issue.incomplete }
+            for child in entries { try await saveChild(child) }
+            // Never finish setup if a successful write did not survive a fresh read.
+            let persisted = try await readChildren()
+            let rows = Dictionary(uniqueKeysWithValues: persisted.map { ($0.id, $0.payload) })
+            let ids = drafts.compactMap(\.serverID)
+            guard ids.count == entries.count, Set(ids).count == ids.count,
+                  Set(ids) == Set(rows.keys),
+                  drafts.filter({ !$0.isBlank }).allSatisfy({ draft in
+                      guard let id = draft.serverID, let saved = confirmed[draft.id] else { return false }
+                      return rows[id] == saved && draft.payload.preservingDetails(from: saved) == saved
+                  }) else { throw Issue.changed }
         }
         let nickname = committedParent?.nickname.trimmed
         let city = committedParent?.city.trimmed
@@ -599,6 +614,7 @@ struct AlphaOnboarding: View {
                   baseline.preservingDetails(from: server.payload) == server.payload else { throw Issue.changed }
             let record: CloudChild = try await api.send(try childPath(id), method: "PUT", token: token, body: update)
             try Task.checkCancellation()
+            _ = try CloudChild.checked([record], owner: user.id)
             let saved = ChildDraft(record)
             guard saved.serverID == id, saved.payload == update else { throw Issue.unconfirmed }
             remember(child.id, server: saved)
@@ -616,6 +632,7 @@ struct AlphaOnboarding: View {
         do {
             let record: CloudChild = try await api.send("/children", token: token, body: payload)
             try Task.checkCancellation()
+            _ = try CloudChild.checked([record], owner: user.id)
             let saved = ChildDraft(record)
             guard let id = saved.serverID, updated.pending?.previousIDs.contains(id) == false,
                   saved.payload == payload else { throw Issue.unconfirmed }
@@ -659,9 +676,7 @@ struct AlphaOnboarding: View {
     private func readChildren() async throws -> [ChildDraft] {
         let rows: [CloudChild] = try await api.get("/children", token: token)
         try Task.checkCancellation()
-        let ids = rows.map { $0.id }
-        guard !ids.contains(where: { $0.isEmpty }), Set(ids).count == ids.count else { throw Issue.load }
-        return rows.map(ChildDraft.init)
+        return try CloudChild.checked(rows, owner: user.id).map(ChildDraft.init)
     }
 
     private func verifyCreate() async throws {
@@ -761,30 +776,30 @@ struct AlphaOnboarding: View {
                         "This profile was changed elsewhere. Check the saved details before editing it again.")
         case .parentName: return copy("请填写称呼，或跳过此步骤。", "Enter your name, or skip this step.")
         case .parentLimit: return copy("含中文的称呼最多 8 个字。", "Names containing Chinese characters can have up to 8 characters.")
-        case .incomplete: return copy("请补全孩子昵称和有效日期。", "Complete each child's nickname and date.")
+        case .incomplete: return copy("请填写孩子昵称并确认日期，或点右上角跳过。", "Enter a nickname and confirm a date, or tap Skip.")
         case .delete: return copy("删除结果尚未确认，资料仍保留在这里。", "Deletion is unconfirmed. The profile is still shown here.")
         }
     }
 
-    nonisolated private static var calendar: Calendar { Calendar(identifier: .gregorian) }
-    nonisolated private static var today: Date { calendar.startOfDay(for: Date()) }
+    nonisolated static var calendar: Calendar { Calendar(identifier: .gregorian) }
+    nonisolated static var today: Date { calendar.startOfDay(for: Date()) }
 
-    nonisolated private static func defaultDate(expecting: Bool) -> Date {
+    nonisolated static func defaultDate(expecting: Bool) -> Date {
         expecting ? calendar.date(byAdding: .day, value: 1, to: today)! : today
     }
 
-    nonisolated private static func dateRange(expecting: Bool) -> ClosedRange<Date> {
+    nonisolated static func dateRange(expecting: Bool) -> ClosedRange<Date> {
         expecting
             ? defaultDate(expecting: true)...calendar.date(byAdding: .day, value: 280, to: today)!
             : calendar.date(from: DateComponents(year: 1, month: 1, day: 1))!...today
     }
 
-    nonisolated private static func formatDate(_ date: Date) -> String {
+    nonisolated static func formatDate(_ date: Date) -> String {
         let parts = calendar.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", parts.year ?? 1, parts.month ?? 1, parts.day ?? 1)
     }
 
-    nonisolated private static func parseDate(_ value: String) -> Date? {
+    nonisolated static func parseDate(_ value: String) -> Date? {
         let fields = value.split(separator: "-")
         guard fields.count == 3, let year = Int(fields[0]), let month = Int(fields[1]), let day = Int(fields[2]),
               year > 0, let result = calendar.date(from: DateComponents(year: year, month: month, day: day)),
@@ -796,8 +811,20 @@ struct AlphaOnboarding: View {
         name.unicodeScalars.count > 8 && name.range(of: "\\p{Han}", options: .regularExpression) != nil
     }
 
-    private enum ParentGender: String, Codable { case female, male, hidden }
-    private enum ChildGender: String, Codable { case boy, girl, other }
+    enum ParentGender: String, Codable { case female, male, hidden }
+
+    // This optional answer is device-only, never a substitute for parent_role.
+    static func localGender(owner: String) throws -> ParentGender {
+        try OnboardingStorage(owner: owner).read().gender
+    }
+    static func changeLocalGender(_ value: ParentGender, owner: String) throws {
+        let storage = OnboardingStorage(owner: owner)
+        var state = try storage.read()
+        state.gender = value
+        try storage.save(state)
+        guard try storage.read().gender == value else { throw Issue.save }
+    }
+    enum ChildGender: String, Codable { case boy, girl, other }
 
     private struct ParentDraft {
         var nickname = ""
@@ -805,7 +832,20 @@ struct AlphaOnboarding: View {
         var gender = ParentGender.hidden
     }
 
-    private struct CloudChild: Decodable {
+    struct CloudChild: Decodable, Identifiable, Equatable {
+        let userID: String?
+        var payload: ChildPayload {
+            ChildPayload(nickname: nickname ?? "", birthDate: birthDate ?? "",
+                         gender: ChildGender(rawValue: gender ?? "") ?? .other,
+                         allergies: allergies ?? [], notes: notes ?? "")
+        }
+        static func checked(_ records: [Self], owner: String) throws -> [Self] {
+            guard !owner.isEmpty, Set(records.map(\.id)).count == records.count,
+                  records.allSatisfy({ !$0.id.isEmpty && ($0.userID == nil || $0.userID == owner) })
+            else { throw AlphaAPIError.invalidResponse }
+            return records
+        }
+
         let id: String
         let nickname: String?
         let birthDate: String?
@@ -814,12 +854,13 @@ struct AlphaOnboarding: View {
         let notes: String?
 
         enum CodingKeys: String, CodingKey {
+            case userID = "user_id"
             case id, nickname, gender, allergies, notes
             case birthDate = "birth_date"
         }
     }
 
-    private struct ChildPayload: Encodable, Equatable {
+    struct ChildPayload: Encodable, Equatable {
         let nickname: String
         let birthDate: String
         let gender: ChildGender

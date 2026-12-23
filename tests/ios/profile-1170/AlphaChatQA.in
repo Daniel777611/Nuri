@@ -1,0 +1,67 @@
+#if !targetEnvironment(simulator)
+#error("Offline main-chat fixture is simulator-only.")
+#endif
+
+@MainActor
+struct AlphaChatQARoot: View {
+    var body: some View {
+        NavigationView {
+            AlphaChat(userID: ProfileFixture.owner, token: ProfileFixture.authorization,
+                      onUnauthorized: { preconditionFailure("No networking expected") },
+                      onBack: {})
+        }
+        .navigationViewStyle(.stack)
+    }
+}
+
+private extension AlphaChatModel {
+    func seedOnlyForEditing() {
+        sessionID = "0bcfd828-4b48-416d-8680-aaaa00000042"
+    }
+}
+
+private extension AlphaChat {
+    @MainActor func runMainComposerFixture() async {
+        let scenario = ProfileFixture.scenario
+        guard scenario.hasPrefix("chat") else { preconditionFailure("Not an offline chat fixture") }
+        precondition(push == nil && !voiceBusy && !mainTextExpanded)
+        model.seedOnlyForEditing()
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        let one = "我想聊聊"
+        let two = "我想先聊聊哄睡过程，\n看看怎么让宝宝更安心。"
+        precondition(!composerBlocked && !needsHalfEditor(width: 354))
+        draft = one
+        precondition(!needsHalfEditor(width: 354) && canSend)
+        draft = one + "\n"
+        precondition(needsHalfEditor(width: 354))
+        draft = String(repeating: "测试文本", count: 12)
+        precondition(needsHalfEditor(width: 354))
+        draft = ""
+        switch scenario {
+        case "chatIdle": break
+        case "chatVoicePending":
+            // Only the UI's preparing state. No microphone or transcriber.
+            recordingRequest = UUID()
+            precondition(voiceBusy)
+        case "chatSingle", "chatHalf", "chatFull", "chatCollapse":
+            draft = scenario == "chatSingle" ? one : two
+            editorFocused = true
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            precondition(editorFocused && needsHalfEditor(width: 354) == (scenario != "chatSingle"))
+            if scenario == "chatFull" || scenario == "chatCollapse" {
+                openExpandedEditor()
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                precondition(mainTextExpanded && editorFocused && draft == two)
+                if scenario == "chatCollapse" {
+                    closeExpandedEditor()
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    precondition(!mainTextExpanded && editorFocused && draft == two && needsHalfEditor(width: 354))
+                }
+            }
+        default: preconditionFailure("Unknown composer scenario")
+        }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        precondition(ProfileFixture.calls.isEmpty && attachments.isEmpty && sendTask == nil)
+        ProfileFixture.pass()
+    }
+}

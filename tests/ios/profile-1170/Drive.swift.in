@@ -1,0 +1,372 @@
+// Compiled only into the isolated simulator copy by stage.py.
+private extension AlphaSettings {
+    func fixtureWait(_ ready: () -> Bool) async {
+        for _ in 0..<280 {
+            if !loading && !saving && ready() { return }
+            try? await Task.sleep(nanoseconds: 40_000_000)
+        }
+        preconditionFailure("Offline settings scenario timed out")
+    }
+
+    func fixtureTransition() async {
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        await fixtureWait { true }
+    }
+
+    func runProfileFixture() async {
+        let s = ProfileFixture.scenario
+        if s.hasPrefix("community") { await runCommunityFixture(); return }
+        let count = ProfileFixture.count
+        await fixtureTransition()
+        precondition(page == .main && user.id == ProfileFixture.owner && token == ProfileFixture.authorization)
+        precondition(locale == (s.hasSuffix("TW") ? "zh-TW" : s.hasSuffix("EN") ? "en" : "zh-CN"))
+        if s == "avatarStorage" { await runAvatarFixture(); return }
+        switch s {
+        case "main":
+            precondition(saveAction == nil)
+        case "personal", "avatar", "personalSave", "profileFail", "legacy", "family", "familySave", "personalBack":
+            let familyPage = s.hasPrefix("family")
+            show(familyPage ? .family : .personal)
+            await fixtureWait { profile != nil || failed }
+            precondition(!failed && profile == original && profile?.role == "dad")
+            precondition(profile?.nickname == "示例家长" && profile?.city == "杭州")
+            precondition(profile?.hobbies == "睡前共读" && profile?.concerns == ["sleep", "parenting"])
+            switch s {
+            case "avatar": presentDialog(.avatar); precondition(dialog != nil && picker == nil)
+            case "personalBack": navigateBack(); precondition(page == .main)
+            case "personal", "family": break
+            default:
+                if familyPage {
+                    profile?.concerns = ["emotion", "food"]
+                    profile?.hobbies = "散步"
+                    profile?.helpPreference = "solution"
+                } else {
+                    profile?.nickname = "测试称呼"
+                    profile?.city = "宁波"
+                    profile?.role = "other"
+                }
+                saveProfile()
+                await fixtureWait { count("PUT /auth/me") == 1 }
+                precondition(count("PATCH /auth/me") == (s == "legacy" ? 1 : 0))
+                if s == "profileFail" {
+                    precondition(failed && profile?.nickname == "测试称呼" && original?.nickname == "示例家长")
+                    precondition(ProfileFixture.account["nickname"] as? String == "示例家长")
+                } else {
+                    precondition(!failed && profile == original && count("GET /auth/me") >= 3)
+                    await reload()
+                    precondition(!failed && profile == original && profile?.role == (familyPage ? "dad" : "other"))
+                    precondition(profile?.nickname == (familyPage ? "示例家长" : "测试称呼"))
+                    precondition(profile?.city == (familyPage ? "杭州" : "宁波"))
+                    precondition(profile?.hobbies == (familyPage ? "散步" : "睡前共读"))
+                    precondition(profile?.helpPreference == (familyPage ? "solution" : "both"))
+                    precondition(profile?.concerns == (familyPage ? ["emotion", "food"] : ["sleep", "parenting"]))
+                }
+            }
+        case "privacy", "language", "consent", "consentBack":
+            show(s == "language" ? .language : .privacy)
+            await fixtureWait { privacy != nil || failed }
+            precondition(!failed && privacy == serverPrivacy && privacy?.history == false)
+            precondition(privacy?.research == false && privacy?.legacySharingChoice == false && !aiAllowed)
+            if s.hasPrefix("consent") {
+                show(.consent)
+                await fixtureTransition()
+                precondition(page == .consent)
+                if s == "consentBack" {
+                    navigateBack()
+                    await fixtureTransition()
+                    precondition(page == .privacy && privacy == serverPrivacy)
+                }
+            }
+            precondition(count("PUT /privacy") == 0)
+        case "memories", "memoryDelete":
+            show(.memories)
+            await fixtureWait { memories != nil || failed }
+            precondition(!failed && memories?.count == 4)
+            let loaded = memories!
+            precondition(loaded[0].isProfile && loaded[1].isProfile && !loaded[2].isProfile)
+            precondition(loaded.map(\.canRemove) == [false,false,false,true])
+            for protected in loaded.prefix(3) { forgetSelectedMemory(protected) }
+            precondition(!saving && count("DELETE /memories") == 0)
+            if s == "memoryDelete" {
+                forgetSelectedMemory(loaded[3])
+                await fixtureWait { count("DELETE /memories") == 1 }
+                precondition(!failed && memories == Array(loaded.prefix(3)) && count("GET /memories") == 3)
+            }
+        case "account":
+            show(.account)
+            await fixtureTransition()
+            precondition(!showSignOut && !showDeleteAccount && !showResetPassword)
+        case "voice":
+            show(.voice)
+            await fixtureTransition()
+            precondition(AlphaVoice.allCases.count == 1 && previewing == nil)
+        default:
+            await fixtureChild(s)
+        }
+        precondition(ProfileFixture.unauthorized == (s == "unauthorized" ? 1 : 0))
+        precondition(count("DELETE /auth/me") == 0 && count("PUT /privacy") == 0)
+        ProfileFixture.pass()
+    }
+
+    func fixtureChild(_ s: String) async {
+        let count = ProfileFixture.count
+        show(.children)
+        await fixtureWait { children != nil || failed || ProfileFixture.unauthorized != 0 }
+        if s == "unauthorized" { precondition(children == nil); return }
+        if ["wrongAccount", "wrongOwner", "duplicate", "loadFail", "retry"].contains(s) {
+            precondition(failed && children == nil && retryRead && count("POST /children") == 0)
+            if s != "retry" { return }
+            await reload()
+            precondition(count("GET /children") == 2 && children?.count == 2)
+            return
+        }
+        precondition(children != nil && !failed)
+        if s.hasPrefix("empty") { precondition(children?.isEmpty == true); return }
+        let creating = ["add", "newChild", "timeout", "createFail", "blank"].contains(s)
+        if !creating {
+            precondition(children?.count == 2 && children?.first?.nickname == "小禾")
+            precondition(children?.last?.birthDate == ProfileFixture.dueDate)
+            if s == "children" { return }
+        }
+        let selected = s == "expecting" ? children?.last : children?.first
+        openEditor(creating ? nil : selected)
+        await fixtureTransition()
+        precondition(page == .childEditor)
+        if !creating {
+            precondition(childDraft.expecting == (s == "expecting") && childDraft.nickname == selected?.nickname)
+            if s != "expecting" {
+                precondition(childDraft.allergies == "鸡蛋" && childDraft.notes == "喜欢听故事")
+            }
+        }
+        switch s {
+        case "editor", "expecting", "newChild": break
+        case "day", "dayAccept":
+            day = AlphaOnboarding.parseDate("2022-02-16")!
+            presentDialog(.day)
+            precondition(dialog != nil)
+            if s == "dayAccept" {
+                acceptDay()
+                precondition(dialog == nil && childDraft.date == "2022-02-16")
+            }
+        case "more": showMoreChild = true
+        case "blank":
+            persistChild()
+            await fixtureTransition()
+            precondition(page == .childEditor && count("POST /children") == 0)
+        case "discard":
+            childDraft.nickname = "更改"
+            navigateBack()
+            precondition(dialog != nil && page == .childEditor && count("PUT /children") == 0)
+        case "back":
+            navigateBack()
+            await fixtureTransition()
+            precondition(page == .children && children?.count == 2 && count("PUT /children") == 0)
+        case "remove", "delete", "deleteFail":
+            presentDialog(.remove)
+            precondition(dialog != nil && count("DELETE /children") == 0)
+            if s == "remove" { break }
+            dialog = nil
+            removeChild()
+            await fixtureWait { count("DELETE /children") == 1 }
+            if s == "deleteFail" {
+                precondition(failed && page == .childEditor && ProfileFixture.kids.count == 2)
+            } else {
+                await fixtureWait { page == .children && children?.count == 1 }
+                precondition(ProfileFixture.kids.count == 1 && children?.first?.nickname == "小芽")
+            }
+        case "add", "timeout", "createFail", "edit", "editFail", "conflict":
+            childDraft.nickname = "小云"
+            childDraft.date = "2022-03-01"
+            childDraft.notes = "喜欢画画"
+            childDraft.allergies = "鸡蛋，花生"
+            persistChild()
+            await fixtureTransition()
+            if s == "conflict" {
+                precondition(count("PUT /children") == 0 && ProfileFixture.kids[0]["nickname"] as? String == "其他设备已改名")
+                precondition(failed || dialog != nil)
+                return
+            }
+            precondition(count(creating ? "POST /children" : "PUT /children") == 1)
+            if s == "createFail" || s == "editFail" {
+                precondition(failed && page == .childEditor && childDraft.nickname == "小云")
+                precondition(ProfileFixture.kids.count == (creating ? 0 : 2))
+                return
+            }
+            await fixtureWait { page == .children && children?.first?.nickname == "小云" }
+            precondition(children?.first?.notes == "喜欢画画" && children?.first?.allergies == ["鸡蛋","花生"])
+            precondition(ProfileFixture.kids.count == (creating ? 1 : 2))
+            await reload()
+            precondition(!reviewPending && children?.first?.nickname == "小云")
+            precondition(count("POST /children") == (creating ? 1 : 0))
+        default: preconditionFailure("Unknown profile fixture")
+        }
+    }
+}
+
+#if !NURI_PUBLIC
+private extension AlphaSettings {
+    func runCommunityFixture() async {
+        let scenario = ProfileFixture.scenario
+        let count = ProfileFixture.count
+        let preferences = "GET /community/v1/preferences"
+        let patch = "PATCH /community/v1/preferences"
+        let blocks = "GET /community/v1/me/blocks"
+        let remove = "DELETE /community/v1/me/blocks"
+
+        @MainActor func waitFor(_ condition: () -> Bool) async {
+            for _ in 0..<280 {
+                if !saving && !loading && condition() { return }
+                try? await Task.sleep(nanoseconds: 40_000_000)
+            }
+            preconditionFailure("Timed out waiting for the community fixture")
+        }
+
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        show(.communityPrefs)
+        await waitFor { community.preferences != nil || failed }
+        if scenario == "communityOwner" {
+            precondition(failed && status != nil && community.owner == nil && community.preferences == nil)
+            precondition(count(preferences) == 0 && count(patch) == 0 && count(remove) == 0)
+            ProfileFixture.pass()
+            return
+        }
+        guard let initial = community.preferences else { preconditionFailure("Community preferences did not load") }
+        precondition(!failed && community.owner == user.id && community.hasProfile == (scenario != "communityNoProfile"))
+        precondition(initial.version == 2 && initial.parent_message_notifications_enabled &&
+                     !initial.profile_hidden && initial.auto_translate_messages)
+        precondition(count(preferences) == 1 && count(patch) == 0 && count(remove) == 0)
+
+        switch scenario {
+        case "communityPrefs", "communityNoProfile":
+            break
+        case "communityTranslate":
+            communityBinding(.translation, initial).wrappedValue = false
+            await waitFor { count(patch) == 1 }
+            precondition(!failed && community.preferences?.auto_translate_messages == false && count(preferences) == 2)
+            precondition(community.preferences?.parent_message_notifications_enabled == true)
+            precondition(!aiAllowed)
+            communityBinding(.translation, initial).wrappedValue = true
+            precondition(failed && status != nil && count(patch) == 1)
+            precondition(community.preferences?.auto_translate_messages == false)
+        case "communityNotifications":
+            communityBinding(.notifications, initial).wrappedValue = false
+            await waitFor { count(patch) == 1 }
+            precondition(!failed && community.preferences?.parent_message_notifications_enabled == false)
+            precondition(count(preferences) == 2 && community.preferences?.auto_translate_messages == true)
+        case "communityConflict", "communityHide":
+            communityBinding(.visibility, initial).wrappedValue = true
+            await waitFor { count(patch) == 1 }
+            precondition(community.preferences?.version == 3 && count(preferences) == 2)
+            if scenario == "communityConflict" {
+                precondition(failed && status != nil && community.preferences?.profile_hidden == false)
+                precondition(community.preferences?.parent_message_notifications_enabled == false)
+            } else {
+                precondition(!failed && community.preferences?.profile_hidden == true)
+                communityBinding(.visibility, initial).wrappedValue = false
+                precondition(communityConfirmation.wrappedValue && count(patch) == 1)
+                communityConfirmation.wrappedValue = false
+                precondition(community.preferences?.profile_hidden == true && count(patch) == 1)
+            }
+        case "communityEmpty", "communityList", "communityUnblock", "communityUnblockFail", "communityConfirm":
+            show(.blockedParents)
+            await waitFor { community.blocks != nil || failed }
+            precondition(!failed && community.owner == user.id && count(remove) == 0)
+            if scenario == "communityEmpty" {
+                precondition(community.blocks?.isEmpty == true && count(blocks) == 1)
+                break
+            }
+            let names = ["Maya", "Dean", "Robin", "Ray"]
+            precondition(community.blocks?.map(\.name) == names && count(blocks) == 2)
+            if scenario == "communityList" { break }
+            guard let first = community.blocks?.first else { preconditionFailure("Missing parent") }
+            community.confirmation = .unblock(first)
+            precondition(communityConfirmation.wrappedValue && count(remove) == 0)
+            if scenario == "communityConfirm" { break }
+            communityConfirmation.wrappedValue = false
+            precondition(!communityConfirmation.wrappedValue && count(remove) == 0)
+            unblockParent(first)
+            await waitFor { count(remove) == 1 }
+            if scenario == "communityUnblock" {
+                precondition(!failed && count(blocks) == 4 && community.blocks?.map(\.name) == Array(names.dropFirst()))
+                unblockParent(first)
+                precondition(!saving && count(remove) == 1)
+            } else {
+                precondition(failed && status != nil && community.blocks?.map(\.name) == names)
+            }
+        default:
+            preconditionFailure("Unknown community scenario")
+        }
+        precondition(ProfileFixture.unauthorized == 0)
+        precondition(count("PUT /privacy") == 0 && count("PUT /auth/me") == 0 && count("PATCH /auth/me") == 0 && count("POST /children") == 0)
+        ProfileFixture.pass()
+    }
+}
+#endif
+
+#if !targetEnvironment(simulator)
+#error("Synthetic personal portrait checks require the isolated simulator app.")
+#endif
+
+// Append to the staged Drive.swift.in; dispatch only scenario avatarStorage
+// from runProfileFixture, before entering the main scenario switch.
+private extension AlphaSettings {
+    func runAvatarFixture() async {
+        precondition(Bundle.main.bundleIdentifier == "com.ordashtech.nuri.qa.profile1170")
+        precondition(ProfileFixture.scenario == "avatarStorage" && user.id == ProfileFixture.owner)
+        await fixtureTransition()
+        show(.personal)
+        await fixtureWait { profile != nil || failed }
+        precondition(!failed && profile?.nickname == "示例家长" && user.profilePhotoURL == nil)
+
+        let store = AlphaPortraitFiles.shared
+        let owner = ProfileFixture.owner
+        let other = ProfileFixture.ids[7]
+        await store.remove(owner: owner)
+        await store.remove(owner: other)
+        let initial = await store.snapshot(owner: owner)
+        precondition(!initial.canRemove(hasRemote: false))
+        let size = CGSize(width: 400, height: 240)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let photo = UIGraphicsImageRenderer(size: size, format: format).image { canvas in
+            UIColor.systemBlue.setFill()
+            canvas.fill(CGRect(origin: .zero, size: size))
+        }
+        let crop = AlphaPortraitCrop().adjusted(for: size, scale: 2, drag: CGSize(width: 8, height: -8))
+        let frame = crop.bounds(for: size, side: 240)
+        precondition(frame.minX < 0.001 && frame.minY < 0.001 && frame.maxX >= 239.999 && frame.maxY >= 239.999)
+        do {
+            try await store.save(photo, owner: owner, crop: crop)
+            let saved = await store.snapshot(owner: owner)
+            guard case .photo(let image) = saved else { preconditionFailure("No saved synthetic photo") }
+            precondition(saved.canRemove(hasRemote: false) && image.size == CGSize(width: 240, height: 240))
+            let untouched = await store.read(owner: other)
+            precondition(untouched == nil)
+            do {
+                try await store.save(UIImage(), owner: owner)
+                preconditionFailure("Invalid replacement should fail")
+            } catch {
+                let old = await store.read(owner: owner)
+                precondition(old?.pngData() == image.pngData() && old != nil)
+            }
+            NotificationCenter.default.post(name: AlphaPortraitFiles.changed, object: owner)
+            presentDialog(.avatar)
+            await fixtureTransition()
+            navigateBack()
+            precondition(dialog == nil && page == .personal)
+            let afterCancel = await store.read(owner: owner)
+            precondition(afterCancel?.pngData() == image.pngData())
+            removePersonalPortrait()
+            await fixtureWait { true }
+            let removed = await store.snapshot(owner: owner)
+            guard case .initials = removed else { preconditionFailure("Initials were not restored") }
+            precondition(!failed && !removed.canRemove(hasRemote: true))
+            precondition(ProfileFixture.calls.allSatisfy { $0 == "GET /auth/me" })
+            await store.remove(owner: owner)
+        } catch {
+            preconditionFailure("Synthetic personal photo check failed")
+        }
+        ProfileFixture.pass()
+    }
+}
