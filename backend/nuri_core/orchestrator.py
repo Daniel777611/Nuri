@@ -113,7 +113,8 @@ async def run_turn_context(
     results = await asyncio.gather(
         _stage(trace, "family_enrich", (
             asyncio.sleep(0, result=core) if skip_recall else
-            family.enrich(core, ports, target_child_id=target_id if len(children) > 1 else None)
+            family.enrich(core, ports, target_child_id=target_id if len(children) > 1 else None,
+                          query=user_text if ports.settings.get("rank_chat_memories") else None)
         ), core),
         _stage(trace, "outcome", outcome.policy(uid, ports), LearnedPolicy()),
         _stage(trace, "directives", dialogue.load_directives(ports), []),

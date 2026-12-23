@@ -684,6 +684,10 @@ def extract_memories_sync(
     if not oai:
         return {"memories": [], "follow_ups": [], "retire": []}
     recent = history[-EXTRACTION_MESSAGES:]
+    alpha = runtime.alpha_features_available()
+    if alpha:
+        # Never turn a model example, recommendation or a card into a parent statement.
+        recent = [m for m in recent if m.get("role") == "user"]
     if temporal_context is not None:
         recent = temporal.annotate_history(recent, temporal_context)
     convo = "\n".join(
@@ -730,6 +734,17 @@ def extract_memories_sync(
             "\n- 提取 memories.value、follow_up.note 和 due_date 时，将相对日期规范化为用户当地的绝对日期。"
             "无法从时间标注确定的日期不要猜，due_date 留空。"
         )
+    proof_fields = {}
+    if alpha:
+        system += (
+            "\n仅最后一条家长消息提供新证据。前文只消解指代；不要重存旧事实、转述、假设、提问中的猜测。"
+            "parent_evidence 必须是最后一条家长输入中支持本项的连续原文（不带时间标注）。"
+            "分别提取家长的教育理念、服务偏好、实际场景和安全需求。明确拒绝的方法是 constraint。"
+            "即使没有孩子档案，也要用 child_state 分项提取反复行为、兴趣、阶段变化、值得复盘的安全事件。"
+            "不要把孩子的行为写成全家偏好。保留频率、否定和事件时间，不推断动机、身份、诊断。"
+            "不要将临时购买需求写成家庭习惯。不要根据旧记忆自行确认或刷新。"
+        )
+        proof_fields = {"parent_evidence": {"type": "string"}}
     known_block = _known_memories_block(known)
     if known_block:
         convo = f"{known_block}\n\n对话：\n{convo}"
@@ -768,8 +783,9 @@ def extract_memories_sync(
                                         "value": {"type": "string"},
                                         "confidence": {"type": "number"},
                                         "child_evidence": {"type": "string", "description": "Exact quote from the last parent message, or empty"},
+                                        **proof_fields,
                                     },
-                                    "required": ["category", "subcategory", "tag", "key", "value", "confidence", "child_evidence"],
+                                    "required": ["category", "subcategory", "tag", "key", "value", "confidence", "child_evidence", *proof_fields],
                                     "additionalProperties": False,
                                 },
                             },
@@ -786,8 +802,9 @@ def extract_memories_sync(
                                         "due_date": {"type": "string"},
                                         "child_evidence": {"type": "string"},
                                         "scope": {"type": "string", "enum": ["child", "family", "unknown"]},
+                                        **proof_fields,
                                     },
-                                    "required": ["topic", "note", "due_date", "child_evidence", "scope"],
+                                    "required": ["topic", "note", "due_date", "child_evidence", "scope", *proof_fields],
                                     "additionalProperties": False,
                                 },
                             },
@@ -815,12 +832,12 @@ def extract_memories_sync(
         )
         data = json.loads(resp.choices[0].message.content)
         return {
-            "memories": [labelled_memory(m) for m in data.get("memories", [])[:5]],
+            "memories": [labelled_memory(m) for m in data.get("memories", [])[:8 if alpha else 5]],
             "follow_ups": data.get("follow_ups", [])[:3],
             "retire": data.get("retire", [])[:5],
         }
     except Exception as e:
-        print(f"[error] extract_memories_sync failed: {type(e).__name__}: {e}")
+        print(f"[error] extract_memories_sync failed: {type(e).__name__}")
         return {"memories": [], "follow_ups": [], "retire": []}
 
 def labelled_memory(m: dict) -> dict:
@@ -876,29 +893,40 @@ async def apply_direct_edit(user_id: str, child_id: str, session_id: str, row: d
     await anyio.to_thread.run_sync(guarded.execute)
 
 
+PENDING_CHILD = "pending_child"
+REPORT_PREFIX = "unassigned:"
+
+
 async def upsert_memories(
     memories: list[dict], *, user_id: str, child_id: Optional[str],
     source_type: str, source_id: Optional[str],
-    replacement: Optional[tuple[str, str]] = None,
+    replacement: Optional[tuple[str, str]] = None, pending: bool = False,
 ) -> None:
     """A weaker guess can't renew or replace an active fact. Only literal,
     parent-confirmed replacements can override confidence for a child's state."""
     sb = runtime.get_supabase()
     if not sb or not memories:
         return
+    if pending and (child_id or not runtime.alpha_features_available()):
+        return
+    status = PENDING_CHILD if pending else "active"
     now_iso = now()
     for m in memories:
         key = (m.get("key") or "").strip()
         value = (m.get("value") or "").strip()
         category = m.get("category") or "fact"
         confidence = float(m["confidence"] if m.get("confidence") is not None else 0.7)
-        if not key or not value:
+        if not key or not value or key.startswith(REPORT_PREFIX):
             continue
+        if pending:
+            category = "child_state"
+            key = REPORT_PREFIX + hashlib.sha256(key.encode()).hexdigest()[:24]
         try:
             # The same fact may be stored under its key from before
             # subcategories (memory_taxonomy): find it and rename it.
-            keys = list(dict.fromkeys(
-                k for k in (key, (m.get("replaces") or "").strip(), memory_taxonomy.bare_key(key)) if k
+            keys = [key] if pending else list(dict.fromkeys(
+                k for k in (key, (m.get("replaces") or "").strip(), memory_taxonomy.bare_key(key))
+                if k and not k.startswith(REPORT_PREFIX)
             ))
             q = (sb.table("user_memories").select("id,key,value,confidence,status,updated_at")
                  .eq("user_id", user_id).eq("category", category))
@@ -911,14 +939,13 @@ async def upsert_memories(
                 old_confidence = match.get("confidence") or 0
                 updates = {
                     "source_id": source_id,
-                    "last_confirmed_at": now_iso,
+                    "last_confirmed_at": None if pending else now_iso,
                     "updated_at": now_iso,
-                    # Said again after being retired: it is true again.
-                    "status": "active",
+                    "status": status,
                 }
                 # A retired row's confidence described a fact that is no
                 # longer true; it gives no reason to keep the old wording.
-                retired = (match.get("status") or "active") != "active"
+                retired = (match.get("status") or "active") != status
                 previous = str(match.get("value") or "").strip()
                 corrected = (
                     child_id and category == "child_state" and match.get("key") == key
@@ -939,23 +966,47 @@ async def upsert_memories(
                     update = update.eq("status", match["status"])
                 if match.get("updated_at"):
                     update = update.eq("updated_at", match["updated_at"])
-                await anyio.to_thread.run_sync(update.execute)
+                result = await anyio.to_thread.run_sync(update.execute)
             else:
                 row = {
                     "id": str(uuid.uuid4()), "user_id": user_id, "child_id": child_id,
                     "category": category, "key": key, "value": value, "confidence": confidence,
-                    "source_type": source_type, "source_id": source_id, "status": "active",
+                    "source_type": source_type, "source_id": source_id, "status": status,
                     "created_at": now_iso, "updated_at": now_iso,
-                    "last_confirmed_at": now_iso,
+                    "last_confirmed_at": None if pending else now_iso,
                 }
-                await anyio.to_thread.run_sync(lambda: sb.table("user_memories").insert(row).execute())
+                result = await anyio.to_thread.run_sync(lambda: sb.table("user_memories").insert(row).execute())
+            if runtime.alpha_features_available():
+                print(f"[memory] target={status} result={'written' if result.data else 'no_change'}")
         except Exception as e:
-            print(f"[warn] upsert_memories key={key}: {e}")
+            print(f"[warn] upsert_memories target={status} failed: {type(e).__name__}")
 
 #: A parent message shorter than this rarely carries a durable fact. "嗯"、
 #: "好的"、"谢谢" are the common case, and running an extraction over them is a
 #: model call spent to be told there is nothing to remember.
 MEMORY_MIN_USER_CHARS = int(os.getenv("MEMORY_MIN_USER_CHARS", "12"))
+
+# These signals only admit the message to extraction; they are not facts.
+_SHORT_SIGNAL = re.compile(
+    r"不要|不再|不想|不[打骂罵]|不喜[欢歡]|拒[绝絕]|[讨討][厌厭]|偏好|喜[欢歡]|感[兴興]趣|"
+    r"[总總]是|[总總][爱愛]|常常|[经經]常|每天|每晚|最近|每次|一直|[过過]敏|"
+    r"[链鏈連]接|連結|以后|以後|[记記]住|[坚堅]持|[习習][惯慣]|"
+    r"\b(?:always|often|allergic|prefers?|loves?|never|no spanking|links?)\b", re.I,
+)
+
+
+def explicit_link_preference(text: str) -> dict | None:
+    """A direct format correction, not an endorsement of any product."""
+    text = text.strip().rstrip("。.!！")
+    if not re.fullmatch(
+        r"(?:(?:请|請|麻烦|麻煩)?(?:直接)?(?:给我|給我|发我|發我|我要的是|我想要|我要|我需要)"
+        r"(?:直接)?(?:产品|商品|购买|购物|產品|購買|購物)(?:的)?(?:链接|連結|鏈接)|"
+        r"(?:please |i want |i need |give me |send me )(?:the |direct )?(?:product|purchase) links?)",
+        text, re.I,
+    ):
+        return None
+    return {"category": "preference", "key": "shopping/direct_links",
+            "value": "推荐商品时偏好直接提供商品链接", "confidence": 1.0}
 
 
 def worth_extracting(history: list[dict]) -> bool:
@@ -974,7 +1025,9 @@ def worth_extracting(history: list[dict]) -> bool:
     text = (latest.get("text") or "").strip()
     if text == "[图片]":
         return False
-    return len(text) >= MEMORY_MIN_USER_CHARS
+    return len(text) >= MEMORY_MIN_USER_CHARS or (
+        runtime.alpha_features_available() and bool(_SHORT_SIGNAL.search(text))
+    )
 
 
 # Default gap before checking back, when the parent didn't give a date. Without
@@ -1688,12 +1741,45 @@ async def load_standing_memories(
 
 async def get_recalled_memory_context(
     user_id: Optional[str], query: str = "", *, target_child_id: Optional[str] = None,
+    include_unassigned: bool = False,
 ) -> str:
     """The ranked memories without the standing ones, for a pipeline that
     renders those separately (see `get_standing_context`)."""
-    return await get_memory_context(
+    active = get_memory_context(
         user_id, query, include_standing=False, target_child_id=target_child_id,
     )
+    if not (include_unassigned and user_id and not target_child_id and runtime.alpha_features_available()):
+        return await active
+    confirmed, reports = await asyncio.gather(active, _unassigned_context(user_id, query))
+    return "\n".join(filter(None, [confirmed, reports]))
+
+
+async def _unassigned_context(uid: str, query: str) -> str:
+    """Chat only. Never send provisional observations to the feed or a new profile."""
+    try:
+        sb = runtime.get_supabase()
+        if not sb:
+            return ""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+        result = await anyio.to_thread.run_sync(
+            lambda: sb.table("user_memories").select("value,updated_at")
+            .eq("user_id", uid).eq("status", PENDING_CHILD).eq("category", "child_state")
+            .is_("child_id", "null").gte("updated_at", cutoff)
+            .order("updated_at", desc=True).limit(MEMORY_FETCH_LIMIT).execute()
+        )
+        overview = re.search(r"了解.{0,12}多少|记得.{0,8}(?:什么|哪些)|了解我家|記得.{0,8}哪些|what do you (?:know|remember)", query, re.I)
+        picked = context_budget.select_memories(
+            [{"text": r["value"], "updated_at": r["updated_at"]} for r in result.data or []], query,
+            top_k=8 if overview else context_budget.MEMORY_TOP_K,
+        )
+        if not picked:
+            return ""
+        return "家长曾描述（孩子归属未确认；仅作回顾，不推测身份、年龄或现状）：\n" + "\n".join(
+            f"- {r['updated_at'][:10]} {r['text']}" for r in picked
+        )
+    except Exception as exc:
+        print(f"[memory] pending_read_failed={type(exc).__name__}")
+        return ""
 
 
 def render_standing(values: list[str]) -> str:

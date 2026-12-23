@@ -166,7 +166,7 @@ def core(context_hints: dict, ports: CorePorts, uid: Optional[str] = None) -> Fa
 
 async def enrich(
     state: FamilyState, ports: CorePorts, *, ttl_s: float = DEFAULT_TTL_S,
-    target_child_id: Optional[str] = None,
+    target_child_id: Optional[str] = None, query: str | None = None,
 ) -> FamilyState:
     """The expensive half: long-term memories and due follow-ups.
 
@@ -179,8 +179,12 @@ async def enrich(
         return state
 
     cache_key = (uid, target_child_id or "")
+    # Keep only the last query's ranking per account/scope, never the query text.
+    fingerprint = state.fingerprint
+    if query is not None:
+        fingerprint += ":" + hashlib.sha256(query.encode()).hexdigest()
     cached = _cache.get(cache_key)
-    if cached and cached[0] == state.fingerprint and cached[2] > time.monotonic():
+    if cached and cached[0] == fingerprint and cached[2] > time.monotonic():
         hit = cached[1]
         # Re-keyed onto this turn's core rather than returned as-is: the cached
         # entry only supplies the two blocks it was cached for, so a locale
@@ -196,9 +200,10 @@ async def enrich(
 
     token = _reads.start(uid)
     scope = {"target_child_id": target_child_id} if target_child_id else {}
+    ranking = {} if query is None else {"query": query, "include_unassigned": not state.child_profiles}
     standing_block, memory_block, follow_up_block = await asyncio.gather(
         ports.standing_context(uid, **scope),
-        ports.memory_context(uid, **scope),
+        ports.memory_context(uid, **scope, **ranking),
         ports.follow_up_context(uid, **scope),
     )
     if not _reads.current(uid, token):
@@ -220,7 +225,7 @@ async def enrich(
         enriched=True,
         cache_hit=False,
     )
-    _cache[cache_key] = (state.fingerprint, enriched, time.monotonic() + ttl_s)
+    _cache[cache_key] = (fingerprint, enriched, time.monotonic() + ttl_s)
     return enriched
 
 
@@ -325,6 +330,33 @@ def _evidence_supports_fact(item: dict, quote: str, child: dict, children: list[
         return described.subcategory == quoted.subcategory
     # Bare quote lookups and legacy label-only rows have no prose to compare.
     return not value or (value == item.get("key") and value.isascii() and value.isidentifier())
+
+
+def _parent_proof(item: dict, parent_text: str) -> bool:
+    """A quote is transient evidence, not another copy of the transcript."""
+    proof = str(item.get("parent_evidence") or "").strip()
+    value = str(item.get("value") or item.get("note") or "").strip()
+    if len(proof) < 2 or proof not in parent_text or not value or len(value) > 240:
+        return False
+    if _conflicting_claim(proof, value):
+        return False
+    shared = _fact_pieces(value) & _fact_pieces(proof)
+    return value in proof or bool(shared - {"我们", "家长", "希望", "经常", "总是", "今天", "可以", "他们"})
+
+
+_OTHER_OR_PRIVATE = re.compile(
+    r"别人|別人|朋友|邻居|鄰居|同事|亲戚|親戚|帖子|群里|群裡|转述|假如|假设|如果|"
+    r"不要记|别记|不要記|忘掉|不保存|叫做|名字|出生|生日|月龄|月齡|\d+\s*(?:个?月|岁|歲)|"
+    r"@|https?://|\d{5}|\b(?:friend|someone|neighbor|post|hypothetical|birthday|months? old|years? old|forget)\b", re.I,
+)
+
+
+def _pending_report(item: dict, parent_text: str) -> bool:
+    # Never weaken evidence rules for allergies, constraints, or a named child.
+    return (item.get("category") == "child_state" and not item.get("child_evidence")
+            and not _OTHER_OR_PRIVATE.search(parent_text)
+            and not _OTHER_OR_PRIVATE.search(str(item.get("value") or ""))
+            and not _conflicting_claim(parent_text, item["value"]))
 
 
 def _unquoted_memory_scope(item: dict, parent_text: str, children: list[dict]) -> tuple[bool, Optional[str]]:
@@ -450,6 +482,17 @@ async def extract_and_upsert_memories(
                 return False
         return _extractions.current(user_id, token)
 
+    alpha = guarded and family_store.runtime.alpha_features_available()
+    if alpha and (explicit := family_store.explicit_link_preference(parent_text)):
+        if await still_current():
+            try:
+                await family_store.upsert_memories(
+                    [explicit], user_id=user_id, child_id=None, source_type=source_type, source_id=source_id,
+                )
+            finally:
+                _evict(user_id)
+        return
+
     if family_store.is_explicit_resolution(parent_text):
         try:
             children = await family_store.load_children(user_id)
@@ -503,7 +546,11 @@ async def extract_and_upsert_memories(
         grounded = brain_v2.ground_turn(history, parent_text, children)
         # Neither a model's guessed scope nor a one-child roster is evidence
         # for writing, retiring or scheduling against a different subject.
+        if alpha:
+            print(f"[memory] candidates={len(memories)} followups={len(extracted.get('follow_ups', [])) if isinstance(extracted, dict) else 0}")
         if grounded.unbound_facts or (grounded.ambiguous and len(children) == 1):
+            if alpha:
+                print("[memory] skipped=ambiguous_subject")
             return
         # Check the parent's complete statements, not a model-selected excerpt.
         # The extractor also sees previous turns and may repeat an older claim.
@@ -533,7 +580,15 @@ async def extract_and_upsert_memories(
             if retire_rows:
                 await family_store.retire_memories(retire_rows, user_id=user_id)
             grouped: dict[Optional[str], list[dict]] = {}
+            reports = []
             for item in memories:
+                if alpha and not _parent_proof(item, parent_text):
+                    print("[memory] skipped=unsupported")
+                    continue
+                if (alpha and not children and not grounded.ambiguous and not grounded.corrected
+                        and _pending_report(item, parent_text) and not contradicts(None, item.get("value"))):
+                    reports.append(item)
+                    continue
                 child_id = _memory_child_id(item, parent_text, children)
                 # Never turn a rejected quote into an unscoped household fact.
                 if not child_id and item.get("child_evidence"):
@@ -541,6 +596,8 @@ async def extract_and_upsert_memories(
                 if not item.get("child_evidence"):
                     allowed, inferred_child = _unquoted_memory_scope(item, parent_text, children)
                     if not allowed:
+                        if alpha:
+                            print("[memory] skipped=scope")
                         continue
                     child_id = inferred_child
                 if contradicts(child_id, item.get("value")):
@@ -552,6 +609,11 @@ async def extract_and_upsert_memories(
                     continue
                 grouped.setdefault(child_id, []).append(
                     {k: v for k, v in item.items() if k != "child_evidence"}
+                )
+            if reports and await still_current():
+                await family_store.upsert_memories(
+                    reports, user_id=user_id, child_id=None, source_type="chat",
+                    source_id=source_message_id, pending=True,
                 )
             for child_id, rows in grouped.items():
                 if not await still_current():
@@ -567,6 +629,9 @@ async def extract_and_upsert_memories(
         if isinstance(extracted, dict):
             follow_ups = []
             for item in extracted.get("follow_ups", []):
+                if alpha and not _parent_proof(item, parent_text):
+                    print("[memory] skipped=followup_unsupported")
+                    continue
                 if family_store.resolved_topic(parent_text, str(item.get("topic") or "")):
                     continue
                 child_id = _memory_child_id(item, parent_text, children)
@@ -595,7 +660,7 @@ async def extract_and_upsert_memories(
                 temporal_context=temporal_context, children=children,
             )
     except Exception as e:
-        print(f"[warn] family: extract_and_upsert_memories: {e}")
+        print(f"[warn] family: extract_and_upsert_memories: {type(e).__name__}")
     finally:
         if writing:
             _evict(user_id)

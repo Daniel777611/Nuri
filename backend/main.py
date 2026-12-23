@@ -4069,14 +4069,29 @@ def _active_card_id(turn: "_Turn") -> str:
     Falls back to the session field for the anonymous sessions that predate
     this and still carry one.
     """
+    alpha = runtime.alpha_features_available()
+
+    def fresh(row):
+        if not alpha:
+            return True
+        opened = core_temporal.parse_created_at(row.get("created_at"))
+        current = core_temporal.parse_created_at(turn.user_msg.get("created_at"))
+        clock = current or turn.temporal.server_utc
+        return opened is not None and timedelta(0) <= clock - opened <= timedelta(hours=24)
+
     for m in reversed(turn.msgs or []):
         transition = m.get("transition") or {}
         if transition.get("kind") == CARD_OPENED and transition.get("card_id"):
+            if m.get("session_id") and turn.session.get("id") and m["session_id"] != turn.session["id"]:
+                continue
+            if not fresh(m):
+                return ""
             card_id = str(transition["card_id"])
             if transition.get("context"):
                 _remember_marker_context(card_id, str(transition["context"]))
             return card_id
-    return turn.session.get("source_card_id") or ""
+    legacy = turn.session.get("source_card_id")
+    return legacy if legacy and fresh(turn.session) else ""
 
 
 async def _append_card_marker(session_id: str, card_id: str, extra: Optional[dict] = None) -> None:
@@ -6033,7 +6048,8 @@ async def _reply_context_four_model(
     ports = _core_ports()
     turn_ports = replace_dataclass(
         ports,
-        settings={**ports.settings, "product_turn": _is_product_turn(body, turn)},
+        settings={**ports.settings, "product_turn": _is_product_turn(body, turn),
+                  "rank_chat_memories": runtime.alpha_features_available()},
         conversation_state=lambda sid: _turn_state(turn, sid, ports.conversation_state),
         age_label=lambda birth: core_family_store.stage_label(birth, on=local_day),
         age_months=lambda birth: core_family_store.age_in_months(birth, on=local_day),
@@ -6912,7 +6928,9 @@ async def post_message(
         if rc is not None:
             background_tasks.add_task(_after_turn, rc, turn, session_id)
 
-    if ai_message_created and oai and turn.owner_uid and product is None:
+    if ai_message_created and oai and turn.owner_uid and (
+        product is None or (runtime.alpha_features_available() and core_family_store.explicit_link_preference(body.text or ""))
+    ):
         background_tasks.add_task(
             core_family.extract_and_upsert_memories,
             turn.msgs + [ai_msg], turn.owner_uid, session_id,
@@ -7064,7 +7082,9 @@ async def post_message_stream(
                 finished["metrics_reply"] = ai_text
                 if rc is not None:
                     finished["rc"] = rc
-            if ai_message_created and oai and turn.owner_uid and product is None:
+            if ai_message_created and oai and turn.owner_uid and (
+                product is None or (runtime.alpha_features_available() and core_family_store.explicit_link_preference(body.text or ""))
+            ):
                 finished["memory_args"] = (
                     turn.msgs + [ai_msg], turn.owner_uid, session_id,
                 )
@@ -7351,13 +7371,14 @@ async def list_memories(uid: str = Depends(_req_uid)):
     if not sb:
         raise HTTPException(503, "Memory storage is unavailable")
     try:
-        res = await anyio.to_thread.run_sync(
-            lambda: sb.table("user_memories")
-            .select("id,child_id,category,value,updated_at")
-            .eq("user_id", uid).eq("status", "active")
-            .order("updated_at", desc=True)
-            .execute()
-        )
+        def read_memories():
+            q = sb.table("user_memories").select("id,child_id,category,value,updated_at,status").eq("user_id", uid)
+            if runtime.alpha_features_available():
+                q = q.in_("status", ["active", core_family_store.PENDING_CHILD])
+            else:
+                q = q.eq("status", "active")
+            return q.order("updated_at", desc=True).execute()
+        res = await anyio.to_thread.run_sync(read_memories)
     except Exception as exc:
         raise HTTPException(503, "Memory storage is temporarily unavailable") from exc
     return [
@@ -7366,7 +7387,8 @@ async def list_memories(uid: str = Depends(_req_uid)):
             "child_id": row.get("child_id"),
             # Standing facts apply to every reply; the rest are background.
             "standing": row.get("category") == core_family_store.STANDING_CATEGORY,
-            "text": (row.get("value") or "").strip(),
+            "text": ("[孩子归属待确认] " if row.get("status") == core_family_store.PENDING_CHILD else "")
+                    + (row.get("value") or "").strip(),
             "updated_at": row.get("updated_at"),
         }
         for row in (res.data or [])
