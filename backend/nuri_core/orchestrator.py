@@ -171,6 +171,25 @@ async def run_turn_context(
 
     # ── wave 2 ────────────────────────────────────────────────────────────
     with trace.stage("dialogue"):
+        instruction = grounding.instruction()
+        if (uid and ports.settings.get("profile_inventory") and verdict.tier == "none"
+                and not grounding.corrected and brain_v2.asks_for_family_profile(user_text)):
+            # Only the reply sees this roster. Never send a sibling's name,
+            # birth date, allergies or notes to the search/routing branch.
+            if not children:
+                instruction = (
+                    "此账号目前没有孩子档案，不代表家里没有孩子。区分聊天所知和档案事实，"
+                    "不要从帖子、旧回复猜测年龄或人数。可提示在个人资料中添加孩子，不必再填整份问卷。"
+                )
+            else:
+                instruction = (
+                    f"此账号有 {len(children)} 份孩子档案，不等于家庭实际人数。"
+                    "按档案逐个回答，区分预产期与生日；已记录的事实不要重问。"
+                    "不混用不同孩子的情况。个人资料可编辑，以用户最新更正为准。"
+                )
+                if len(children) > 1 or not grounding.child:
+                    roster = [{k: c.get(k) for k in ("nickname", "birth_date", "gender")} for c in children]
+                    enriched = replace(enriched, profile_block=ports.profile_ctx(context_hints or {}, roster))
         reply_mode = ""
         focus = ""
         if verdict.tier == "none":
@@ -190,7 +209,7 @@ async def run_turn_context(
             turn_count=sum(
                 1 for m in history if (m or {}).get("role") == "user"
             ),
-            turn_instruction=grounding.instruction() + focus,
+            turn_instruction=instruction + focus,
             reply_mode=reply_mode,
             suppress_proactive=(
                 bool(focus) or grounding.ambiguous or grounding.corrected or grounding.direct_task

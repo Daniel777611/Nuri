@@ -672,6 +672,8 @@ class UserUpdate(BaseModel):
     info_source:        Optional[str]  = None
     content_frequency:  Optional[str]  = None
     onboarding_completed: Optional[bool] = None
+    # Write receipt, never a column in users. Missing = legacy, [] = explicit skip.
+    onboarding_child_ids: Optional[List[str]] = Field(default=None, max_length=100)
 
     @field_validator("top_concerns", mode="before")
     @classmethod
@@ -1799,7 +1801,16 @@ async def update_me(body: UserUpdate, uid: str = Depends(_req_uid)):
     )
     if not res.data:
         raise HTTPException(404, "user not found")
-    updates = {k: v for k, v in body.dict(exclude_unset=True).items() if v is not None}
+    updates = body.model_dump(exclude_unset=True, exclude_none=True, exclude={"onboarding_child_ids"})
+    expected = body.onboarding_child_ids
+    if expected is not None:
+        if not body.onboarding_completed or len(set(expected)) != len(expected) or any(not i.strip() for i in expected):
+            raise HTTPException(422, "Invalid onboarding receipt")
+        if expected:
+            # Never query arbitrary ids: only compare with the authenticated family's rows.
+            own = {str(row["id"]) for row in await list_children(uid)}
+            if not own.issuperset(expected):
+                raise HTTPException(409, "Child profile not confirmed; reload before finishing")
     if "nickname" in updates and exceeds_chinese_name_limit(updates["nickname"]):
         old_name = (res.data[0].get("nickname") or "").strip()
         if updates["nickname"].strip() != old_name:
@@ -1807,15 +1818,19 @@ async def update_me(body: UserUpdate, uid: str = Depends(_req_uid)):
         # An old client may echo a legacy name when it saves another field.
         del updates["nickname"]
     if updates:
-        await anyio.to_thread.run_sync(
+        result = await anyio.to_thread.run_sync(
             lambda: sb.table("users").update(updates).eq("id", uid).execute()
         )
         core_family.invalidate(uid)
+        # Supabase returns the persisted row. Never acknowledge a synthetic
+        # merge of the request body with the pre-write profile.
+        if (not result.data or result.data[0].get("id") != uid
+                or any(result.data[0].get(k) != v for k, v in updates.items())):
+            raise HTTPException(503, "Profile update could not be confirmed")
         if "nickname" in updates:
             # Meeting D01: the community name and the account name are one.
             await community.sync_name_from_account(uid, updates["nickname"])
-    doc = {**res.data[0], **updates}
-    return _to_public(doc)
+    return _to_public(result.data[0] if updates else res.data[0])
 
 # ── Children ──────────────────────────────────────────────────────────────────
 def _child_payload(body: ChildCreate) -> dict:
@@ -6049,6 +6064,7 @@ async def _reply_context_four_model(
     turn_ports = replace_dataclass(
         ports,
         settings={**ports.settings, "product_turn": _is_product_turn(body, turn),
+                  "profile_inventory": runtime.alpha_features_available(),
                   "rank_chat_memories": runtime.alpha_features_available()},
         conversation_state=lambda sid: _turn_state(turn, sid, ports.conversation_state),
         age_label=lambda birth: core_family_store.stage_label(birth, on=local_day),
@@ -7378,10 +7394,18 @@ async def list_memories(uid: str = Depends(_req_uid)):
             else:
                 q = q.eq("status", "active")
             return q.order("updated_at", desc=True).execute()
-        res = await anyio.to_thread.run_sync(read_memories)
+        profiles = []
+        if runtime.alpha_features_available():
+            res, (profile, children) = await asyncio.gather(
+                anyio.to_thread.run_sync(read_memories),
+                core_family_store.load_profile(uid, include_child_ids=True),
+            )
+            profiles = core_family_store.profile_memories(profile, children)
+        else:
+            res = await anyio.to_thread.run_sync(read_memories)
     except Exception as exc:
         raise HTTPException(503, "Memory storage is temporarily unavailable") from exc
-    return [
+    return profiles + [
         {
             "id": row.get("id"),
             "child_id": row.get("child_id"),
@@ -7399,6 +7423,8 @@ async def list_memories(uid: str = Depends(_req_uid)):
 @api.delete("/memories/{memory_id}", status_code=204)
 async def forget_memory(memory_id: str, uid: str = Depends(_req_uid)):
     """Delete outright rather than archive: the parent asked NURI to forget."""
+    if memory_id.startswith("profile:"):
+        raise HTTPException(409, "Edit or remove this record in the family profile")
     sb = _get_supabase()
     if not sb:
         raise HTTPException(503, "Memory storage is unavailable")

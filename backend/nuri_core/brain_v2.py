@@ -404,6 +404,27 @@ def _other_subject_end(text: str, spans: list[tuple[int, int, int]]) -> int:
     return last
 
 
+_HOUSEHOLD = r"(?:我(?:们|們)?家(?:的)?|我(?:们|們)?的)(?:家庭|家人|小孩|孩子|宝宝|寶寶|娃)?[们們]?"
+_PROFILE_QUERY = re.compile(
+    rf"(?:你)?(?:现在|現在|目前)?(?:对|對|关于|關於){_HOUSEHOLD}(?:的情况)?"
+    r"你?(?:都|还|還|目前|现在|現在)?(?:了解|知道|记得|記得)(?:了|有)?"
+    r"(?:哪些|什么|什麼|多少|到什么程度)?(?:信息|情况|情況|资料|資料|事)?"
+    rf"|(?:你)?(?:还|還|都|现在|現在)?(?:知道|记得|記得|了解|说说|說說|列出|总结一下|看看)?{_HOUSEHOLD}"
+    r"(?:的)?(?:(?:有)?[几幾][个個](?:小孩|孩子|宝宝|寶寶|娃)|(?:家庭|孩子)?(?:成员|成員|档案|檔案|资料|資料|基本信息)"
+    r"|(?:分别|分別|都|各)?(?:叫什么名字|叫什么|叫什麼名字|叫什麼|多大|幾歲|几岁|几个月|幾個月|生日是哪天)"
+    r"|(?:哪些|什么|什麼|多少)(?:信息|资料|資料|情况|情況|事)?)"
+    r"|(?:你知道)?我有[几幾][个個](?:孩子|小孩|宝宝|寶寶|娃)"
+    r"|what do you (?:know|remember) about my (?:family|kids|children|baby|child)"
+    r"|how many (?:kids|children) do i have|how old are my (?:kids|children)|who are my (?:kids|children)", re.I,
+)
+
+
+def asks_for_family_profile(text: str) -> bool:
+    """Inventory only. Do not un-scope a sibling's care or a third-party question."""
+    question = str(text or "").strip().rstrip("。？?！!. 了吗嗎呢啊吧")
+    return bool(_PROFILE_QUERY.fullmatch(question))
+
+
 def ground_turn(history: Sequence[dict], user_text: str, children: Sequence[dict]) -> TurnGrounding:
     text = str(user_text or "").strip()
     rows = list(children or [])

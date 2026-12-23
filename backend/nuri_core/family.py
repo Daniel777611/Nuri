@@ -85,7 +85,7 @@ def _fingerprint(profile: dict, children: list) -> str:
         "|".join(
             str(profile.get(k) or "")
             for k in ("nickname", "city", "parent_role", "hobbies",
-                      "help_preference", "info_source", "concern_other")
+                      "help_preference", "info_source", "concern_other", "content_frequency")
         ),
         ",".join(sorted(str(c) for c in (profile.get("top_concerns") or []))),
     ]

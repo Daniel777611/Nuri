@@ -56,6 +56,9 @@ CONCERN_LABELS = {
 # Onboarding asks the parent how they want to be answered, so these map to
 # instructions rather than to descriptions.
 HELP_PREF_LABELS = {
+    "empathy": "希望先被理解，先回应感受",
+    "solution": "希望一起想办法，给出具体选择",
+    "both": "既希望被理解，也希望一起想办法",
     "research": "希望看到专业研究和知识依据，可以适度引用理论",
     "experience": "希望听到真实家长的经验分享，多用具体情境而不是理论",
     "analysis": "希望一步一步分析原因，先讲清楚为什么再给做法",
@@ -66,6 +69,10 @@ INFO_SOURCE_LABELS = {
     "parents": "其他家长经验", "all": "都会参考",
 }
 GENDER_LABELS = {"boy": "男孩", "girl": "女孩"}
+FREQUENCY_LABELS = {
+    "daily": "每天一次", "weekly_2_3": "每周 2～3 次",
+    "weekly": "每周一次", "on_demand": "有需要时再推播",
+}
 
 
 _ENGLISH_MONTHS = (
@@ -419,7 +426,8 @@ def attach_loaded_recommendation_context(context: dict, profile: dict, children:
     return context
 
 
-def profile_ctx(row: dict, children: Optional[list] = None, *, on: Optional[date] = None) -> str:
+def profile_ctx(row: dict, children: Optional[list] = None, *, on: Optional[date] = None,
+                for_display: bool = False) -> str:
     """Turn the onboarding answers into a prompt block, so NURI knows who it's
     talking to from the first reply instead of only picking this up once enough
     chat history has accumulated.
@@ -433,7 +441,9 @@ def profile_ctx(row: dict, children: Optional[list] = None, *, on: Optional[date
         parts.append(f"称呼：{nickname}")
     role = PARENT_ROLE_LABELS.get(row.get("parent_role"))
     if role:
-        parts.append(f"身份：{role}")
+        parts.append(f"档案角色：{role}")
+        if not for_display and row.get("parent_role") == "mom":
+            parts.append("该角色可能来自旧版默认值，优先用昵称，勿断言用户是妈妈；若被问及，只说明档案设置，以本人纠正为准")
     city = (row.get("city") or "").strip()
     if city:
         parts.append(f"所在城市：{city}")
@@ -447,10 +457,13 @@ def profile_ctx(row: dict, children: Optional[list] = None, *, on: Optional[date
 
     hobbies = (row.get("hobbies") or "").strip()
     if hobbies:
-        parts.append(f"没带孩子时喜欢：{hobbies}")
+        parts.append(f"兴趣或家庭习惯：{hobbies}")
     info_source = INFO_SOURCE_LABELS.get(row.get("info_source"))
     if info_source:
         parts.append(f"比较信任的信息来源：{info_source}")
+    frequency = FREQUENCY_LABELS.get(row.get("content_frequency"))
+    if frequency:
+        parts.append(f"内容频率偏好：{frequency}")
 
     child_parts: list[str] = []
     has_confirmed_child_fact = False
@@ -468,12 +481,14 @@ def profile_ctx(row: dict, children: Optional[list] = None, *, on: Optional[date
         if age:
             has_confirmed_child_fact = True
             desc.append(f"已确认出生日期：{birth_date}")
-            desc.append(f"当前年龄：{age}")
+            if not for_display:
+                desc.append(f"当前年龄：{age}")
         elif expecting:
             # A due date the parent saved: the baby is not born yet.
             has_confirmed_child_fact = True
             desc.append(f"预产期：{birth_date}")
-            desc.append(expecting)
+            if not for_display:
+                desc.append(expecting)
         gender = GENDER_LABELS.get(child.get("gender"))
         if gender:
             desc.append(gender)
@@ -483,12 +498,12 @@ def profile_ctx(row: dict, children: Optional[list] = None, *, on: Optional[date
         notes = (child.get("notes") or "").strip()
         if notes:
             desc.append(notes)
-        if desc:
+        if desc or name:
             child_parts.append(
-                f"孩子{('（' + name + '）') if name else ''}：{'，'.join(desc)}"
+                f"孩子{('（' + name + '）') if name else ''}" + ("：" + "，".join(desc) if desc else "")
             )
 
-    if has_confirmed_child_fact:
+    if has_confirmed_child_fact and not for_display:
         parts.append(
             "资料使用规则：以下结构化孩子资料是账号中当前已确认的信息；"
             "若与旧对话摘要或长期记忆冲突，以这里为准。已有的姓名、出生日期、"
@@ -498,14 +513,36 @@ def profile_ctx(row: dict, children: Optional[list] = None, *, on: Optional[date
 
     block = "；".join(parts)
     help_pref = HELP_PREF_LABELS.get(row.get("help_preference"))
-    if help_pref:
+    if help_pref and for_display:
+        block = "；".join(filter(None, [block, "回答偏好：" + help_pref]))
+    elif help_pref:
         block += f"\n这位家长{help_pref}。在不违反上述规则的前提下，按这个偏好来组织回答。"
     return block
 
 PROFILE_FIELDS = (
     "nickname,city,parent_role,top_concerns,concern_other,hobbies,"
-    "help_preference,info_source"
+    "help_preference,info_source,content_frequency"
 )
+
+
+def profile_memories(profile: dict, children: list[dict]) -> list[dict]:
+    """Live projection, not mutable chat facts: no stale copies or extraction lag."""
+    rows = []
+
+    def add(key, text, child_id=None):
+        if text:
+            rows.append({
+                "id": "profile:" + key, "child_id": child_id, "text": text,
+                "standing": False, "source": "onboarding", "deletable": False,
+                "editable_in": "profile", "updated_at": None,
+            })
+
+    add("parent", profile_ctx(profile, for_display=True))
+    for child in children:
+        cid = str(child.get("id") or "")
+        if cid:
+            add("child:" + cid, profile_ctx({}, [child], for_display=True), cid)
+    return rows
 
 
 class ProfileStorageUnavailable(RuntimeError):

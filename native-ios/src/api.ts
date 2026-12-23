@@ -1287,7 +1287,8 @@ export const api = {
   },
   /** What NURI remembers about this family; `standing` rows apply to every reply. */
   listMemories: () =>
-    req<{ id: string; child_id: string | null; standing: boolean; text: string; updated_at: string }[]>(
+    req<{ id: string; child_id: string | null; standing: boolean; text: string; updated_at: string | null;
+      source?: string; deletable?: boolean; editable_in?: string }[]>(
       `/memories`,
     ),
   forgetMemory: (memoryId: string) =>

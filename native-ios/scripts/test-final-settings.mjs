@@ -60,6 +60,7 @@ function screen(path,params={},options={}){
   "@/src/appleSignIn":{canUseNativeAppleSignIn:()=>false},
   "@/src/components/AppleSignInButton":{default:"AppleSignInButton",__esModule:true},
   "@/src/components/LocalActivityAreaSettings":{default:"LocalActivityAreaSettings",__esModule:true},
+  "@/src/components/MemoriesSection":{default:"MemoriesSection",__esModule:true},
   "@/src/components/NearbyEventsSettings":{NearbyEventsSettings:"NearbyEventsSettings"},
   "@/src/components/NearbyLocationSetting":{NearbyLocationSetting:"NearbyLocationSetting"},
   "@/src/nearbyEvents":{nearbyEventsAvailable:()=>options.nativeNearby??false,nearbyNotificationSettingsChanged:async()=>{}},
@@ -68,6 +69,44 @@ function screen(path,params={},options={}){
  if(options.pushBridge)deps["@/src/nativePush"]=options.pushBridge;
  const Component=load(path,deps).default;let tree;return{calls,routes,render:()=>tree=r.render(Component),find:id=>find(tree,id),kind:type=>walk(tree).find(n=>n.type===type),changeAccount:()=>owner++,setConsent:value=>consent=value,unmount:r.unmount,settle:async()=>{for(let i=0;i<5;i++){await tick();tree=r.render(Component);}return tree;}};
 }
+test("web settings open family memory and expose profile correction without deleting chat", async()=>{
+ const main=screen("app/(tabs)/profile.tsx",{}, {os:"web"});
+ const page=screen("app/(tabs)/profile.tsx",{section:"memories"},{os:"web"});
+ try{
+   main.render();await main.settle();
+   main.find("profile-section-memories").props.onPress();
+   assert.equal(main.routes.at(-1).params.section,"memories");
+   page.render();await page.settle();
+   const actions=page.kind("MemoriesSection").props;
+   actions.onEdit(null);assert.equal(page.routes.at(-1).params.section,"personal");
+   actions.onEdit("child-fixture");assert.equal(page.routes.at(-1).params.id,"child-fixture");
+   actions.onAdd();assert.equal(page.routes.at(-1),"/child/new");
+   actions.onPreferences();assert.equal(page.routes.at(-1).params.section,"preferences");
+ }finally{main.unmount();page.unmount();}
+});
+test("family records are editable at source, unlike forgettable messages", async()=>{
+ const r=runner(),capture=()=>1,current=ticket=>ticket===1;
+ const rows=[
+   {id:"profile:parent",child_id:null,text:"Parent",source:"onboarding",deletable:false},
+   {id:"m1",text:"A saved chat note",standing:false},
+ ];
+ const Component=load("src/components/MemoriesSection.tsx",{
+   react:r.react,"react/jsx-runtime":runtime,"react-native":{View:"View",Pressable:"Pressable"},
+   "@/src/api":{api:{listMemories:async()=>rows}},
+   "@/src/useAccountState":{useAccountScope:()=>({capture,current}),useAccountState:r.react.useState},
+   "@/src/i18n":{useT:()=>({locale:"en"})},"@/src/uiux48/Theme":{useNuriTheme:()=>({})},
+   "@/src/uiux48/Primitives":{InlineState:"InlineState",NuriText:"Text"},
+   "@/src/components/ConfirmDialog":{default:"ConfirmDialog",__esModule:true},
+ }).default;
+ const render=()=>r.render(()=>Component({}));
+ try {
+   render();await tick();const tree=render();
+   assert.ok(find(tree,"memory-edit-profile:parent"));
+   assert.equal(find(tree,"memory-forget-profile:parent"),undefined);
+   assert.ok(find(tree,"memory-forget-m1"));
+   assert.ok(find(tree,"memory-add-child"));
+ }finally{r.unmount();}
+});
 test("Alpha settings manage the activity area once while legacy and other flavors use their own boundaries", async()=>{
  const originalFlavor=process.env.EXPO_PUBLIC_RELEASE_FLAVOR,originalFlag=process.env.EXPO_PUBLIC_LOCAL_ACTIVITIES_TEST;
  const screens=[];

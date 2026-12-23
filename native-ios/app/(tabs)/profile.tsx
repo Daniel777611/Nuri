@@ -41,6 +41,7 @@ import { prepareChatImage } from "@/src/chatImageInput";
 import { personalAvatarAvailable, readPersonalAvatar, savePersonalAvatar } from "@/src/personalAvatar";
 import { CHINESE_NAME_TOO_LONG, chineseDisplayNameLimitMessage, isChineseDisplayNameTooLong } from "@/src/profileDisplayName";
 import LocalActivityAreaSettings from "@/src/components/LocalActivityAreaSettings";
+import MemoriesSection from "@/src/components/MemoriesSection";
 import { NearbyEventsSettings } from "@/src/components/NearbyEventsSettings";
 import { NearbyLocationSetting } from "@/src/components/NearbyLocationSetting";
 import { localActivitiesEnabled, localActivityTitle } from "@/src/localActivities";
@@ -299,6 +300,7 @@ export default function Profile() {
   return <View style={{flex:1}}>
     {section==="main"?<CardList testID="profile-card-stack" contentContainerStyle={{gap:0}}>
       {row(copy("个人信息","Personal information"),"personal")}{row(copy("孩子信息","Children"),"children")}{row(copy("家庭偏好","Family preferences"),"preferences")}
+      {Platform.OS === "web" ? row(copy("家庭记忆","Family memory"),"memories") : null}
       {showNativeNearby ? <NearbyLocationSetting owner={typeof me?.id === "string" ? me.id : ""} /> : null}
       {showLocalActivities || showNativeNearby ? row(localActivityTitle(locale), "nearby") : null}
       {process.env.EXPO_PUBLIC_RELEASE_FLAVOR==="live-alpha"?<MenuRow label={copy("社区偏好","Community preferences")} onPress={()=>router.push({pathname:"/community",params:{uiState:"preferences"}})} testID="profile-community-preferences" />:null}
@@ -309,6 +311,11 @@ export default function Profile() {
       <SettingsAction label={signingOut?copy("正在退出…","Signing out…"):copy("退出登录","Sign out")} disabled={signingOut} onPress={()=>setConfirmLogout(true)} testID="profile-logout-btn" />
     </CardList>:<CardList>
       {recommendationAreaPage ? <LocalActivityAreaSettings /> : notice}
+      {section === "memories" && Platform.OS === "web" ? <MemoriesSection
+        onEdit={childId => childId ? router.push({pathname:"/child/[id]",params:{id:childId,uiState:"edit"}}) : go("personal")}
+        onPreferences={() => go("preferences")}
+        onAdd={() => router.push("/child/new")}
+      /> : null}
       {showNativeNearby && !showLocalActivities && section === "nearby"
         ? <NearbyEventsSettings owner={me?.id ?? ""} profileCity={city} /> : null}
       {section==="personal"?<>

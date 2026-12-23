@@ -17,7 +17,7 @@ import { OnboardingKeyboardFooter, useOnboardingKeyboardVisible } from "@/src/ui
 import { isCurrentNativeRelease } from "@/src/release/currentNativeRelease";
 import { CHINESE_NAME_TOO_LONG, chineseDisplayNameLimitMessage, isChineseDisplayNameTooLong } from "@/src/profileDisplayName";
 
-type SetupError = "" | "load" | "delete" | "unconfirmed" | "save" | "invalid-edit" | "parent-name" | "parent-name-limit" | "incomplete-children";
+type SetupError = "" | "load" | "delete" | "unconfirmed" | "save" | "invalid-edit" | "parent-name" | "parent-name-limit" | "incomplete-children" | "empty-children";
 
 /** Replaces the retired topic/preferences tour. Navigation and editing are
  * local; only final Confirm completes setup through the real guarded API. */
@@ -45,6 +45,7 @@ export default function Onboarding() {
     : error === "invalid-edit" ? cn("请填写昵称并选择有效日期。", "Enter a nickname and choose a valid date.")
     : error === "parent-name" ? cn("请填写称呼，或跳过此步骤。", "Enter your name, or skip this step.")
     : error === "parent-name-limit" ? chineseDisplayNameLimitMessage(locale)
+    : error === "empty-children" ? cn("请填写孩子昵称和日期。如暂不添加，请点上方「跳过」。", "Enter a name and date, or tap Skip above to add a child later.")
     : error === "incomplete-children" ? cn("请补全孩子昵称和有效日期，或移除未填写的卡片。", "Complete each child's nickname and date, or remove the incomplete card.") : "";
   const initialParent = useRef<{ ticket: number; userId: string; value: ParentDraft } | null>(null);
   const progress = useRef<{ ticket: number; value: ChildSaveProgress } | null>(null);
@@ -171,9 +172,16 @@ export default function Onboarding() {
     try {
       if (!token || !await owns()) return;
       if (progress.current?.ticket !== ticket) throw new ChildSaveError("stale");
+      const receipt = progress.current.value;
       await persistOnboardingChildren(review, { api, progress: progress.current.value, owns,
         onConfirmed: (key, id) => { setReview(old => old.map(row => row.key === key ? { ...row, id } : row)); setRows(old => old.map(row => row.key === key ? { ...row, id } : row)); } });
       if (!await owns()) return;
+      const childIds = review.map(row => {
+        const saved = receipt.confirmed.get(row.key);
+        if (!saved?.id || saved.fingerprint !== childFingerprint(row)) throw new ChildSaveError("unconfirmed");
+        return saved.id;
+      });
+      if (receipt.pending || new Set(childIds).size !== childIds.length) throw new ChildSaveError("unconfirmed");
       if (parentCommitted && parentCommitted.gender !== original.value.gender) await saveParentGender(original.userId, parentCommitted.gender, owns);
       if (!await owns()) return;
       // Retired role/topic preferences are preserved. Gender is local and is
@@ -183,9 +191,10 @@ export default function Onboarding() {
       const profile: any = await api.updateMe({
         ...(parentCommitted ? { ...(!preserveLegacyName ? { nickname } : {}), city: parentCommitted.city.trim() } : {}),
         onboarding_completed: true,
+        onboarding_child_ids: childIds,
       });
       if (!await owns()) return;
-      if (profile?.onboarding_completed !== true) throw new Error("Completion unconfirmed");
+      if (profile?.onboarding_completed !== true || profile.id !== original.userId) throw new Error("Completion unconfirmed");
       if (!await auth.setOnboarded(true, { expectedToken: token, expectedGeneration: ticket })) throw new Error("Local completion unconfirmed");
       if (await owns()) router.replace("/(tabs)");
     } catch (failure) {
@@ -212,7 +221,11 @@ export default function Onboarding() {
       setParentCommitted({ ...parent }); setPage(1); return;
     }
     if (page === 1) {
-      try { setReview(committableChildDrafts(rows)); setPage(2); }
+      try {
+        const children = committableChildDrafts(rows);
+        if (!children.length) { setError("empty-children"); return; }
+        setReview(children); setPage(2);
+      }
       catch {
         setError("incomplete-children");
         const invalid = rows.find(row => !isBlankChildDraft(row) && !validChildDraft(row)), ticket = capture();

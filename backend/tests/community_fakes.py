@@ -81,11 +81,16 @@ class Query:
         self.filters, self.orders, self.limit_n = [], [], None
         self.op, self.payload, self.on_conflict, self.ignore_dup = "select", None, None, False
         self.embeds = {}
+        self.single_or_none = False
 
     # builder ------------------------------------------------------------
     def select(self, fields="*", **_k):
         for table, projection in re.findall(r"(\w+)\(([^()]+)\)", fields):
             self.embeds[table] = (Query(self.db, table), projection.split(","))
+        return self
+
+    def maybe_single(self):
+        self.single_or_none = True
         return self
 
     def _foreign_filter(self, method, key, value):
@@ -232,6 +237,9 @@ class Query:
                 item[table] = [{key: row.get(key) for key in projection}
                                for row in child._ordered(child._hits(related))]
             items.append(item)
+        if self.single_or_none:
+            assert len(items) <= 1
+            return SimpleNamespace(data=items[0] if items else None)
         return SimpleNamespace(data=items)
 
 

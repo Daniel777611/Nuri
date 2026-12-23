@@ -102,11 +102,13 @@ function componentFixture({kids=[],locale='en',loadFails=false,genderReadFails=f
  const capture=()=>mounted&&owner===1?1:null,current=ticket=>mounted&&owner===ticket,t=(key,vars)=>key.replace(/\{(\w+)\}/g,(m,key)=>vars?.[key]??m);
  const recoveries=[],recover=async(...args)=>{recoveries.push(args);},router={replace:route=>routes.push(route)},profileCalls=[],localCompletion=[],genderReads=[],genderWrites=[],dismissals=[];
  const add=f.api.addChild;f.api.addChild=async payload=>{if(createBarrier)await createBarrier;return add(payload);};
- const api={...f.api,me:async()=>{if(loadFails)throw Error('fixture read failed');return{id:accountId,nickname:'Fixture caregiver',city:'Fixture city',parent_role:'mom'};},updateMe:async body=>{profileCalls.push(body);if(profileBarrier)await profileBarrier;if(profileFails)throw Error('fixture profile failed');return{...body,onboarding_completed:profileConfirmed};}};
+ const api={...f.api,me:async()=>{if(loadFails)throw Error('fixture read failed');return{id:accountId,nickname:'Fixture caregiver',city:'Fixture city',parent_role:'mom'};},updateMe:async body=>{profileCalls.push(body);if(profileBarrier)await profileBarrier;if(profileFails)throw Error('fixture profile failed');return{...body,id:accountId,onboarding_completed:profileConfirmed};}};
  const deps={react:h.react,'react/jsx-runtime':{jsx,jsxs:jsx,Fragment:'Fragment'},'fixture/animation':{request:fn=>{const id=++frameSequence;frames.set(id,fn);return id;},cancel:id=>frames.delete(id)},'@/src/useAccountState':{useAccountState:h.state,useAccountScope:()=>({capture,current})},
-  'react-native':Object.assign(Object.fromEntries(['View','Pressable','ActivityIndicator','ScrollView'].map(x=>[x,x])),{StyleSheet:{create:x=>x},Keyboard:{dismiss:()=>dismissals.push(true)},AccessibilityInfo:{isReduceMotionEnabled:async()=>false,addEventListener:(_event,listener)=>{reduceMotion=listener;return{remove:()=>{reduceMotion=undefined;}};}}}),
+  'react-native':Object.assign(Object.fromEntries(['View','Pressable','ActivityIndicator','ScrollView'].map(x=>[x,x])),{Platform:{OS:'web'},StyleSheet:{create:x=>x},Keyboard:{dismiss:()=>dismissals.push(true)},AccessibilityInfo:{isReduceMotionEnabled:async()=>false,addEventListener:(_event,listener)=>{reduceMotion=listener;return{remove:()=>{reduceMotion=undefined;}};}}}),
   'expo-router':{useRouter:()=>router,useFocusEffect:fn=>h.react.useEffect(fn,[fn])},'@/src/components/nativeNavigation':{registerNativeNavigationGuard:(_path,guard)=>{navigationGuard=guard;return()=>{if(navigationGuard===guard)navigationGuard=undefined;};}},
-  '@/src/api':{api,auth:{getToken:async()=>token,setOnboarded:async(...args)=>{localCompletion.push(args);if(localBarrier)await localBarrier;return localConfirmed&&current(args[1]?.expectedGeneration)&&token===args[1]?.expectedToken;}},isAuthError:e=>e?.status===401},
+  '@/src/release/currentNativeRelease':{isCurrentNativeRelease:()=>false},
+  '@/src/profileDisplayName':{CHINESE_NAME_TOO_LONG:"too long",isChineseDisplayNameTooLong:()=>false},
+  '@/src/api':{api,apiErrorDetail:()=>"",auth:{getToken:async()=>token,setOnboarded:async(...args)=>{localCompletion.push(args);if(localBarrier)await localBarrier;return localConfirmed&&current(args[1]?.expectedGeneration)&&token===args[1]?.expectedToken;}},isAuthError:e=>e?.status===401},
   '@/src/authExpiredRecovery':{ExpiredSessionRecoveryNotice:'ExpiredSessionRecoveryNotice',useExpiredSessionRecovery:()=>({blocked:false,recover})},'@/src/i18n':{useT:()=>({t,locale}),translate:(_locale,text)=>text},'@/src/onboardingChildren':helper,'@/src/simplifiedOnboarding':simplified,
   '@/src/onboardingParentGender':{readParentGender:async(id,owns)=>{genderReads.push(id);if(!await owns())throw Error('fixture stale');if(genderReadFails)throw Error('fixture secure read failed');if(!await owns())throw Error('fixture stale');return'hidden';},saveParentGender:async(id,value,owns)=>{if(!await owns())throw Error('fixture stale');genderWrites.push([id,value]);if(genderWriteFails)throw Error('fixture secure write failed');if(!await owns())throw Error('fixture stale');}},
   '@/src/uiuxfinal/OnboardingForm':Object.fromEntries(['ChildProfileCard','ParentProfileCard','OnboardingPrompt','ChildReviewCard'].map(x=>[x,x])),
@@ -136,19 +138,21 @@ test('actual route is parent -> child profiles -> review -> explicit confirmed h
  assert.equal(f.reviews().length,2);assert.equal(f.find('onboarding-next-btn').props.label,'Confirm');assert.ok(f.find('onboarding-fixed-footer'));assert.deepEqual(f.calls.filter(x=>x[0]!=='GET'),[]);
  const confirm=f.find('onboarding-next-btn').props.onPress;confirm();confirm();await f.settle();
  assert.deepEqual(f.calls.filter(x=>x[0]==='POST').map(x=>x[1].birth_date),['2010-05-06','2017-05-06']);assert.equal(f.profileCalls.length,1);assert.equal(f.localCompletion.length,1);
+ assert.deepEqual(f.profileCalls[0].onboarding_child_ids, f.rows.map(row=>row.id));
  for(const[,payload]of f.calls.filter(call=>call[0]==='POST'))assert.equal('date_parts'in payload,false,'partial wheel columns are UI-only; API receives the existing complete ISO contract');
  assert.deepEqual(f.localCompletion[0],[true,{expectedToken:'fixture-A',expectedGeneration:1}]);assert.deepEqual(f.routes,['/(tabs)']);
 });
 test('parent changes stay local until Confirm; gender is local, never inferred as parenting role',async()=>{
  const f=componentFixture();await loaded(f);f.parent().props.onChange({nickname:' New name ',city:' New city ',gender:'female'});f.render();f.press('onboarding-next-btn');f.press('onboarding-next-btn');
- assert.ok(f.find('onboarding-empty-review'));assert.deepEqual(f.genderWrites,[]);assert.deepEqual(f.profileCalls,[]);f.press('onboarding-next-btn');await f.settle();
- assert.deepEqual(f.genderReads,['account-A']);assert.deepEqual(f.genderWrites,[['account-A','female']]);assert.deepEqual(f.profileCalls,[{nickname:'New name',city:'New city',onboarding_completed:true}]);assert.ok(!('parent_role' in f.profileCalls[0]));
+ assert.ok(f.find('onboarding-error'));assert.equal(f.find('onboarding-empty-review'),undefined);
+ f.press('onboarding-skip');assert.ok(f.find('onboarding-empty-review'));assert.deepEqual(f.genderWrites,[]);assert.deepEqual(f.profileCalls,[]);f.press('onboarding-next-btn');await f.settle();
+ assert.deepEqual(f.genderReads,['account-A']);assert.deepEqual(f.genderWrites,[['account-A','female']]);assert.deepEqual(f.profileCalls,[{nickname:'New name',city:'New city',onboarding_completed:true,onboarding_child_ids:[]}]);assert.ok(!('parent_role' in f.profileCalls[0]));
 });
 test('Skip only skips its current step: no phantom child, no parent overwrite, and no premature home',async()=>{
  const f=componentFixture();await loaded(f);f.parent().props.onChange({nickname:'Discard parent edit',city:'Discard city',gender:'male'});f.render();f.press('onboarding-skip');
  assert.ok(f.find('onboarding-born'));assert.equal(f.cards().length,1);assert.deepEqual(f.routes,[]);fillChild(f,'Discarded child');f.press('onboarding-skip');
  assert.ok(f.find('onboarding-empty-review'));assert.equal(f.cards().length,0);assert.deepEqual(f.profileCalls,[]);assert.deepEqual(f.routes,[]);f.press('onboarding-next-btn');await f.settle();
- assert.deepEqual(f.calls.filter(c=>c[0]==='POST'),[]);assert.deepEqual(f.profileCalls,[{onboarding_completed:true}]);assert.deepEqual(f.genderWrites,[]);assert.deepEqual(f.routes,['/(tabs)']);
+ assert.deepEqual(f.calls.filter(c=>c[0]==='POST'),[]);assert.deepEqual(f.profileCalls,[{onboarding_completed:true,onboarding_child_ids:[]}]);assert.deepEqual(f.genderWrites,[]);assert.deepEqual(f.routes,['/(tabs)']);
 });
 test('skipping child edits preserves existing siblings, rather than silently deleting or saving drafts',async()=>{
  const f=componentFixture({kids:[{...draft('one'),id:'one'},{...draft('two'),id:'two'}]});await ready(f);f.change('one',{nickname:'Discard edit'});f.press('onboarding-add-another');fillChild(f,'Discard new');f.press('onboarding-skip');
@@ -252,7 +256,8 @@ test('review editing is a detached draft: Back/Skip cancel, Save changes only lo
 });
 test('empty placeholders are omitted but partially completed or invalid cards cannot silently advance',async()=>{
  const f=componentFixture();await ready(f);f.change(f.cards()[0].props.row.key,{nickname:'Incomplete',birth_date:'',date_parts:{year:2020,month:null,day:1}});f.press('onboarding-next-btn');assert.ok(f.find('onboarding-born'));assert.ok(f.find('onboarding-error'));assert.equal(f.find('onboarding-review'),undefined);assert.deepEqual(f.calls.filter(c=>c[0]!=='GET'),[]);
- f.cards()[0].props.onRemove();f.render();f.press('onboarding-next-btn');assert.ok(f.find('onboarding-empty-review'));assert.deepEqual(f.profileCalls,[]);
+ f.cards()[0].props.onRemove();f.render();f.press('onboarding-next-btn');assert.ok(f.find('onboarding-error'));
+ f.press('onboarding-skip');assert.ok(f.find('onboarding-empty-review'));assert.deepEqual(f.profileCalls,[]);
  const g=componentFixture();await loaded(g);g.parent().props.onChange({nickname:' ',city:'',gender:'hidden'});g.render();g.press('onboarding-next-btn');assert.ok(g.parent());assert.ok(g.find('onboarding-error'));
 });
 test('a named new card can Continue with its displayed local default without touching any date column, and writes only at Confirm',async()=>{
@@ -265,7 +270,7 @@ test('profile failure after child creation retries only the profile, never anoth
  f.setProfileFails(false);f.press('onboarding-next-btn');await f.settle();assert.equal(f.calls.filter(c=>c[0]==='POST').length,1);assert.deepEqual(f.routes,['/(tabs)']);
 });
 test('server completion and local guarded completion both must be confirmed before home',async()=>{
- const f=componentFixture();await ready(f);f.press('onboarding-next-btn');f.setProfileConfirmed(false);f.press('onboarding-next-btn');await f.settle();assert.deepEqual(f.localCompletion,[]);assert.deepEqual(f.routes,[]);
+ const f=componentFixture();await ready(f);f.press('onboarding-skip');f.setProfileConfirmed(false);f.press('onboarding-next-btn');await f.settle();assert.deepEqual(f.localCompletion,[]);assert.deepEqual(f.routes,[]);
  f.setProfileConfirmed(true);f.setLocalConfirmed(false);f.press('onboarding-next-btn');await f.settle();assert.equal(f.localCompletion.length,1);assert.deepEqual(f.routes,[]);f.setLocalConfirmed(true);f.press('onboarding-next-btn');await f.settle();assert.deepEqual(f.routes,['/(tabs)']);
 });
 test('local gender failure is not accepted as a save and can be retried without a duplicate child',async()=>{
