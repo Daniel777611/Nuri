@@ -16,7 +16,10 @@ struct AlphaProductOffer: Decodable {
     let title: String
     let retailer: String
     let destination: URL?
+    // Keep the original URL for matching legacy Markdown, even for a local photo.
     let thumbnail: URL?
+    let catalogImage: String?
+    var remoteThumbnail: URL? { catalogImage == nil ? thumbnail : nil }
     let price: String?
     let availability: String?
 
@@ -36,6 +39,7 @@ struct AlphaProductOffer: Decodable {
         availability = string(.availability)
         let link = AlphaProductURL.listing(string(.url))
         destination = link
+        catalogImage = link.flatMap(AlphaProductURL.catalogImage)
         thumbnail = link.flatMap { AlphaProductURL.image(string(.image_url), for: $0) }
         let amount = string(.price_amount) ?? (try? row?.decode(Decimal.self, forKey: .price_amount))
             .map { NSDecimalNumber(decimal: $0).stringValue }
@@ -106,6 +110,44 @@ enum AlphaProductURL {
             parts.queryItems = editions
         }
         return parts.url
+    }
+
+    // Input is a validated listing, never a title or an image supplied by a model.
+    // Retailer IDs survive URL slug changes. Book editions must also match the EAN.
+    static func catalogImage(for listing: URL) -> String? {
+        guard let host = listing.host?.lowercased() else { return nil }
+        let store = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        let id = listing.lastPathComponent
+        switch store {
+        case "walmart.com":
+            switch id {
+            case "1267364180": return "AlphaProductToddlerooGate"
+            case "19180505460": return "AlphaProductRegaloGate"
+            default: return nil
+            }
+        case "target.com":
+            switch id.uppercased() {
+            case "A-53401107": return "AlphaProductAnimalCars"
+            case "A-94748553": return "AlphaProductChatterPhone"
+            default: return nil
+            }
+        case "ikea.com":
+            guard listing.path.hasPrefix("/us/en/p/") else { return nil }
+            switch id.split(separator: "-").last {
+            case "70513884": return "AlphaProductNestingCups"
+            case "00513892": return "AlphaProductStackingRings"
+            default: return nil
+            }
+        case "barnesandnoble.com":
+            switch (id, listing.query) {
+            case ("1111944184", "ean=9780805047905"): return "AlphaProductBrownBear"
+            case ("1003267843", "ean=9781416947370"): return "AlphaProductDearZoo"
+            case ("1100469008", "ean=9780399240461"): return "AlphaProductWheresSpot"
+            case ("1105127857", "ean=9780694003617"): return "AlphaProductGoodnightMoon"
+            default: return nil
+            }
+        default: return nil
+        }
     }
 
     static func image(_ raw: String?, for listing: URL) -> URL? {
@@ -201,7 +243,7 @@ struct AlphaProductComparison: Decodable {
 struct AlphaProductCards: View {
     let comparison: AlphaProductComparison
     let language: String
-    let showThumbnails: Bool
+    let allowRemoteThumbnails: Bool
     let viewportWidth: CGFloat
 
     private var width: CGFloat { min(220, max(128, (viewportWidth * 0.49).rounded())) }
@@ -257,7 +299,7 @@ struct AlphaProductCards: View {
                         .overlay(alignment: .top) {
                             // Keep the original explicit photo link without an automatic
                             // network request when external research is disabled.
-                            if !showThumbnails, let image = offer.thumbnail {
+                            if !allowRemoteThumbnails, let image = offer.remoteThumbnail {
                                 Link(destination: image) {
                                     Text(t("View photo", "查看图片", "查看圖片"))
                                         .foregroundStyle(Alpha0Style.plum).frame(minHeight: 44)
@@ -278,7 +320,10 @@ struct AlphaProductCards: View {
         return VStack(alignment: .leading, spacing: 0) {
             ZStack {
                 paper
-                if showThumbnails, let url = offer.thumbnail {
+                if let asset = offer.catalogImage {
+                    Image(decorative: asset).resizable().scaledToFit()
+                        .accessibilityIdentifier("product.catalog.photo")
+                } else if allowRemoteThumbnails, let url = offer.remoteThumbnail {
                     AlphaProductThumbnail(url: url).id(url)
                 } else {
                     AlphaProductPlaceholder()

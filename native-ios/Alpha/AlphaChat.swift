@@ -169,7 +169,7 @@ struct AlphaChat: View {
         }
         .task { if push?.reader == nil { await model.open(aiAllowed: aiAllowed) } }
 #if !NURI_PUBLIC
-        .task(id: aiAllowed && scenePhase == .active && model.hasProductImages) {
+        .task(id: aiAllowed && scenePhase == .active && model.hasRemoteProductImages) {
             await model.refreshProductImages(aiAllowed: aiAllowed && scenePhase == .active)
         }
 #endif
@@ -832,7 +832,7 @@ struct AlphaChat: View {
                         }
                         VStack(alignment: .leading, spacing: 0) {
                             AlphaProductCards(comparison: products, language: chatLanguage,
-                                              showThumbnails: aiAllowed && scenePhase == .active && model.productImagesAllowed,
+                                              allowRemoteThumbnails: aiAllowed && scenePhase == .active && model.remoteProductImagesAllowed,
                                               viewportWidth: width)
                             if allowActions { chatActions(message) }
                         }
@@ -3309,11 +3309,11 @@ private final class AlphaChatModel: ObservableObject {
     }
 
 #if !NURI_PUBLIC
-    @Published private(set) var productImagesAllowed = false
+    @Published private(set) var remoteProductImagesAllowed = false
 
-    var hasProductImages: Bool {
+    var hasRemoteProductImages: Bool {
         pushID == nil && messages.contains {
-            $0.role == "ai" && $0.comparison?.offers.contains(where: { $0.thumbnail != nil }) == true
+            $0.role == "ai" && $0.comparison?.offers.contains(where: { $0.remoteThumbnail != nil }) == true
         }
     }
 
@@ -3332,26 +3332,26 @@ private final class AlphaChatModel: ObservableObject {
         }
         let consent = Alpha0Style.consentKey(userID)
         guard aiAllowed, !userID.isEmpty, UserDefaults.standard.bool(forKey: consent) else {
-            productImagesAllowed = false
+            remoteProductImagesAllowed = false
             return false
         }
         let privacy = try? await api.productPrivacy(token: token)
         guard revision == privacyRevision, !Task.isCancelled else { return false }
         let allowed = privacy?.permitsResearch == true && UserDefaults.standard.bool(forKey: consent)
-        productImagesAllowed = allowed
+        remoteProductImagesAllowed = allowed
         return allowed
     }
 
     func endProductImages() {
         privacyRevision &+= 1
-        productImagesAllowed = false
+        remoteProductImagesAllowed = false
     }
 
     func refreshProductImages(aiAllowed: Bool) async {
         guard !Task.isCancelled else { return }
         if !aiAllowed {
             endProductImages()
-        } else if hasProductImages && submittingPrivacyRevision != privacyRevision {
+        } else if hasRemoteProductImages && submittingPrivacyRevision != privacyRevision {
             // A concurrent history refresh must not cancel the send's consent check.
             // That same check also updates the image policy for the visible messages.
             _ = await allowsProducts(aiAllowed: true)
