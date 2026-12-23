@@ -596,7 +596,8 @@ private struct ForYouDetail: View {
     @State private var captions: [String] = []
     private final class MotionClock { var deadline: TimeInterval = 0 }
     @State private var motion = MotionClock()
-    @State private var readerAtTop = true
+    @State private var savedTimestamp: Date?
+    @State private var showLoadingExit = false
     @State private var jumpVisible = false
     @State private var editorFocused = false
     @State private var galleryIndex = 0
@@ -650,7 +651,6 @@ private struct ForYouDetail: View {
                               push: PushChatEntry(id: item.id, content: article.item.reference.link(language.code),
                                                   reader: AnyView(reader(article)), onEditorFocus: { focused in
                                                     editorFocused = focused
-                                                    if !focused { markScrollActivity() }
                                                   }, controlsVisible: jumpVisible || voiceOver,
                                                   onComposerHeight: { if dockHeight != $0 { dockHeight = $0 } },
                                                   onBranchChange: { branchActive = $0 },
@@ -663,9 +663,19 @@ private struct ForYouDetail: View {
                         .environment(\.locale, Locale(identifier: language.code))
                 } else { reader(article) }
             } else if loading {
-                readerBack
+                if item.reference.kind == .localActivity || item.reference.template == "U7" {
+                    readerBack
+                }
                 ProgressView().tint(ForYouColor.accent)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture { showLoadingExit = true }
+                    .overlay(alignment: .topLeading) {
+                        if item.reference.kind != .localActivity && item.reference.template != "U7" &&
+                            (showLoadingExit || voiceOver) { readerExit }
+                    }
+                    .accessibilityAction(.escape) { exitReader() }
+                    .onDisappear { showLoadingExit = false }
             } else {
                 readerBack
                 VStack(spacing: 12) {
@@ -792,7 +802,10 @@ private struct ForYouDetail: View {
             if !article.isReading { readerBack }
             readerScroll(article)
         }
-        .background { ForYouBackdrop(asset: "PushUnifiedBackdrop") }
+        .background {
+            if article.isReading { NuriBackground() }
+            else { ForYouBackdrop(asset: "PushUnifiedBackdrop") }
+        }
     }
 
     private func readerScroll(_ article: ForYouArticle) -> some View {
@@ -801,7 +814,7 @@ private struct ForYouDetail: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         if article.isReading {
-                            readerHeading(article).padding(.top, max(44, viewport.safeAreaInsets.top) + 20)
+                            readerHeading(article).padding(.top, 64)
                         }
                         if !article.sourceAvailable {
                             Text(language.copy("Source unavailable. New feedback and questions are paused.",
@@ -825,17 +838,18 @@ private struct ForYouDetail: View {
                     .frame(width: max(0, viewport.size.width - NuriMetrics.pageInset * 2))
                     .padding(.horizontal, NuriMetrics.pageInset)
                     .padding(.top, article.isReading ? 0 : 8)
-                    .background(ScrollActivityProbe(memory: readingMemory) { event in
+                    .background(ScrollActivityProbe(memory: readingMemory, readerTouch: readerTouchChanged) { event in
                         guard !covered else { return }
-                        if readerAtTop != event.atTop { readerAtTop = event.atTop }
                         if atEnd != event.atEnd { atEnd = event.atEnd }
-                        if event.scrolling { markScrollActivity(touching: event.touching) }
+                        // Deceleration can extend an existing interaction but cannot start one.
+                        if event.scrolling && jumpVisible {
+                            motion.deadline = ProcessInfo.processInfo.systemUptime + 2
+                        }
                     }.allowsHitTesting(false).accessibilityHidden(true))
                 }
                 .ignoresSafeArea(.container, edges: article.isReading ? .top : [])
                 .accessibilityIdentifier("articleScroll")
                 .modifier(InteractivePushKeyboard())
-                .simultaneousGesture(TapGesture().onEnded { markScrollActivity() })
                 .overlay(alignment: .bottomTrailing) {
                     ZStack { jumpControl }
                         .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: jumpVisible)
@@ -860,41 +874,34 @@ private struct ForYouDetail: View {
             }
             .overlay(alignment: .topLeading) {
                 ZStack(alignment: .topLeading) {
-                    if article.isReading && readerAtTop {
-                        readerBack
-                    } else if article.isReading && (jumpVisible || voiceOver) {
-                        Button(action: exitReader) {
-                            NuriIcon(name: "chevron.left", size: 18)
-                                .frame(width: NuriMetrics.hitSize, height: NuriMetrics.hitSize)
-                                .background(GlassLens())
-                        }
-                        .buttonStyle(StableButtonStyle())
-                        .accessibilityLabel(language.copy("Back", "返回", "返回"))
-                        .accessibilityIdentifier("push-reader-back")
-                        .padding(.leading, NuriMetrics.pageInset).padding(.top, 8)
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                    if article.isReading && (jumpVisible || voiceOver) {
+                        readerExit.transition(.move(edge: .top).combined(with: .opacity))
                     }
                 }.animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: jumpVisible)
             }
             .accessibilityAction(.escape) { exitReader() }
             .onAppear {
                 readingMemory.setSuspended(covered)
-                if !covered {
-                    readingMemory.restore()
-                    markScrollActivity()
-                }
+                if !covered { readingMemory.restore() }
+                if !article.isReading { markScrollActivity() }
             }
             .onChange(of: covered) { obscured in
                 readingMemory.setSuspended(obscured)
-                if !obscured { markScrollActivity() }
+                touching = false
+                jumpVisible = false
+                if !obscured && !article.isReading { markScrollActivity() }
             }
             .onChange(of: editorFocused) { focused in
                 if !focused && !covered {
                     readingMemory.restore()
-                    markScrollActivity()
+                    if !article.isReading { markScrollActivity() }
                 }
             }
-            .onDisappear { readingMemory.setSuspended(true); touching = false }
+            .onDisappear {
+                readingMemory.setSuspended(true)
+                touching = false
+                jumpVisible = false
+            }
             .task(id: jumpVisible) {
                 guard jumpVisible else { return }
                 while !Task.isCancelled {
@@ -930,6 +937,27 @@ private struct ForYouDetail: View {
         }
     }
 
+    private var readerExit: some View {
+        Button(action: exitReader) {
+            NuriIcon(name: "chevron.left", size: 18)
+                .frame(width: NuriMetrics.hitSize, height: NuriMetrics.hitSize)
+                .background(GlassLens()).contentShape(Rectangle())
+        }
+        .buttonStyle(StableButtonStyle())
+        .accessibilityLabel(language.copy("Back", "返回", "返回"))
+        .accessibilityIdentifier("push-reader-back")
+        .padding(.leading, NuriMetrics.pageInset).padding(.top, 8)
+    }
+
+    private func readerTouchChanged(_ down: Bool) {
+        guard !covered else { return }
+        if down { markScrollActivity(touching: true) }
+        else if touching {
+            touching = false
+            motion.deadline = ProcessInfo.processInfo.systemUptime + 2
+        }
+    }
+
     private func markScrollActivity(touching: Bool = false) {
         if self.touching != touching { self.touching = touching }
         motion.deadline = ProcessInfo.processInfo.systemUptime + 2
@@ -957,39 +985,42 @@ private struct ForYouDetail: View {
         return label + language.copy(" · About \(minutes) min", " · 约 \(minutes) 分钟", " · 約 \(minutes) 分鐘")
     }
 
+    private func readerTimestamp(_ article: ForYouArticle) -> String {
+        if let date = article.item.published { return readerDate(date) }
+        if let date = article.item.recommendedAt {
+            return language.copy("Recommended ", "推荐于 ", "推薦於 ") + readerDate(date)
+        }
+        if let savedTimestamp {
+            return language.copy("Saved ", "收藏于 ", "收藏於 ") + readerDate(savedTimestamp)
+        }
+        return "Nuri"
+    }
+
     private func readerHeading(_ article: ForYouArticle) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if article.item.published != nil || article.item.canListen {
-                HStack(spacing: 8) {
-                    if let date = article.item.published {
-                        Text(readerDate(date)).font(NuriTheme.font(12))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(minHeight: 21)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(readerTimestamp(article)).font(NuriTheme.font(12))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("push-article-date")
+                Spacer()
+                if article.item.canListen {
+                    Button { listen(to: article) } label: {
+                        HStack(spacing: 4) {
+                            NuriIcon(name: "headphones", size: 16)
+                            Text(language.copy("Listen", "听全文", "聽全文"))
+                        }
+                        .font(NuriTheme.font(12)).padding(.horizontal, NuriMetrics.pageInset)
+                        .frame(minHeight: 32).background(.white.opacity(0.55), in: Capsule())
+                        .frame(minHeight: NuriMetrics.hitSize).contentShape(Rectangle())
                     }
-                    Spacer(minLength: 0)
-                    if article.item.canListen {
-                        Button { listen(to: article) } label: {
-                            HStack(spacing: 4) {
-                                NuriIcon(name: "headphones", size: 16, tint: NuriTheme.ink)
-                                Text(language.copy("Listen", "听全文", "聽全文")).lineLimit(1)
-                            }.font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
-                                .padding(.horizontal, NuriMetrics.pageInset).frame(minHeight: 32)
-                                .background { Capsule().fill(.white.opacity(0.55))
-                                    .shadow(color: NuriTheme.ink.opacity(0.14), radius: 9, y: 2) }
-                                .frame(minHeight: 44).contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityIdentifier("push-article-listen")
-                            .fixedSize()
-                    }
-                }.padding(.trailing, -NuriMetrics.cardInset)
+                    .buttonStyle(StableButtonStyle()).accessibilityIdentifier("push-article-listen")
+                    .fixedSize()
+                }
             }
             Text(article.item.title).font(NuriTheme.font(32, bold: true, serif: true))
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .foregroundColor(NuriTheme.title)
+                .foregroundColor(NuriTheme.title).fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
-            Text(readingLabel(article))
-                .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
-                .padding(.top, 6)
+            Text(readingLabel(article)).font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
         }
         .padding(.horizontal, NuriMetrics.cardInset).padding(.bottom, 12)
     }
@@ -1022,7 +1053,7 @@ private struct ForYouDetail: View {
         if count > 0 {
             Button { presentSources(article.links) } label: {
                 HStack(spacing: 8) {
-                    Text(language.copy("Compiled by Nuri · \(count) sources", "Nuri整理 · 参考 \(count) 篇内容", "Nuri整理 · 參考 \(count) 篇內容"))
+                    Text(language.copy("Compiled by Nuri · \(count) sources", "Nuri 整理 · 参考 \(count) 篇内容", "Nuri 整理 · 參考 \(count) 篇內容"))
                     NuriIcon(name: "chevron.right", size: 16)
                 }.font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary).frame(minHeight: 32)
             }.buttonStyle(StableButtonStyle()).accessibilityIdentifier("openSources")
@@ -1049,7 +1080,7 @@ private struct ForYouDetail: View {
     }
 
     private func paragraph(_ text: String) -> some View {
-        Text(text).font(NuriTheme.font()).lineSpacing(NuriMetrics.bodyLineSpacing).fixedSize(horizontal: false, vertical: true)
+        Text(text).font(NuriTheme.font()).lineSpacing(NuriMetrics.readerBodySpacing).fixedSize(horizontal: false, vertical: true)
     }
 
     private func tips(_ article: ForYouArticle) -> some View {
@@ -1170,7 +1201,7 @@ private struct ForYouDetail: View {
                     }.fixedSize(horizontal: false, vertical: true)
                 } else if text.hasPrefix("## ") || text.hasPrefix("### ") || (text.hasPrefix("**") && text.hasSuffix("**") && text.count > 4) {
                     let label = text.hasPrefix("**") ? String(text.dropFirst(2).dropLast(2)) : String(text.dropFirst(text.hasPrefix("### ") ? 4 : 3))
-                    Text(label).font(NuriTheme.font(18, bold: true)).lineSpacing(NuriMetrics.bodyLineSpacing)
+                    Text(label).font(NuriTheme.font(18, bold: true)).lineSpacing(NuriMetrics.readerBodySpacing)
                         .fixedSize(horizontal: false, vertical: true)
                 } else { paragraph(text) }
             }
@@ -1227,7 +1258,7 @@ private struct ForYouDetail: View {
                     HStack(spacing: 8) {
                         Image(systemName: "play.fill").font(.system(size: 16))
                         Text(mediaActionTitle(article))
-                    }.font(NuriTheme.font(16)).lineSpacing(NuriMetrics.bodyLineSpacing).foregroundColor(.white)
+                    }.font(NuriTheme.font(16)).lineSpacing(NuriMetrics.readerBodySpacing).foregroundColor(.white)
                         .padding(.horizontal, 16).padding(.vertical, 12)
                         .frame(maxWidth: .infinity, minHeight: NuriMetrics.primaryButtonHeight)
                         .background(NuriTheme.accent, in: RoundedRectangle(cornerRadius: NuriMetrics.primaryButtonRadius))
@@ -1288,7 +1319,7 @@ private struct ForYouDetail: View {
                 let episode = parts.first == heading && parts.count == 2 ? parts[1] : title
                 Text(heading).font(NuriTheme.font(20, bold: true)).fixedSize(horizontal: false, vertical: true)
                 if heading != episode {
-                    Text(episode).font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing)
+                    Text(episode).font(NuriTheme.font(14)).lineSpacing(NuriMetrics.readerCaptionSpacing)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -1302,7 +1333,7 @@ private struct ForYouDetail: View {
                                 .frame(width: 28, height: 28).background(NuriTheme.accent.opacity(0.16), in: Circle())
                         }
                     }
-                    Text(source).font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing).foregroundColor(NuriTheme.secondary)
+                    Text(source).font(NuriTheme.font(14)).lineSpacing(NuriMetrics.readerCaptionSpacing).foregroundColor(NuriTheme.secondary)
                 }
             }
             if !video, let duration = article.durationLabel {
@@ -1452,7 +1483,7 @@ private struct ForYouDetail: View {
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button(language.copy("Close", "关闭", "關閉")) { showGallery = false }
-                    .font(NuriTheme.font(14)).lineSpacing(NuriMetrics.captionLineSpacing)
+                    .font(NuriTheme.font(14)).lineSpacing(NuriMetrics.readerCaptionSpacing)
                     .frame(minHeight: NuriMetrics.hitSize).accessibilityIdentifier("closeGallery")
             }
         }
@@ -1668,8 +1699,23 @@ private struct ForYouDetail: View {
         reasons = history.reasonSets?[item.id] ?? []
         defer { if !Task.isCancelled { loading = false } }
         do {
-            let next = try await service.detail(item.reference)
+            var next = try await service.detail(item.reference)
             guard !Task.isCancelled else { return }
+            if next?.isReading == true, next?.item.published == nil {
+                // Detail responses can omit the list timestamp. A local seenAt is
+                // not a delivery date unless this is a verified notification row.
+                var date = item.published
+                if date == nil && item.deliveryID != nil { date = item.seenAt }
+#if !NURI_PUBLIC
+                if date == nil {
+                    date = history.deliveries?.first { $0.deliveryID != nil && $0.shelfKey == item.shelfKey }?.seenAt
+                }
+                savedTimestamp = history.shelf?.savedAt[item.shelfKey]
+#endif
+                let matches = (history.recent + history.saved).filter { $0.id == item.id }
+                next?.item.published = date ?? matches.compactMap(\.published).first
+                next?.item.recommendedAt = item.recommendedAt ?? matches.compactMap(\.recommendedAt).first
+            }
             article = next
             if let next, next.item.activityEnd != nil {
                 // Backfill only the timing on pre-upgrade rows. Keep their ordering and cover.
@@ -2000,6 +2046,7 @@ private struct ForYouItem: Identifiable, Codable, Sendable {
     var image: URL?
     var source: String?
     var published: Date?
+    var recommendedAt: Date?
     var contentLanguage: String?
     var hasNarration: Bool?
     var seenAt: Date = .now
@@ -2227,6 +2274,10 @@ private struct ForYouHistory: Codable {
                 if item.image == nil { item.image = existing.image }
                 if item.summary == nil { item.summary = existing.summary }
                 if item.source == nil { item.source = existing.source }
+                if item.contentFingerprint == existing.contentFingerprint && item.title == existing.title {
+                    item.published = item.published ?? existing.published
+                    item.recommendedAt = existing.recommendedAt ?? item.recommendedAt
+                }
 #if !NURI_PUBLIC
                 item.shelfMinutes = item.shelfMinutes ?? existing.shelfMinutes
 #endif
@@ -2410,10 +2461,15 @@ private struct ForYouService: Sendable {
             case .personalized:
                 let path = query(kind.endpoint, [("count", "3"), ("presentation", "category_cards")])
                 let response: ForYouEnvelope = try await AlphaAPI().get(path, token: token)
+                // The personalized endpoint timestamps the envelope. Its individual
+                // detail responses may carry neither this timestamp nor a publication.
+                let generated = Self.stamp(response.generated_at)
                 let cards = response.items?.prefix(6).compactMap { card -> ForYouItem? in
                     var ref = reference(card, kind: kind, id: card.id ?? "")
                     if ref.feedRequestID == nil { ref.feedRequestID = ForYouReference.optionalID(response.feed_request_id) }
-                    return article(card, kind: kind, context: ref)?.item
+                    guard var item = article(card, kind: kind, context: ref)?.item else { return nil }
+                    item.recommendedAt = generated
+                    return item
                 } ?? []
                 return .cards(kind, cards, response.publication_state == "preparing")
 #if NURI_PUBLIC
@@ -2727,7 +2783,8 @@ private struct ForYouService: Sendable {
             parser.timeZone = .current
             return parser.date(from: value)
         }
-        result.item.published = Self.stamp(card.push_published_at) ?? day ?? result.item.published
+        let publication = Self.stamp(card.push_published_at) ?? Self.stamp(card.published_at)
+        result.item.published = publication ?? day
         result.item.hasNarration = result.narrationText != nil
         if result.sourceAvailable {
             // Resolve only the originating page. Secondary citations are never substituted for article photos.
@@ -2779,8 +2836,7 @@ private struct ForYouService: Sendable {
                     cover = socialThumbnail(card.thumbnail_url) ?? socialThumbnail(card.image_url)
                 } else { cover = image }
             } else { cover = nil }
-            return ForYouArticle(item: ForYouItem(reference: ref, title: title, summary: summary, image: cover, source: source,
-                                                 published: Self.stamp(card.published_at)),
+            return ForYouArticle(item: ForYouItem(reference: ref, title: title, summary: summary, image: cover, source: source),
                                  sections: takeaways.isEmpty ? fullSections : takeaways, links: links)
         case .dailyVideo:
             guard let title = clean(card.display_title, limit: 360) ?? clean(card.title, limit: 360),
@@ -2794,8 +2850,7 @@ private struct ForYouService: Sendable {
                 guide = [.init(title: nil, body: synopsis)]
             }
             return ForYouArticle(item: ForYouItem(reference: ref, title: title, summary: summary,
-                image: URL(string: "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg"), source: clean(card.channel),
-                published: Self.stamp(card.published_at)),
+                image: URL(string: "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg"), source: clean(card.channel)),
                 sections: guide, links: [.init(title: clean(card.title, limit: 360) ?? title, url: video, publisher: clean(card.channel))])
         case .localActivity:
             return activity(card, reference: ref, image: image, source: source)
@@ -3016,6 +3071,7 @@ private struct ForYouService: Sendable {
 
 private struct ForYouEnvelope: Decodable {
     let feed_request_id: String?
+    let generated_at: String?
     let state: String?
     let card: ForYouWireCard?
     let items: [ForYouWireCard]?

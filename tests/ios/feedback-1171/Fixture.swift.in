@@ -1,0 +1,126 @@
+import Foundation
+import SwiftUI
+
+#if !targetEnvironment(simulator)
+#error("Reader fixtures are simulator-only.")
+#endif
+
+// This replaces the full app entry point in the separate QA target copy.
+@main
+struct AlphaApp: App {
+    init() {
+        precondition(Bundle.main.bundleIdentifier == "com.ordashtech.nuri.qa.reader1171")
+        URLProtocol.registerClass(ReaderFixture.self)
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            if ReaderFixture.scenario.hasPrefix("child") { ChildQARoot() }
+            else { ReaderQARoot() }
+        }
+    }
+}
+
+final class ReaderFixture: URLProtocol {
+    typealias Row = [String: Any]
+    private static func argument(_ key: String) -> String {
+        let args = ProcessInfo.processInfo.arguments
+        guard let index = args.firstIndex(of: key), args.indices.contains(index + 1) else {
+            preconditionFailure("Missing reader simulator launch argument")
+        }
+        let value = args[index + 1]
+        precondition(value.range(of: "^[A-Za-z0-9_-]{1,72}$", options: .regularExpression) != nil)
+        return value
+    }
+
+    static let scenario = argument("-ReaderScenario")
+    static let template = String(scenario.prefix(2))
+    static let runID = argument("-ReaderRun")
+    static let id = "reading-" + template
+    static let owner = "11111111-2222-4333-8444-555555555555"
+    static let authorization = "offline-" + runID
+    static let account: Row = ["id": owner, "email": "demo@offline.invalid", "nickname": "示例家长",
+                               "parent_role": "dad", "language": "zh-CN", "onboarding_completed": true]
+    static let children: [Row] = [
+        ["id": "99999999-1111-4222-8333-000000000001", "user_id": owner, "nickname": "小禾",
+         "birth_date": "2022-01-15", "gender": "girl", "allergies": ["鸡蛋"],
+         "notes": "喜欢听故事\n喜欢画画\n一起看绘本\n每天一起散步\n会唱歌\n喜欢积木"]
+    ]
+    static let stamp = "2026-12-23T14:21:00Z"
+    static let date = ISO8601DateFormatter().date(from: stamp)!
+    static let title: String = {
+        switch template {
+        case "U1": return "关掉动画片，沟通先试这三步"
+        case "U2": return "A practical method to try today: A New Parent’s Guide to Teaching Baby Their First Words"
+        case "U3": return "一起听故事"
+        default: preconditionFailure("Unknown reader fixture")
+        }
+    }()
+
+    private static func card() -> Row {
+        let sources = [
+            ["title": "Reading together", "url": "https://books.offline.invalid/story"],
+            ["title": "Family time", "url": "https://books.offline.invalid/story-two"]
+        ]
+        let parts = ["孩子翻开图画书，指着一只小猫。家长顺着孩子的目光，看了看图里的小猫。",
+                     "小猫蹲在草丛里，旁边有一只蝴蝶。孩子想知道蝴蝶会飞到哪里去。",
+                     "翻到下一页，蝴蝶飞到了花朵上，猫咪还在旁边等着。",
+                     "孩子把书翻回第一页，开始讲自己发现的故事。"]
+        if template == "U1" {
+            return ["id": id, "headline": title, "summary_source": "post", "sources": sources,
+                    "push_published_at": stamp, "takeaways": ["先说清结束点。", "留一点时间告别。", "一起选下一件事。"]]
+        }
+        let sections = parts.enumerated().map { ["title": "共读片段 \($0.offset + 1)", "body": $0.element] }
+        var row: Row = ["id": id, "title": title, "template": template,
+                        "sources": sources, "sections": sections, "summary": parts.joined(separator: "\n\n")]
+        if scenario == "U2Priority" {
+            row["push_published_at"] = stamp
+            row["published_at"] = "2025-04-13T16:00:00Z"
+        } else if template == "U2" && !["U2List", "U2Feed", "U2Delivery"].contains(scenario) {
+            row["published_at"] = stamp
+        }
+        return row
+    }
+
+    static func configuration() -> URLSessionConfiguration {
+        let c = URLSessionConfiguration.ephemeral
+        c.protocolClasses = [ReaderFixture.self]
+        c.urlCache = nil
+        c.urlCredentialStorage = nil
+        c.httpCookieStorage = nil
+        return c
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        guard let url = request.url, url.host == "offline.invalid", url.scheme == "https",
+              url.path.hasPrefix("/api/"), url.port == nil, url.fragment == nil,
+              request.value(forHTTPHeaderField: "Authorization") == "Bearer " + Self.authorization else {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
+        let row: Any
+        switch (request.httpMethod ?? "GET") + " " + String(url.path.dropFirst(4)) {
+        case "GET /feed/daily-post/\(Self.id)" where Self.template == "U1":
+            row = ["state": "ready", "card": Self.card()] as Row
+        case "GET /feed/\(Self.id)/detail" where Self.template != "U1":
+            row = Self.card()
+        case "GET /feed/personalized" where Self.scenario == "U2Feed":
+            row = ["generated_at": Self.stamp, "items": [Self.card()]] as Row
+        case "GET /auth/me" where Self.scenario.hasPrefix("child"): row = Self.account
+        case "GET /children" where Self.scenario.hasPrefix("child"): row = Self.children
+        case "GET /push/feedback": row = ["items": [Row](), "has_more": false] as Row
+        case "POST /feed/daily-post/\(Self.id)/events": row = Row()
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                   headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: row))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}

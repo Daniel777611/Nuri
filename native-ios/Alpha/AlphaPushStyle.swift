@@ -1,6 +1,7 @@
 import CoreText
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 // Shared reading, audio and push conversation presentation from the December Nuri Lab delivery.
 // Only presentation primitives are shared. No lab sessions, sample content or synthetic media.
@@ -28,6 +29,8 @@ enum NuriMetrics {
     static let nestedCardInset: CGFloat = 16
     static let bodyLineSpacing: CGFloat = 1
     static let captionLineSpacing: CGFloat = 2
+    static let readerBodySpacing: CGFloat = 5
+    static let readerCaptionSpacing: CGFloat = 4
     static let primaryButtonHeight: CGFloat = 48
     static let primaryButtonRadius: CGFloat = 24
     static let hitSize: CGFloat = 44
@@ -273,10 +276,41 @@ struct ScrollActivity {
 }
 
 /// Observes the existing scroll recognizer and geometry; never competes for a drag.
+// Observe a finger landing anywhere in the article, even without a pan.
+// Remain passive so buttons, selection and interactive scrolling keep their gestures.
+private final class ReaderContact: UIGestureRecognizer {
+    var notify: ((Bool) -> Void)?
+    private var contacts = Set<UITouch>()
+
+    override func canPrevent(_ other: UIGestureRecognizer) -> Bool { false }
+    override func canBePrevented(by other: UIGestureRecognizer) -> Bool { false }
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        let first = contacts.isEmpty
+        contacts.formUnion(touches)
+        if first { notify?(true) }
+    }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {}
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        contacts.subtract(touches)
+        if contacts.isEmpty {
+            notify?(false)
+            state = .failed
+        }
+    }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        touchesEnded(touches, with: event)
+    }
+    override func reset() {
+        if !contacts.isEmpty { contacts.removeAll(); notify?(false) }
+        super.reset()
+    }
+}
+
 struct ScrollActivityProbe: UIViewRepresentable {
     @ObservedObject var memory: ScrollMemory
+    var readerTouch: ((Bool) -> Void)? = nil
     let changed: (ScrollActivity) -> Void
-    func makeCoordinator() -> Coordinator { Coordinator(memory: memory, changed: changed) }
+    func makeCoordinator() -> Coordinator { Coordinator(memory: memory, readerTouch: readerTouch, changed: changed) }
     func makeUIView(context: Context) -> ProbeView {
         let view = ProbeView()
         view.isUserInteractionEnabled = false
@@ -285,6 +319,7 @@ struct ScrollActivityProbe: UIViewRepresentable {
     }
     func updateUIView(_ uiView: ProbeView, context: Context) {
         context.coordinator.changed = changed
+        context.coordinator.readerTouch = readerTouch
         context.coordinator.updateRequest()
     }
     static func dismantleUIView(_ uiView: ProbeView, coordinator: Coordinator) { coordinator.detach() }
@@ -301,7 +336,13 @@ struct ScrollActivityProbe: UIViewRepresentable {
         private var revision = -1
         private var needsRestore = false
         private var scheduled = false
-        init(memory: ScrollMemory, changed: @escaping (ScrollActivity) -> Void) { self.memory = memory; self.changed = changed }
+        var readerTouch: ((Bool) -> Void)?
+        private var contact: ReaderContact?
+        init(memory: ScrollMemory, readerTouch: ((Bool) -> Void)?, changed: @escaping (ScrollActivity) -> Void) {
+            self.memory = memory
+            self.readerTouch = readerTouch
+            self.changed = changed
+        }
         func updateRequest() {
             if revision != memory.revision {
                 revision = memory.revision
@@ -342,6 +383,15 @@ struct ScrollActivityProbe: UIViewRepresentable {
                 if let sv = candidate as? UIScrollView {
                     guard scroll !== sv else { scheduleRestore(); return }
                     detach(); scroll = sv
+                    if readerTouch != nil {
+                        let observer = ReaderContact(target: nil, action: nil)
+                        observer.cancelsTouchesInView = false
+                        observer.delaysTouchesBegan = false
+                        observer.delaysTouchesEnded = false
+                        observer.notify = { [weak self] in self?.readerTouch?($0) }
+                        sv.addGestureRecognizer(observer)
+                        contact = observer
+                    }
                     needsRestore = memory.relativeOffset != nil || memory.jumpToEnd != nil
                     sv.panGestureRecognizer.addTarget(self, action: #selector(panChanged(_:)))
                     observations = [
@@ -391,6 +441,11 @@ struct ScrollActivityProbe: UIViewRepresentable {
             report(scrolling: true, touching: pan.state == .began || pan.state == .changed)
         }
         func detach() {
+            if let contact {
+                contact.notify = nil
+                scroll?.removeGestureRecognizer(contact)
+                self.contact = nil
+            }
             scroll?.panGestureRecognizer.removeTarget(self, action: #selector(panChanged(_:)))
             observations = []; scroll = nil
         }

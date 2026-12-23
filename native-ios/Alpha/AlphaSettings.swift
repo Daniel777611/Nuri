@@ -224,7 +224,7 @@ struct AlphaSettings: View {
                         .padding(.horizontal, 24)
                         .padding(.top, 10)
                         .padding(.bottom, 32)
-                        .accessibilityIdentifier(page == .childEditor ? "child-save-btn" : "settings-save")
+                        .accessibilityIdentifier("settings-save")
                         .disabled(loading || saving)
                 }
             }
@@ -300,8 +300,6 @@ struct AlphaSettings: View {
 
     private var saveAction: (() -> Void)? {
         switch page {
-        case .childEditor:
-            return { persistChild() }
         case .personal, .family:
             guard profile != nil else { return nil }
             return { saveProfile() }
@@ -1577,6 +1575,13 @@ private extension AlphaSettings {
                        ("other",text("不选择","不選擇","Unspecified"))],
                       selected: { childDraft.gender.rawValue == $0 }) { childDraft.gender = .init(rawValue:$0) ?? .other }
             }
+            profileAction(saving ? text("保存中…","儲存中…","Saving…") : text("保存", "儲存", "Save")) {
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                persistChild()
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 10)
+            .accessibilityIdentifier("child-save-btn")
         }
     }
 

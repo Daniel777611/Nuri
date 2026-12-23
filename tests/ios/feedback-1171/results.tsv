@@ -1,0 +1,19 @@
+case	result	observation
+childKeyboard	PASS	nickname focused, keyboard height 329 pt, save bottom 505, visible bottom 545, gender gap 16, scrolled 504
+U2Feed	PASS	date 推荐于 2026年12月23日 · 08:21, controls false, held false, sections 4
+U2Scroll	PASS	date 2026年12月23日 · 08:21, controls true, held false, sections 4
+U2Delivery	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 4
+childMore	PASS	expanded save y 949, gender bottom 933, viewport bottom 840
+childBottom	PASS	save bottom 800, visible bottom 840, gender gap 16, scrolled 209
+childCollapsed	PASS	collapsed save y 707, more bottom 681, viewport bottom 840
+U2	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 4
+U1	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 3
+U2Held	PASS	date 2026年12月23日 · 08:21, controls true, held true, sections 4
+U1Held	PASS	date 2026年12月23日 · 08:21, controls true, held true, sections 3
+U1Release	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 3
+U2Release	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 4
+U2List	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 4
+U2Priority	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 4
+U2EN	PASS	date Dec 23, 2026 · 08:21, controls false, held false, sections 4
+U2TW	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 4
+U3	PASS	date Nuri, controls false, held false, sections 4
