@@ -1,0 +1,146 @@
+// Only the staged simulator copy imports these passive layout probes.
+@MainActor private enum ChildQAFrames {
+    static var frames: [String: CGRect] = [:]
+    static var proxy: ScrollViewProxy?
+    static var keyboardScreenRect: CGRect?
+
+    static func nicknameField(in view: UIView, matching value: String) -> UITextField? {
+        guard !view.isHidden, view.alpha > 0.01 else { return nil }
+        if let field = view as? UITextField, field.isEnabled, field.text == value {
+            return field
+        }
+        for child in view.subviews {
+            if let field = nicknameField(in: child, matching: value) { return field }
+        }
+        return nil
+    }
+}
+
+@MainActor private struct ChildQAProbe: View {
+    let name: String
+    var body: some View {
+        GeometryReader { geo in
+            let rect = geo.frame(in: .global)
+            Color.clear
+                .onAppear { ChildQAFrames.frames[name] = rect }
+                .onChange(of: rect) { value in ChildQAFrames.frames[name] = value }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+@MainActor struct ChildQARoot: View {
+    @State private var showing = false
+    let account = try! JSONDecoder().decode(AlphaUser.self, from: JSONSerialization.data(withJSONObject: ReaderFixture.account))
+    var body: some View {
+        Color.clear.ignoresSafeArea().onAppear { showing = true }
+            .fullScreenCover(isPresented: $showing) {
+                ScrollViewReader { proxy in
+                    AlphaSettings(user: account, token: ReaderFixture.authorization, aiAllowed: false,
+                                  onConsentChanged: { _ in preconditionFailure("Unexpected consent mutation") },
+                                  onUserUpdated: { _ in preconditionFailure("Unexpected account update") },
+                                  onUnauthorized: { preconditionFailure("Unexpected session expiry") },
+                                  onSignOut: { preconditionFailure("Unexpected sign-out") },
+                                  exitSettings: { showing = false })
+                        .onAppear { ChildQAFrames.proxy = proxy }
+                        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidChangeFrameNotification)) { note in
+                            ChildQAFrames.keyboardScreenRect = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { note in
+                            ChildQAFrames.keyboardScreenRect = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+                            ChildQAFrames.keyboardScreenRect = nil
+                        }
+                }
+            }
+    }
+}
+
+private extension AlphaSettings {
+    @MainActor func runChildFixture() async {
+        let scenario = ReaderFixture.scenario
+        guard scenario.hasPrefix("child") else { return }
+        func mark(_ success: Bool, _ reason: String) {
+            let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("reader-\(ReaderFixture.runID).txt")
+            let line = (success ? "PASS " : "FAIL ") + scenario + " | " + reason + "\n"
+            try! line.write(to: file, atomically: true, encoding: .utf8)
+        }
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        guard page == .main else { return mark(false, "Missing root") }
+        show(.children)
+        for _ in 0..<100 {
+            if !loading && (failed || children != nil) { break }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard let child = children?.first, child.userID == user.id, !failed else {
+            return mark(false, "Child response not loaded")
+        }
+        openEditor(child)
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        let compact = ChildQAFrames.frames
+        guard page == .childEditor, !showMoreChild, saveAction == nil,
+              childDraft.nickname == child.nickname, childDraft.gender == .girl,
+              let initial = compact["save"], let more = compact["more"], let area = compact["viewport"],
+              initial.height >= 44, initial.minY >= more.maxY - 1 else {
+            return mark(false, "Bad collapsed form layout")
+        }
+        if scenario == "childCollapsed" {
+            return mark(true, "collapsed save y \(Int(initial.minY)), more bottom \(Int(more.maxY)), viewport bottom \(Int(area.maxY))")
+        }
+        showMoreChild.toggle()
+        try? await Task.sleep(nanoseconds: 650_000_000)
+        let open = ChildQAFrames.frames
+        guard showMoreChild, let gender = open["gender"], let save = open["save"],
+              gender.height >= 44, save.minY >= gender.maxY - 1, save.minY > initial.minY + 80,
+              save.maxY > area.maxY else {
+            return mark(false, "Save overlapped gender or did not move below viewport")
+        }
+        if scenario == "childMore" {
+            return mark(true, "expanded save y \(Int(save.minY)), gender bottom \(Int(gender.maxY)), viewport bottom \(Int(area.maxY))")
+        }
+        guard let proxy = ChildQAFrames.proxy else { return mark(false, "Scroll proxy missing") }
+        var editor: UITextField?
+        if scenario == "childKeyboard" {
+            guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                    .flatMap({ $0.windows }).first(where: { $0.isKeyWindow }),
+                  let field = ChildQAFrames.nicknameField(in: window, matching: childDraft.nickname),
+                  field.becomeFirstResponder() else { return mark(false, "Nickname focus unavailable") }
+            editor = field
+            for _ in 0..<140 {
+                if field.isFirstResponder, (ChildQAFrames.keyboardScreenRect?.height ?? 0) > 120 { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard field.isFirstResponder else { return mark(false, "Nickname focus failed") }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        proxy.scrollTo("child-qa-end", anchor: .bottom)
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        let bottom = ChildQAFrames.frames
+        let viewport = bottom["viewport"] ?? area
+        var visibleBottom = viewport.maxY
+        var keyboardReport = ""
+        if scenario == "childKeyboard" {
+            guard let field = editor, field.isFirstResponder, let window = field.window else {
+                return mark(false, "UNVERIFIED keyboard, nickname lost focus while scrolling")
+            }
+            let rect = ChildQAFrames.keyboardScreenRect.map { window.convert($0, from: window.screen.coordinateSpace) } ?? .null
+            let intersection = rect.intersection(window.bounds)
+            let height = intersection.isNull ? 0 : intersection.height
+            keyboardReport = "nickname focused, keyboard height \(Int(height)) pt, "
+            guard height > 120 else {
+                return mark(false, keyboardReport + "UNVERIFIED software keyboard unavailable or accessory only")
+            }
+            visibleBottom = min(visibleBottom, intersection.minY)
+        }
+        guard let finalSave = bottom["save"], let finalGender = bottom["gender"],
+              finalSave.maxY <= visibleBottom + 1, finalGender.minY >= viewport.minY - 1,
+              finalSave.minY >= finalGender.maxY - 1, finalSave.minY < save.minY - 1,
+              abs((save.minY - finalSave.minY) - (gender.minY - finalGender.minY)) < 2 else {
+            return mark(false, keyboardReport + "Save failed to scroll with controls or clipped")
+        }
+        mark(true, keyboardReport + "save bottom \(Int(finalSave.maxY)), visible bottom \(Int(visibleBottom)), gender gap \(Int(finalSave.minY - finalGender.maxY)), scrolled \(Int(save.minY - finalSave.minY))")
+    }
+}

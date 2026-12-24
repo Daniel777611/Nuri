@@ -1,0 +1,40 @@
+case	result	observation
+childKeyboard	PASS	nickname focused, keyboard height 329 pt, save bottom 505, visible bottom 545, gender gap 16, scrolled 504
+U1Lab	PASS	date 2026年12月12日 · 23:45, controls false, held false, sections 3
+U2Feed	PASS	date 推荐于 2026年12月23日 · 08:21, controls false, held false, sections 4
+U2Scroll	PASS	date 2026年12月23日 · 08:21, controls true, held false, sections 4
+U2Delivery	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 4
+childMore	PASS	expanded save y 949, gender bottom 933, viewport bottom 840
+childBottom	PASS	save bottom 800, visible bottom 840, gender gap 16, scrolled 209
+childCollapsed	PASS	collapsed save y 707, more bottom 681, viewport bottom 840
+U2	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 4
+U1	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 3
+U2Held	PASS	date 2026年12月23日 · 08:21, controls true, held true, sections 4
+U1Held	PASS	date 2026年12月23日 · 08:21, controls true, held true, sections 3
+U1Release	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 3
+U2Release	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 4
+U2List	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 4
+U2Priority	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 4
+U2EN	PASS	date Dec 23, 2026 · 08:21, controls false, held false, sections 4
+U2TW	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 4
+U3	PASS	date Nuri, controls false, held false, sections 4
+U1EnvelopeDay	PASS	date 2026年12月23日, controls false, held false, sections 3
+U1EnvelopeList	PASS	date 2026年12月23日, controls false, held false, sections 3
+U1CardDay	PASS	date 2026年12月23日, controls false, held false, sections 3
+U1Generated	PASS	date 推荐于 2026年12月23日 · 08:21, controls false, held false, sections 3
+U1GeneratedList	PASS	date 推荐于 2026年12月23日 · 08:21, controls false, held false, sections 3
+U2Day	PASS	date 2026年12月23日, controls false, held false, sections 4
+U2DayList	PASS	date 2026年12月23日 · 12:00, controls false, held false, sections 4
+U2DayMismatch	PASS	date 2026年12月23日, controls false, held false, sections 4
+U2Midnight	PASS	date 2026年12月23日 · 00:00, controls false, held false, sections 4
+U2Legacy	PASS	date 2026年12月23日, controls false, held false, sections 4
+U2LongForm	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 1
+U2SectionsWin	PASS	date 2026年12月23日 · 08:21, controls false, held false, sections 4
+U3LongForm	PASS	date Nuri, controls false, held false, sections 1
+U4Generated	PASS	date 推荐于 2026年12月23日 · 08:21, controls false, held false, sections 1
+U4GeneratedList	PASS	date 推荐于 2026年12月23日 · 08:21, controls false, held false, sections 1
+XCTest.testU1	PASS	U1 date, listen position, tap, hold, auto-hide and exit
+XCTest.testU2	PASS	U2 date, listen position, tap, hold, drag, auto-hide and exit
+XCTest.testCarouselAndFilters	PASS	P01 carousel, five filters, listen and save controls present
+XCTest.testBookmarkSheetsAndTopicNavigation	PASS	P01 bookmark sheet, dismissal, favorites and topic navigation
+XCTest.testEmptyFeed	PASS	P01 empty feed without stale cards or actions

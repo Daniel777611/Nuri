@@ -1,0 +1,268 @@
+import Foundation
+import SwiftUI
+import UIKit
+
+#if !targetEnvironment(simulator)
+#error("Reader fixtures are simulator-only.")
+#endif
+
+// This replaces the full app entry point in the separate QA target copy.
+@main
+struct AlphaApp: App {
+    init() {
+        precondition(Bundle.main.bundleIdentifier == "com.ordashtech.nuri.qa.reader1172")
+        URLProtocol.registerClass(ReaderFixture.self)
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            if ReaderFixture.scenario.hasPrefix("child") { ChildQARoot() }
+            else if ReaderFixture.scenario.hasPrefix("P01") {
+                NavigationView {
+                    AlphaForYou(userID: ReaderFixture.runID, token: ReaderFixture.authorization,
+                        localeCode: "zh-CN", aiAllowed: true, onUnauthorized: { preconditionFailure() })
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        PushHomeDock(language: ForYouLanguage("zh-CN"), select: { _ in }).padding(.bottom, 20)
+                    }.ignoresSafeArea(.container, edges: .bottom)
+                }.navigationViewStyle(.stack)
+            } else { ReaderQARoot() }
+        }
+    }
+}
+
+final class ReaderFixture: URLProtocol {
+    typealias Row = [String: Any]
+    private static func argument(_ key: String) -> String {
+        let args = ProcessInfo.processInfo.arguments
+        guard let index = args.firstIndex(of: key), args.indices.contains(index + 1) else {
+            preconditionFailure("Missing reader simulator launch argument")
+        }
+        let value = args[index + 1]
+        precondition(value.range(of: "^[A-Za-z0-9_-]{1,72}$", options: .regularExpression) != nil)
+        return value
+    }
+
+    static let scenario = argument("-ReaderScenario")
+    static let template = String(scenario.prefix(2))
+    static let runID = argument("-ReaderRun")
+    static let id = "reading-" + scenario
+    static let owner = "11111111-2222-4333-8444-555555555555"
+    static let authorization = "offline-" + runID
+    static let account: Row = ["id": owner, "email": "demo@offline.invalid", "nickname": "示例家长",
+                               "parent_role": "dad", "language": "zh-CN", "onboarding_completed": true]
+    static let children: [Row] = [
+        ["id": "99999999-1111-4222-8333-000000000001", "user_id": owner, "nickname": "小禾",
+         "birth_date": "2022-01-15", "gender": "girl", "allergies": ["鸡蛋"],
+         "notes": "喜欢听故事\n喜欢画画\n一起看绘本\n每天一起散步\n会唱歌\n喜欢积木"]
+    ]
+    // Use civil dates on the simulator, including when it is not in the US Central time zone.
+    static let midnight = Calendar(identifier: .gregorian).date(from:
+        DateComponents(year: 2026, month: 12, day: 23, hour: 0))!
+    static let labTime = Calendar(identifier: .gregorian).date(from:
+        DateComponents(year: 2026, month: 12, day: 12, hour: 23, minute: 45))!
+    static let date: Date = {
+        if scenario == "U1Lab" { return labTime }
+        if scenario == "U2Midnight" { return midnight }
+        if scenario == "U2DayList" { return midnight.addingTimeInterval(12 * 3600) }
+        if scenario == "U2DayMismatch" { return midnight.addingTimeInterval(-12 * 3600) }
+        return ISO8601DateFormatter().date(from: "2026-12-23T14:21:00Z")!
+    }()
+    static let stamp = ISO8601DateFormatter().string(from: date)
+    static let feedCases: Set<String> = ["U2Feed", "U1EnvelopeList", "U1GeneratedList", "U4GeneratedList"]
+    // The Lab reference uses neutral swatches, not licensed photos. Only the isolated
+    // QA target serves this in-memory image for its reserved .invalid fixture URLs.
+    @MainActor static func labSwatch() -> UIImage {
+        let size = CGSize(width: 96, height: 96)
+        return UIGraphicsImageRenderer(size: size).image { context in
+            UIColor(red: 0.83, green: 0.82, blue: 0.83, alpha: 1).setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+    }
+    static let title: String = {
+        switch template {
+        case "U1": return scenario == "U1Lab" ? "关掉动画片，\n沟通先试这三步" : "关掉动画片，沟通先试这三步"
+        case "U4": return "一起认识绘本"
+        case "U2": return "A practical method to try today: A New Parent’s Guide to Teaching Baby Their First Words"
+        case "U3": return "一起听故事"
+        default: preconditionFailure("Unknown reader fixture")
+        }
+    }()
+
+    // December 17 Lab's three U1 sample points and the timestamp in the archived
+    // U1 reference. Source IDs, asset IDs and links below are entirely synthetic.
+    static let labPoints: [(title: String, text: String, count: Int, sources: [String])] = [
+        ("先说清结束点", "“片尾曲出来，就关掉。”\n把结束点说具体。", 2, ["one", "two"]),
+        ("接住失望，保留边界", "“你还想看，我知道。”\n陪在旁边，今天仍到这里。", 4, ["one", "two"]),
+        ("接一个小选择", "“接下来，搭积木还是看绘本？”\n给两个选择，接上下一件事。", 2, ["one", "three"])
+    ]
+
+    private static func labCard() -> Row {
+        let sources: [Row] = ["one", "two", "three"].map { key in
+            ["source_id": key, "url": "https://books.offline.invalid/" + key,
+             "thumbnail_url": "https://media.offline.invalid/thumb-" + key + ".png",
+             "title": "图文示例 " + key]
+        }
+        var ids = [String](), blocks = [Row](), assets = [Row]()
+        for (index, point) in labPoints.enumerated() {
+            let block = "tip-\(index)"
+            ids.append(block)
+            var names = [String]()
+            for n in 0..<point.count {
+                let asset = block + "-photo-\(n)"
+                names.append(asset)
+                assets.append(["asset_id": asset, "source_id": point.sources[0],
+                               "alt": "配图 \(n + 1)", "url": "https://media.offline.invalid/\(asset).png"])
+            }
+            blocks.append(["block_id": block, "text": point.text, "title": point.title,
+                           "source_ids": point.sources, "asset_ids": names])
+        }
+        return ["id": id, "headline": title, "summary_source": "post", "sources": sources,
+                "source_index": sources, "reading_minutes": 2, "push_published_at": stamp,
+                "takeaways": labPoints.map { $0.text }, "takeaway_block_ids": ids,
+                "blocks": blocks, "assets": assets]
+    }
+
+    private static func dailyEnvelope(list: Bool) -> Row {
+        var envelope: Row = ["state": "ready", "card": card()]
+        if scenario == "U1EnvelopeDay" || (scenario == "U1EnvelopeList" && list) {
+            envelope["day"] = "2026-12-23"
+        } else if scenario == "U1CardDay" || scenario == "U1Lab" {
+            envelope["day"] = "2026-12-21"
+            envelope["generated_at"] = "2026-12-21T12:00:00Z"
+        } else if ["U1Generated", "U4Generated"].contains(scenario)
+                  || (list && ["U1GeneratedList", "U4GeneratedList"].contains(scenario)) {
+            envelope["generated_at"] = stamp
+        }
+        return envelope
+    }
+
+    private static func card() -> Row {
+        let sources = [
+            ["title": "Reading together", "url": "https://books.offline.invalid/story"],
+            ["title": "Family time", "url": "https://books.offline.invalid/story-two"]
+        ]
+        let parts = ["孩子翻开图画书，指着一只小猫。家长顺着孩子的目光，看了看图里的小猫。",
+                     "小猫蹲在草丛里，旁边有一只蝴蝶。孩子想知道蝴蝶会飞到哪里去。",
+                     "翻到下一页，蝴蝶飞到了花朵上，猫咪还在旁边等着。",
+                     "孩子把书翻回第一页，开始讲自己发现的故事。"]
+        if scenario == "U1Lab" { return labCard() }
+        if template == "U1" {
+            var row: Row = ["id": id, "headline": title, "summary_source": "post", "sources": sources,
+                            "takeaways": ["先说清结束点。", "留一点时间告别。", "一起选下一件事。"]]
+            if scenario == "U1CardDay" { row["day"] = "2026-12-23" }
+            if ["U1", "U1Held", "U1Release"].contains(scenario) { row["push_published_at"] = stamp }
+            return row
+        }
+        if template == "U4" {
+            return ["id": id, "display_title": title, "title": title, "video_id": "QA_VIDEO_01",
+                    "source_url": "https://www.youtube.com/watch?v=QA_VIDEO_01", "channel": "合成示例",
+                    "summary": "图书馆共读示例", "sections": [["title": "第一步", "body": parts[0]]]]
+        }
+        let sections = parts.enumerated().map { ["title": "共读片段 \($0.offset + 1)", "body": $0.element] }
+        var row: Row = ["id": id, "title": title, "template": template,
+                        "sources": sources, "sections": sections, "summary": parts.joined(separator: "\n\n")]
+        if ["U2LongForm", "U3LongForm", "U2SectionsWin"].contains(scenario) {
+            let chapter: Row = ["title": "保留章节", "text": parts[0], "push_block_id": "verified-block",
+                                "citation_caption": "参考图文"]
+            row["long_form"] = ["sections": [chapter]]
+            if scenario == "U2LongForm" { row["sections"] = [Row]() }
+            if scenario == "U3LongForm" { row["sections"] = [["body": "  "]] }
+            if scenario == "U2LongForm" {
+                row["source_index"] = [["source_id": "checked", "title": "示例来源",
+                                         "url": "https://books.offline.invalid/verified"]]
+                row["blocks"] = [["block_id": "verified-block", "text": parts[0],
+                                  "citation_ids": ["ref"]] as Row]
+                row["citations"] = [["citation_id": "ref", "block_id": "verified-block",
+                                      "source_id": "checked"]]
+            }
+        }
+        if ["U2Day", "U2DayList", "U2DayMismatch"].contains(scenario) {
+            row["day"] = "2026-12-23"
+        } else if scenario == "U2Legacy" {
+            // No detail date. The pre-1172 cache held date-only values at local midnight.
+        } else if scenario == "U2Priority" {
+            row["push_published_at"] = stamp
+            row["published_at"] = "2025-04-13T16:00:00Z"
+        } else if template == "U2" && !["U2List", "U2Feed", "U2Delivery"].contains(scenario) {
+            row["published_at"] = stamp
+        }
+        return row
+    }
+
+    // Same layout as P01. The URL protocol never contacts a server.
+    static func feature(_ index: Int) -> Row {
+        let labels = ["宝宝辅食", "睡前时光", "情绪与沟通"]
+        let prompts = ["第一口辅食怎么做？", "睡前故事要讲几遍？", "关掉动画片，孩子就哭？"]
+        let topic = labels[index], question = prompts[index]
+        return ["id": "highlight-\(index)", "title": question, "template": "U2", "topic_label": topic,
+                "question": question, "content_category": "featured", "resource_readiness": "ready",
+                "resource_pair_complete": true, "is_editor_pick": true, "summary": "示例问题 · " + topic,
+                "sections": [["title": topic, "body": String(repeating: topic, count: 19)]]]
+    }
+    static let homeCards: [Row] = [
+        ["id": "first", "title": "宝宝咿呀学语时，\n怎么接话？", "template": "U2",
+         "content_category": "featured", "resource_readiness":"ready", "resource_pair_complete": true,
+         "reading_minutes": 6, "summary": "合成示例一", "sections": [["body": "家长如何回应孩子的第一句话"]]],
+        ["id": "second", "title": "睡前故事，\n一定要再讲一遍吗？", "template": "U3",
+         "reading_minutes": 3, "summary": "合成示例二", "sections": [["body": "绘本讨论"]],
+         "original_media": ["kind": "podcast", "title": "绘本", "publisher": "示例", "source_verified": true,
+                            "url":"https://example.invalid/podcast"] as Row]
+    ]
+    static func configuration() -> URLSessionConfiguration {
+        let c = URLSessionConfiguration.ephemeral
+        c.protocolClasses = [ReaderFixture.self]
+        c.urlCache = nil
+        c.urlCredentialStorage = nil
+        c.httpCookieStorage = nil
+        return c
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        guard let url = request.url, url.host == "offline.invalid", url.scheme == "https",
+              url.path.hasPrefix("/api/"), url.port == nil, url.fragment == nil,
+              request.value(forHTTPHeaderField: "Authorization") == "Bearer " + Self.authorization else {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
+        let row: Any
+        switch (request.httpMethod ?? "GET") + " " + String(url.path.dropFirst(4)) {
+        case "GET /feed/personalized" where Self.scenario.hasPrefix("P01"):
+            let items = Self.scenario == "P01Empty" ? [] : Self.homeCards + (0..<3).map(Self.feature)
+            row = ["generated_at": Self.stamp, "items": items] as Row
+        case "GET /feed/highlight-0/detail": row = Self.feature(0)
+        case "GET /feed/daily-video" where Self.scenario == "P01":
+            let movie: Row = ["id":"movie", "title":"和孩子一起，做个会转的小风车", "summary":"示例视频",
+                              "source_url":"https://www.youtube.com/watch?v=abcdef12345", "video_id":"abcdef12345",
+                              "reading_minutes":4]
+            row = ["state":"ready","card":movie] as Row
+        case "GET /feed/daily-post" where Self.scenario.hasPrefix("P01"), "GET /feed/daily-video" where Self.scenario.hasPrefix("P01"), "GET /feed/local-activities" where Self.scenario.hasPrefix("P01"):
+            row = ["state":"empty"]
+        case "GET /notifications": row = ["items":[Row]()]
+        case "GET /feed/daily-post/\(Self.id)" where Self.template == "U1",
+             "GET /feed/daily-video/\(Self.id)" where Self.template == "U4":
+            row = Self.dailyEnvelope(list: false)
+        case "GET /feed/daily-post" where Self.template == "U1",
+             "GET /feed/daily-video" where Self.template == "U4":
+            row = Self.dailyEnvelope(list: true)
+        case "GET /feed/\(Self.id)/detail" where ["U2", "U3"].contains(Self.template):
+            row = Self.card()
+        case "GET /feed/personalized" where Self.scenario == "U2Feed":
+            row = ["generated_at": Self.stamp, "items": [Self.card()]] as Row
+        case "GET /auth/me" where Self.scenario.hasPrefix("child"): row = Self.account
+        case "GET /children" where Self.scenario.hasPrefix("child"): row = Self.children
+        case "GET /push/feedback": row = ["items": [Row](), "has_more": false] as Row
+        case "POST /feed/daily-post/\(Self.id)/events", "POST /feed/daily-video/\(Self.id)/events": row = Row()
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                   headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: row))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}

@@ -1,0 +1,158 @@
+// Appended to the QA copy for access to the actual private reader and service.
+@MainActor
+struct ReaderQARoot: View {
+    static var exitCount = 0
+    @State private var qaExits = 0
+    @State private var feedItem: ForYouItem?
+    var body: some View {
+        let scenario = ReaderFixture.scenario
+        let language = scenario.hasSuffix("EN") ? "en" : (scenario.hasSuffix("TW") ? "zh-TW" : "zh-CN")
+        let kind: ForYouKind = ReaderFixture.template == "U1" ? .dailyPost :
+            (ReaderFixture.template == "U4" ? .dailyVideo : .personalized)
+        let reference = ForYouReference(kind: kind, itemID: ReaderFixture.id,
+                                        template: kind == .personalized ? ReaderFixture.template : nil)
+        let listDate = ["U2List", "U2DayList", "U2DayMismatch"].contains(scenario)
+        let cached = scenario == "U2Legacy" ? ReaderFixture.midnight : (listDate ? ReaderFixture.date : nil)
+        let item = ForYouItem(reference: reference, title: ReaderFixture.title, published: cached,
+                              recommendedAt: scenario == "U2DayMismatch" ? ReaderFixture.date : nil,
+                              seenAt: ReaderFixture.date, deliveryID: scenario == "U2Delivery" ? "offline" : nil)
+        let service = ForYouService(token: ReaderFixture.authorization, language: ForYouLanguage(language), aiAllowed: true)
+        if qaExits > 0 {
+            Text(verbatim: "ReaderExit-\(qaExits)").accessibilityIdentifier("qa-reader-exited")
+        } else if ReaderFixture.feedCases.contains(scenario) && feedItem == nil {
+            ProgressView().task {
+                if case .cards(let received, let rows, _) = await service.fetch(kind), received == kind {
+                    feedItem = rows.first
+                }
+            }
+        } else {
+            ForYouDetail(userID: ReaderFixture.owner, item: feedItem ?? item, service: service,
+                         onExit: {
+                             ReaderQARoot.exitCount += 1
+                             if ProcessInfo.processInfo.arguments.contains("-VerifyReaderExit") {
+                                 qaExits += 1
+                             }
+                         }, onUnauthorized: { preconditionFailure("Fixture session rejected") })
+                .environment(\.openURL, OpenURLAction { _ in .discarded })
+        }
+    }
+}
+
+private extension ForYouDetail {
+    @MainActor func runReaderFixture() async {
+        let scenario = ReaderFixture.scenario
+        if scenario.hasPrefix("P01") { return }
+        func mark(_ success: Bool, _ detail: String) {
+            let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("reader-\(ReaderFixture.runID).txt")
+            let line = (success ? "PASS " : "FAIL ") + scenario + " | " + detail + "\n"
+            try! line.write(to: file, atomically: true, encoding: .utf8)
+        }
+        guard let loaded = displayedArticle, loaded.isReading, loaded.item.title == ReaderFixture.title,
+              !loaded.sections.isEmpty else { return mark(false, "Detail missing") }
+        let stamp = readerTimestamp(loaded)
+        switch scenario {
+        case "U2Feed", "U1Generated", "U4Generated", "U1GeneratedList", "U4GeneratedList":
+            guard loaded.item.published == nil, loaded.item.recommendedAt == ReaderFixture.date,
+                  stamp == "推荐于 " + readerDate(ReaderFixture.date) else {
+                return mark(false, "Lost or mislabelled envelope timestamp")
+            }
+        case "U1EnvelopeDay", "U1EnvelopeList", "U1CardDay", "U2Day", "U2DayMismatch", "U2Legacy":
+            guard loaded.item.published == nil, stamp == "2026年12月23日" else {
+                return mark(false, "Missing day, invented midnight, or borrowed a time from another day")
+            }
+        case "U3", "U3LongForm":
+            guard loaded.item.published == nil, stamp == "Nuri" else {
+                return mark(false, "Invented a date from a local open")
+            }
+        default:
+            guard loaded.item.published == ReaderFixture.date, stamp == readerDate(ReaderFixture.date) else {
+                return mark(false, "Incorrect publication or matching list date")
+            }
+        }
+        if scenario == "U2Midnight" && !stamp.hasSuffix(" · 00:00") {
+            return mark(false, "Explicit midnight timestamp lost")
+        }
+        if scenario == "U1Lab" {
+            guard stamp == "2026年12月12日 · 23:45", readingLabel(loaded) == "短读 · 约 2 分钟",
+                  loaded.links.count == 3, loaded.sections.count == ReaderFixture.labPoints.count else {
+                return mark(false, "U1 reference heading or source count differs")
+            }
+            for (i, point) in ReaderFixture.labPoints.enumerated() {
+                let section = loaded.sections[i]
+                guard section.title == point.title, section.body == point.text,
+                      section.blockID == "tip-\(i)", section.images.count == point.count,
+                      section.links.map({ $0.url.lastPathComponent }) == point.sources else {
+                    return mark(false, "U1 sample block \(i) lost title, images, or reference bindings")
+                }
+            }
+        }
+        if scenario == "U2LongForm" || scenario == "U3LongForm" {
+            guard loaded.sections.count == 1, let first = loaded.sections.first,
+                  first.title == "保留章节", first.body.hasPrefix("孩子翻开图画书"),
+                  first.blockID == "verified-block", first.citationCaption == "参考图文" else {
+                return mark(false, "Lost long-form chapter metadata")
+            }
+            if scenario == "U2LongForm" {
+                guard first.links.count == 1, first.links.first?.url.lastPathComponent == "verified" else {
+                    return mark(false, "Long-form block lost its reviewed citation")
+                }
+            } else if !first.links.isEmpty {
+                return mark(false, "Unexpected inline citation for podcast")
+            }
+        }
+        if scenario == "U2SectionsWin" {
+            guard loaded.sections.count == 4, loaded.sections.first?.title == "共读片段 1" else {
+                return mark(false, "Primary chapters were replaced or duplicated")
+            }
+        }
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        guard !jumpVisible, !touching else { return mark(false, "Unexpected controls on entry") }
+        func observer(_ view: UIView) -> ReaderContact? {
+            if let c = view.gestureRecognizers?.compactMap({ $0 as? ReaderContact }).first { return c }
+            for child in view.subviews {
+                if let c = observer(child) { return c }
+            }
+            return nil
+        }
+        guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .flatMap({ $0.windows }).first(where: { $0.isKeyWindow }),
+              let contact = observer(window), let notify = contact.notify,
+              let scroll = contact.view as? UIScrollView, contact.isEnabled,
+              !contact.cancelsTouchesInView, !contact.delaysTouchesBegan, !contact.delaysTouchesEnded
+        else { return mark(false, "No passive contact observer on the article") }
+        if scenario == "U2Scroll" {
+            let before = scroll.contentOffset.y
+            readingMemory.jump(toEnd: true, animated: false)
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard scroll.contentOffset.y > before + 10, !jumpVisible else {
+                return mark(false, "Programmatic scroll failed or revealed controls")
+            }
+            notify(true)
+            guard touching && jumpVisible else { return mark(false, "No exit after scrolling") }
+            notify(false)
+            exitReader()
+            guard ReaderQARoot.exitCount == 1 else { return mark(false, "Exit not routed") }
+        }
+        // Use the observer installed on the real scroll view. No synthetic screen taps.
+        if scenario.hasSuffix("Held") || scenario.hasSuffix("Release") {
+            notify(true)
+            guard jumpVisible, touching else { return mark(false, "Touch did not reveal controls") }
+            try? await Task.sleep(nanoseconds: 2_350_000_000)
+            guard jumpVisible, touching else { return mark(false, "Controls faded during hold") }
+            if scenario.hasSuffix("Release") {
+                notify(false)
+                guard !touching else { return mark(false, "Release not registered") }
+                try? await Task.sleep(nanoseconds: 2_700_000_000)
+                guard !jumpVisible else { return mark(false, "Controls failed to fade after release") }
+            }
+        }
+        guard !Task.isCancelled else { return }
+        let date = readerTimestamp(loaded)
+        mark(true, "date \(date), controls \(jumpVisible), held \(touching), sections \(loaded.sections.count)")
+        if scenario.hasSuffix("Held") {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            notify(false)
+        }
+    }
+}

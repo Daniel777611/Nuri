@@ -659,7 +659,16 @@ private struct AlphaWorkspace: View {
             NavigationView {
                 workspacePage
                     .safeAreaInset(edge: .bottom, spacing: 0) {
+#if NURI_PUBLIC
                         if tab != .chat { navigation(bottomInset: geometry.safeAreaInsets.bottom) }
+#else
+                        if tab == .updates {
+                            PushHomeDock(language: ForYouLanguage(languageCode)) { index in
+                                let destination = Tab.visible[index]
+                                if destination == .chat { openChat() } else { tab = destination }
+                            }.padding(.bottom, max(20, geometry.safeAreaInsets.bottom - 14))
+                        } else if tab != .chat { navigation(bottomInset: geometry.safeAreaInsets.bottom) }
+#endif
                     }
                     .ignoresSafeArea(.container, edges: tab == .chat ? [] : .bottom)
             }

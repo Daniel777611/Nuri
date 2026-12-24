@@ -184,14 +184,70 @@ struct AlphaEventTranslations {
 }
 #endif
 
+// Figma P01. Only the push tab uses this dock. Navigation still belongs to AlphaWorkspace.
+struct PushHomeDock: View {
+    let language: ForYouLanguage
+    let select: (Int) -> Void
+
+    var body: some View {
+        let icons = ["Home", "Chat", "Bell", "Community"]
+        let labels = [language.copy("Home", "首页", "首頁"), language.copy("Chat", "对话", "對話"),
+                      language.pageTitle, language.copy("Community", "社区", "社區")]
+        let keys = ["home", "chat", "push", "community"]
+        HStack(spacing: 0) {
+            ForEach(icons.indices, id: \.self) { index in
+                if index > 0 { Spacer(minLength: 0) }
+                Button { select(index) } label: {
+                    Image("PushP01" + icons[index]).resizable().frame(width: 26, height: 26)
+                        .frame(maxWidth: 72).frame(height: 46).contentShape(Rectangle())
+                        .background(index == 2 ? Color.white.opacity(0.66) : .clear, in: Capsule())
+                }
+                .buttonStyle(.plain).accessibilityLabel(labels[index])
+                .accessibilityAddTraits(index == 2 ? .isSelected : [])
+                .accessibilityIdentifier("nuri-tab-" + keys[index])
+            }
+        }
+        .padding(.horizontal, 12).frame(maxWidth: 346).frame(height: 56)
+        .background(.ultraThinMaterial, in: Capsule())
+        .background(Color(red: 1, green: 254/255, blue: 252/255).opacity(0.78), in: Capsule())
+        .shadow(color: ForYouColor.plum.opacity(0.10), radius: 7, y: 5)
+        .padding(.horizontal, 28)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("nuri-tab-bar")
+    }
+}
+
+private enum PushFilter: String, CaseIterable {
+    case all, articles, podcasts, videos, events
+
+    func label(_ lang: ForYouLanguage) -> String {
+        switch self {
+        case .all: return lang.copy("All", "全部", "全部")
+        case .articles: return lang.copy("Articles", "图文", "圖文")
+        case .podcasts: return lang.copy("Podcasts", "播客", "播客")
+        case .videos: return lang.copy("Videos", "视频", "影片")
+        case .events: return lang.copy("Events", "活动", "活動")
+        }
+    }
+
+    func includes(_ item: ForYouItem) -> Bool {
+        if self == .all { return true }
+        switch item.reference.kind {
+        case .dailyPost: return self == .articles
+        case .dailyVideo: return self == .videos
+        case .localActivity: return self == .events
+        case .personalized: return self == (item.reference.template == "U3" ? .podcasts : .articles)
+        }
+    }
+}
+
+
 private struct ForYouPage: View {
     let userID: String
     let service: ForYouService
     let onUnauthorized: () -> Void
 
     @State private var today: [ForYouItem] = []
-    @State private var historyLimit = ForYouHistory.pageSize
-    @State private var incompleteHistory = false
     @State private var feedDay = Calendar.current.startOfDay(for: .now)
     @State private var history = ForYouHistory()
     @State private var showingSaved = false
@@ -229,30 +285,45 @@ private struct ForYouPage: View {
         (today + history.recent + history.saved).compactMap(\.activityEnd).filter { $0 > activityClock }.min()
     }
 
-    private var collection: [ForYouItem] {
-        history.recommendations(excluding: visibleToday, now: activityClock)
+    @State private var filter: PushFilter = .all
+    @State private var bookmark: ForYouItem?
+    @ScaledMetric(relativeTo: .body) private var coverTitleHeight: CGFloat = 62
+
+    // A personal delivery log is not a popularity signal. Only the verified
+    // selections in the live feed participate here. History stays in My Favorites.
+    private var highlights: [ForYouItem] {
+        visibleToday.filter { $0.topicSelected == true && filter.includes($0) }
+    }
+
+    private var picks: [ForYouItem] {
+        visibleToday.filter { $0.topicSelected != true && filter.includes($0) }
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                ForYouNavigation(title: language.pageTitle, language: language)
-                Button { showingSaved = true } label: {
-                    HStack(spacing: 6) {
-                        NuriIcon(name: "bookmark", size: 18)
-                        Text(language.copy("My Favorites", "我的收藏", "我的收藏")).font(NuriTheme.font(16, bold: true))
-                    }
-                    .frame(minHeight: NuriMetrics.hitSize)
-                }.buttonStyle(StableButtonStyle()).foregroundColor(NuriTheme.accent)
-                    .padding(.trailing, 20).accessibilityIdentifier("push-saved-toggle")
+        GeometryReader { frame in
+            VStack(spacing: 0) {
+                header
+                ScrollView(showsIndicators: false) { content }
+                    .refreshable { await refresh() }
             }
-            ScrollView(showsIndicators: false) {
-                content
-            }
-            .refreshable { await refresh() }
+            .padding(.top, max(45, frame.safeAreaInsets.top - 18))
+            .ignoresSafeArea(.container, edges: .top)
         }
-        .background { ForYouBackdrop() }
+        .background {
+            Color(red: 244/255, green: 237/255, blue: 229/255).ignoresSafeArea()
+            ForYouBackdrop(asset: "PushUnifiedBackdrop").opacity(0.82)
+        }
+#if !NURI_PUBLIC
+        .sheet(item: $bookmark) { captured in
+            PushShelfPicker(userID: userID, item: captured, service: service, onUnauthorized: onUnauthorized) {
+                history = ForYouHistory.read(userID: userID)
+            }
+        }
+#endif
+
+
         .navigationBarHidden(true)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("alpha-push-hub")
         .fullScreenCover(isPresented: $showingSaved, onDismiss: {
             history = ForYouHistory.read(userID: userID)
@@ -286,82 +357,96 @@ private struct ForYouPage: View {
             loadID = nil
             today = []
             feedDay = day
-            historyLimit = ForYouHistory.pageSize
+            filter = .all
+        }
+    }
+
+    private var header: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 0) {
+                Text(language.pageTitle).font(NuriTheme.font(30, bold: true))
+                    .foregroundStyle(NuriTheme.title).accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                Button { showingSaved = true } label: {
+                    HStack(spacing: 6) {
+                        Image("PushP01Shelf").resizable().frame(width: 12.76, height: 17.16)
+                            .frame(width: 22, height: 22)
+                        Text(language.copy("My Favorites", "我的收藏", "我的收藏"))
+                            .font(NuriTheme.font(16, bold: true)).lineLimit(1).minimumScaleFactor(0.8)
+                    }
+                    .frame(minHeight: 44).contentShape(Rectangle())
+                }.buttonStyle(.plain).foregroundStyle(NuriTheme.accent)
+                    .accessibilityIdentifier("push-saved-toggle")
+            }
+            .padding(.leading, 24).padding(.trailing, 22).frame(minHeight: 44)
+            HStack(spacing: 0) {
+                ForEach(PushFilter.allCases, id: \.self) { option in
+                    if option != .all { Spacer(minLength: 0) }
+                    let active = filter == option
+                    Button { filter = option } label: {
+                        Text(option.label(language))
+                            .font(active ? NuriTheme.font(18, bold: true) : NuriTheme.font(16).weight(.medium))
+                            .foregroundStyle(active ? NuriTheme.title : NuriTheme.secondary)
+                            .lineLimit(1).minimumScaleFactor(0.72)
+                            .frame(width: language.code == "en" ? 56 : 44).frame(minHeight: 40).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                        .accessibilityAddTraits(active ? .isSelected : [])
+                        .accessibilityIdentifier("push-filter-" + option.rawValue)
+                }
+            }
+            .padding(.leading, 20).padding(.trailing, 14)
         }
     }
 
     private var content: some View {
-        let rows = collection
-        return LazyVStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(dateLabel)
-                    .font(.system(size: 12))
-                    .frame(minHeight: 24, alignment: .leading)
+        let cards = picks
+        let topics = highlights
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
                 Text(language.copy("Today’s picks", "今日推荐", "今日推薦"))
-                    .font(ForYouFont.serif(32))
-                    .frame(height: 42, alignment: .leading)
-                    .accessibilityAddTraits(.isHeader)
-            }
-            .foregroundStyle(ForYouColor.plum)
-            .padding(.leading, 20)
-            .padding(.top, 14)
-            .padding(.bottom, 18)
-
-            if visibleToday.isEmpty {
-                emptyToday
+                    .font(NuriTheme.font(24, bold: true)).accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                Text(dateLabel).font(NuriTheme.font(14)).foregroundStyle(Color(red: 81/255, green: 51/255, blue: 68/255))
+                    .lineLimit(1).minimumScaleFactor(0.72)
+            }.frame(minHeight: 36)
+                .padding(.leading, 22).padding(.trailing, 20).padding(.top, 16)
+                .padding(.bottom, 8)
+            if cards.isEmpty {
+                emptyToday.padding(.horizontal, 18)
             } else {
-                ForEach(Array(visibleToday.enumerated()), id: \.element.id) { index, item in
-                    todayCard(item, index: index)
-                        .padding(.bottom, 10)
-                }
-            }
-
-            HStack {
-                Text(language.recent)
-                    .font(.system(size: 20, weight: .bold))
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 9)
-
-            if incompleteHistory {
-                Button(language.copy("Some history couldn’t load. Retry", "部分历史记录未能同步，点击重试", "部分歷史記錄未能同步，點擊重試")) {
-                    Task { await refresh() }
-                }.disabled(loading).padding(12).accessibilityIdentifier("push-history-retry")
-            }
-            if rows.isEmpty && loading {
-                ProgressView().padding()
-            } else if rows.isEmpty && !incompleteHistory {
-                ForYouFont.text(language.copy("Earlier recommendations will appear here.", "之前推送给你的内容会在这里显示。", "之前推薦給你的內容會在這裡顯示。"),
-                    size: 14, lineHeight: 22)
-                    .foregroundStyle(ForYouColor.quiet)
-                    .padding(.leading, 8)
-            } else if !rows.isEmpty {
-                LazyVStack(spacing: 0) {
-                    ForEach(rows.prefix(historyLimit), id: \.historyRowID) { item in
-                        Button { selected = ReaderRoute(item: item, listen: false) } label: {
-                            historyRow(item)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(Array(cards.enumerated()), id: \.element.id) { index, item in
+                            todayCard(item, index: index)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("push-history-item")
+                    }.padding(.horizontal, 20).padding(.top, 4).padding(.bottom, 10)
+                }.id(filter)
+            }
+            Text(language.copy("Hot topics", "热门话题", "熱門話題"))
+                .font(NuriTheme.font(24, bold: true)).frame(minHeight: 34)
+                .accessibilityAddTraits(.isHeader).padding(.leading, 22).padding(.top, 14).padding(.bottom, 12)
+            VStack(spacing: 7) {
+                ForEach(Array(topics.enumerated()), id: \.element.id) { index, item in
+                    Button { selected = ReaderRoute(item: item, listen: false) } label: {
+                        topicRow(item, index: index)
                     }
-                    if rows.count > historyLimit {
-                        Button(language.copy("Show more", "查看更多", "查看更多")) {
-                            historyLimit += ForYouHistory.pageSize
-                        }
-                        .frame(maxWidth: .infinity, minHeight: NuriMetrics.hitSize)
-                        .accessibilityIdentifier("push-history-more")
+                    .buttonStyle(.plain).accessibilityLabel(item.title)
+                    .accessibilityIdentifier("push-topic-\(index)")
+                }
+                if topics.isEmpty {
+                    if loading { ProgressView().tint(NuriTheme.accent).frame(maxWidth: .infinity, minHeight: 60) }
+                    else {
+                        Text(language.copy("No topics available yet.", "暂无热门话题", "暫無熱門話題"))
+                            .font(NuriTheme.font(14)).foregroundStyle(NuriTheme.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 60)
                     }
                 }
-                .padding(12)
-                .background { ForYouSurface(radius: 24) }
-            }
+            }.padding(.horizontal, 18)
         }
-        .foregroundStyle(ForYouColor.ink)
-        .padding(.horizontal, 12)
-        .padding(.bottom, 16)
+        .foregroundStyle(NuriTheme.title)
+        .padding(.bottom, 18)
     }
+
 
     private var emptyToday: some View {
         VStack(spacing: 8) {
@@ -395,73 +480,110 @@ private struct ForYouPage: View {
         return language.copy("No new recommendations yet.", "暂时没有新的推荐。", "暫時沒有新的推薦。")
     }
 
-    private func todayCard(_ item: ForYouItem, index: Int) -> some View {
-        let isFirst = index == 0
-#if NURI_PUBLIC
-        let summary = item.summary
-#else
-        let summary = eventText.text(item.eventSource, for: eventRequest)?.summary ?? item.summary
-#endif
-        return VStack(alignment: .leading, spacing: 0) {
-            Button { selected = ReaderRoute(item: item, listen: false) } label: {
-                VStack(alignment: .leading, spacing: 0) {
-                    if item.image != nil || item.previewPage != nil || isFirst {
-                        ForYouCover(item: item)
-                            .frame(height: isFirst ? 184 : 122)
-                            .clipShape(RoundedRectangle(cornerRadius: 22))
-                            .padding(.bottom, 12)
-                    }
-                    ForYouFont.text(item.reference.label(language), size: 12, lineHeight: 20)
-                        .foregroundStyle(ForYouColor.quiet)
-                    ForYouFont.text(item.title, size: 24, lineHeight: 32, weight: .bold, serif: isFirst)
-                        .padding(.bottom, 3)
-                    if let summary {
-                        ForYouFont.text(summary, size: 14, lineHeight: 22, limit: 2)
-                            .foregroundStyle(ForYouColor.quiet)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(item.title)
+    private func caption(_ item: ForYouItem) -> String {
+        let label = item.reference.label(language)
 #if !NURI_PUBLIC
-            .accessibilityValue(item.eventSource != nil ? (summary ?? "") : "")
-#endif
-            .accessibilityIdentifier("push-today-item-\(index)")
-            if item.canListen {
-                Button { selected = ReaderRoute(item: item, listen: true) } label: {
-                    ForYouListenLabel(language: language)
-                }
-                .buttonStyle(.plain)
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .padding(.top, 8)
-                .accessibilityIdentifier("push-today-listen-\(index)")
-            }
+        if item.canListen, let n = item.shelfMinutes {
+            return label + language.copy(" · \(n) min", " · \(n) 分钟", " · \(n) 分鐘")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(20)
-        .background { ForYouSurface(radius: 28, whiteOpacity: 186 / 255) }
+#endif
+        return label
     }
 
-    private func historyRow(_ item: ForYouItem) -> some View {
-        HStack(spacing: 12) {
-            ForYouCover(item: item)
-                .frame(width: 54, height: 54)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-            VStack(alignment: .leading, spacing: 4) {
-                Text(item.title).font(.system(size: 16, weight: .semibold)).lineLimit(2)
-                Text(item.hasEnded(at: activityClock) ? language.activityEnded : item.reference.label(language))
-                    .font(.system(size: 12)).foregroundColor(ForYouColor.quiet)
+    private func todayCard(_ item: ForYouItem, index: Int) -> some View {
+        let tint = [Color(red: 50/255, green: 20/255, blue: 9/255),
+                    Color(red: 13/255, green: 17/255, blue: 30/255),
+                    Color(red: 45/255, green: 23/255, blue: 11/255)][index % 3]
+        let gradient = LinearGradient(stops: [
+            .init(color: .clear, location: 0.46),
+            .init(color: tint.opacity(index == 0 ? 0.32 : 0.28), location: 0.68),
+            .init(color: tint.opacity(index == 0 ? 0.70 : 0.65), location: 0.88),
+            .init(color: tint.opacity(index == 0 ? 0.87 : 0.86), location: 1)
+        ], startPoint: .top, endPoint: .bottom)
+        let card = RoundedRectangle(cornerRadius: 24)
+        let inset: CGFloat = index == 1 ? 82 : 18
+        let saved = history.saved.contains { $0.reference.link().key == item.reference.link().key }
+        return ZStack(alignment: .top) {
+            Button { selected = ReaderRoute(item: item, listen: false) } label: {
+                PushArtwork(primary: item.image, page: item.previewPage, purpose: item.artworkPurpose,
+                            fallbackAsset: item.artworkPurpose == .event ? nil : "PushP01Cover\(index % 3)")
+                    .overlay(gradient)
+                    .overlay(alignment: .bottomLeading) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(caption(item)).font(NuriTheme.font(12).weight(.medium)).tracking(0.7).lineLimit(1)
+                                .minimumScaleFactor(0.75).frame(minHeight: 20)
+                            Text(item.title).font(NuriTheme.font(index == 1 ? 22 : 24, bold: true, serif: true))
+                                .lineLimit(2).minimumScaleFactor(0.82).multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(height: coverTitleHeight, alignment: .center)
+                        }.foregroundStyle(.white).padding(.leading, inset).padding(.trailing, 16).padding(.bottom, 15)
+                    }
+                    .frame(width: 294, height: 280).clipShape(card).contentShape(card)
             }
-            Spacer()
-            ForYouIcon(name: "AlphaPushRight")
+            .buttonStyle(.plain).accessibilityLabel(item.title)
+#if !NURI_PUBLIC
+            .accessibilityValue(item.eventSource != nil ? (eventText.text(item.eventSource, for: eventRequest)?.summary ?? item.summary ?? "") : "")
+#endif
+            .accessibilityIdentifier("push-today-item-\(index)")
+
+            HStack(spacing: 0) {
+                if item.canListen && service.aiAllowed {
+                    Button { selected = ReaderRoute(item: item, listen: true) } label: {
+                        HStack(spacing: 5) {
+                            Image("PushP01Listen").resizable().frame(width: 14.28, height: 13.68).frame(width: 16, height: 16)
+                            Text(language.copy("Listen", "听全文", "聽全文")).font(NuriTheme.font(14).weight(.medium))
+                                .lineLimit(1).minimumScaleFactor(0.8)
+                        }
+                        .foregroundStyle(Color(red: 65/255, green: 44/255, blue: 57/255))
+                        .frame(width: 84, height: 30)
+                        .background(.white.opacity(0.81), in: Capsule())
+                        .shadow(color: Color.black.opacity(0.12), radius: 7, y: 1)
+                        .frame(height: 44).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityIdentifier("push-today-listen-\(index)")
+                }
+                Spacer(minLength: 0)
+#if !NURI_PUBLIC
+                Button { bookmark = item } label: {
+                    Group {
+                        if saved { NuriIcon(name: "bookmark.fill", size: 24).foregroundColor(NuriTheme.title) }
+                        else { Image("PushP01Save").resizable().frame(width: 13.92, height: 18.72) }
+                    }.frame(width: 40, height: 40).background(.white.opacity(0.82), in: Circle())
+                        .shadow(color: ForYouColor.plum.opacity(0.07), radius: 7, y: 5)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .accessibilityLabel(saved ? language.copy("Manage bookmark", "管理收藏", "管理收藏") : language.saved)
+                    .accessibilityAddTraits(saved ? .isSelected : [])
+                    .accessibilityIdentifier("push-today-bookmark-\(index)")
+#endif
+            }
+            .padding(.leading, index == 1 ? 82 : 16).padding(.trailing, 10).padding(.top, 10)
         }
-        .padding(.vertical, 7)
-        .padding(.horizontal, 6)
-        .frame(minHeight: 76)
+        .frame(width: 294, height: 280)
+        .overlay(card.strokeBorder(.white.opacity(0.8), lineWidth: 0.7).allowsHitTesting(false))
+        .shadow(color: ForYouColor.plum.opacity(0.06), radius: 7, y: 5)
+    }
+
+    private func topicRow(_ item: ForYouItem, index: Int) -> some View {
+        HStack(spacing: 14) {
+            PushArtwork(primary: item.image, page: item.previewPage, purpose: item.artworkPurpose,
+                        fallbackAsset: "PushP01Topic\(index % 3)")
+                .frame(width: 82, height: 60)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.topicTitle ?? item.title).font(NuriTheme.font(18, bold: true))
+                    .foregroundStyle(NuriTheme.ink).lineLimit(1)
+                if let line = item.topicQuestion ?? (item.topicTitle == nil ? item.summary : item.title) {
+                    Text(line).font(NuriTheme.font(14)).foregroundStyle(NuriTheme.secondary).lineLimit(1)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            Image("PushP01Next").resizable().frame(width: 7.1, height: 12.6).frame(width: 20, height: 20)
+        }
+        .padding(.leading, 8).padding(.trailing, 10).frame(minHeight: 73)
+        .background { RoundedRectangle(cornerRadius: 18).fill(Color.white.opacity(0.71))
+                .shadow(color: ForYouColor.plum.opacity(0.05), radius: 7, y: 5) }
         .contentShape(Rectangle())
     }
+
 
     private func detail(_ item: ForYouItem, listen: Bool = false) -> some View {
         var page = ForYouDetail(
@@ -524,9 +646,8 @@ private struct ForYouPage: View {
                     history = ForYouHistory.read(userID: userID)
                     for record in records.reversed() { history.apply(record) }
                     history.persist(userID: userID)
-                case .history(let items, let incomplete, let conversations):
+                case .history(let items, _, let conversations):
                     remember(items, conversations: conversations)
-                    incompleteHistory = incomplete
                 case .failed:
                     failed = true
                 case .unauthorized:
@@ -829,7 +950,7 @@ private struct ForYouDetail: View {
                                 HStack {
                                     Text(language.copy("Continue chatting with Nuri", "继续与 Nuri 聊聊", "繼續與 Nuri 聊聊"))
                                     Spacer()
-                                    NuriIcon(name: "chevron.right", size: 20)
+                                    NuriIcon(name: "chevron.right", size: 16)
                                 }.font(NuriTheme.font()).lineSpacing(5).modifier(CardSurface())
                             }.buttonStyle(StableButtonStyle()).accessibilityIdentifier("continuePushBranch")
                         }
@@ -964,11 +1085,13 @@ private struct ForYouDetail: View {
         if !jumpVisible { jumpVisible = true }
     }
 
-    private func readerDate(_ date: Date) -> String {
+    private func readerDate(_ date: Date, dayOnly: Bool = false) -> String {
         let format = DateFormatter()
         format.locale = Locale(identifier: language.code)
         format.calendar = Calendar(identifier: .gregorian)
-        format.dateFormat = language.copy("MMM d, yyyy · HH:mm", "yyyy年M月d日 · HH:mm", "yyyy年M月d日 · HH:mm")
+        // A date-only response is a calendar label, independent of the device's time zone.
+        if dayOnly { format.timeZone = TimeZone(secondsFromGMT: 0) }
+        format.dateFormat = language.copy("MMM d, yyyy", "yyyy年M月d日", "yyyy年M月d日") + (dayOnly ? "" : " · HH:mm")
         return format.string(from: date)
     }
 
@@ -990,6 +1113,12 @@ private struct ForYouDetail: View {
         if let date = article.item.recommendedAt {
             return language.copy("Recommended ", "推荐于 ", "推薦於 ") + readerDate(date)
         }
+        if let day = article.item.publicationDay {
+            let parser = ISO8601DateFormatter()
+            parser.formatOptions = [.withFullDate]
+            parser.timeZone = TimeZone(secondsFromGMT: 0)
+            if let date = parser.date(from: day) { return readerDate(date, dayOnly: true) }
+        }
         if let savedTimestamp {
             return language.copy("Saved ", "收藏于 ", "收藏於 ") + readerDate(savedTimestamp)
         }
@@ -1006,7 +1135,10 @@ private struct ForYouDetail: View {
                 if article.item.canListen {
                     Button { listen(to: article) } label: {
                         HStack(spacing: 4) {
-                            NuriIcon(name: "headphones", size: 16)
+                            Image(systemName: "headphones")
+                                .font(.system(size: 16, weight: .regular))
+                                .symbolRenderingMode(.monochrome).foregroundStyle(NuriTheme.accent)
+                                .frame(width: 16, height: 16).accessibilityHidden(true)
                             Text(language.copy("Listen", "听全文", "聽全文"))
                         }
                         .font(NuriTheme.font(12)).padding(.horizontal, NuriMetrics.pageInset)
@@ -1587,7 +1719,11 @@ private struct ForYouDetail: View {
     }
 
     private func actionIcon(_ icon: String, label: String, action: @escaping () -> Void) -> some View {
-        CompactAction(icon: icon, label: label, action: action)
+        // Only the reader uses the Lab's 16-point footer glyphs. Preserve the 44-point target.
+        Button(action: action) {
+            NuriIcon(name: icon, size: 16)
+                .frame(width: NuriMetrics.hitSize, height: NuriMetrics.hitSize).contentShape(Rectangle())
+        }.buttonStyle(StableButtonStyle())
     }
 
     private func sourceSheet(_ links: [ForYouArticle.Source]) -> some View {
@@ -1702,19 +1838,13 @@ private struct ForYouDetail: View {
             var next = try await service.detail(item.reference)
             guard !Task.isCancelled else { return }
             if next?.isReading == true, next?.item.published == nil {
-                // Detail responses can omit the list timestamp. A local seenAt is
-                // not a delivery date unless this is a verified notification row.
-                var date = item.published
-                if date == nil && item.deliveryID != nil { date = item.seenAt }
+                var matches = [item]
 #if !NURI_PUBLIC
-                if date == nil {
-                    date = history.deliveries?.first { $0.deliveryID != nil && $0.shelfKey == item.shelfKey }?.seenAt
-                }
+                matches += (history.deliveries ?? []).filter { $0.deliveryID != nil && $0.shelfKey == item.shelfKey }
                 savedTimestamp = history.shelf?.savedAt[item.shelfKey]
 #endif
-                let matches = (history.recent + history.saved).filter { $0.id == item.id }
-                next?.item.published = date ?? matches.compactMap(\.published).first
-                next?.item.recommendedAt = item.recommendedAt ?? matches.compactMap(\.recommendedAt).first
+                matches += (history.recent + history.saved).filter { $0.id == item.id }
+                next?.item.resolveReaderDates(from: matches)
             }
             article = next
             if let next, next.item.activityEnd != nil {
@@ -1939,7 +2069,6 @@ struct ForYouLanguage: Sendable {
     }
 
     var saved: String { copy("Saved", "收藏", "收藏") }
-    var recent: String { copy("Recently recommended", "最近推荐", "最近推薦") }
     var activityEnded: String { copy("Event ended", "活动已结束", "活動已結束") }
     var pageTitle: String { copy("For You", "推送", "推送") }
 
@@ -2043,9 +2172,15 @@ private struct ForYouItem: Identifiable, Codable, Sendable {
     let reference: ForYouReference
     let title: String
     var summary: String?
+    var topicSelected: Bool?
+    var topicTitle: String?
+    var topicQuestion: String?
     var image: URL?
     var source: String?
     var published: Date?
+    var publicationDay: String?
+    // Before 1172, a day without a time was cached as a local midnight.
+    var hasPublicationTime: Bool?
     var recommendedAt: Date?
     var contentLanguage: String?
     var hasNarration: Bool?
@@ -2065,6 +2200,33 @@ private struct ForYouItem: Identifiable, Codable, Sendable {
     }
     var artworkPurpose: PushMediaPurpose { reference.kind == .localActivity ? .event : .cover }
     var id: String { reference.stableID }
+    // Candidates are already scoped to this signed-in account and this content.
+    // Preserve a civil day across time zone changes and never borrow a time from another day.
+    mutating func resolveReaderDates(from matches: [ForYouItem]) {
+        guard published == nil else { return }
+        let calendar = Calendar(identifier: .gregorian)
+        func isLegacyDay(_ row: ForYouItem) -> Bool {
+            guard row.hasPublicationTime == nil, let date = row.published else { return false }
+            return calendar.startOfDay(for: date) == date
+        }
+        let local = ISO8601DateFormatter()
+        local.formatOptions = [.withFullDate]
+        local.timeZone = .current
+        if publicationDay == nil, let first = matches.first(where: { $0.publicationDay != nil || $0.published != nil }) {
+            publicationDay = first.publicationDay
+            if isLegacyDay(first), let date = first.published { publicationDay = local.string(from: date) }
+        }
+        let day = publicationDay
+        func sameDay(_ date: Date) -> Bool { day == nil || local.string(from: date) == day }
+        let exact = matches.lazy.filter { !isLegacyDay($0) }.compactMap(\.published).first(where: sameDay)
+        // A local open is never a timestamp. Delivery rows derive seenAt from sent_at.
+        let sent = matches.lazy.filter { $0.deliveryID != nil }.map(\.seenAt).first(where: sameDay)
+        published = exact ?? sent
+        if published != nil { hasPublicationTime = true }
+        if let date = recommendedAt, !sameDay(date) { recommendedAt = nil }
+        if recommendedAt == nil { recommendedAt = matches.lazy.compactMap(\.recommendedAt).first(where: sameDay) }
+    }
+
     var canListen: Bool {
         reference.kind != .localActivity && reference.template != "U7" &&
             (summary?.isEmpty == false || hasNarration == true)
@@ -2275,8 +2437,9 @@ private struct ForYouHistory: Codable {
                 if item.summary == nil { item.summary = existing.summary }
                 if item.source == nil { item.source = existing.source }
                 if item.contentFingerprint == existing.contentFingerprint && item.title == existing.title {
-                    item.published = item.published ?? existing.published
-                    item.recommendedAt = existing.recommendedAt ?? item.recommendedAt
+                    // A refresh can advance generated_at, but must not move a dated story to another day.
+                    if item.publicationDay == nil { item.recommendedAt = existing.recommendedAt ?? item.recommendedAt }
+                    item.resolveReaderDates(from: [existing])
                 }
 #if !NURI_PUBLIC
                 item.shelfMinutes = item.shelfMinutes ?? existing.shelfMinutes
@@ -2456,7 +2619,11 @@ private struct ForYouService: Sendable {
             case .dailyPost, .dailyVideo:
                 let path = query(kind.endpoint, [("tz", TimeZone.current.identifier), ("locale", language.code)])
                 let response: ForYouEnvelope = try await AlphaAPI().get(path, token: token)
-                let card = response.state == "ready" ? response.card.flatMap { article($0, kind: kind)?.item } : nil
+                var card = response.state == "ready" ? response.card.flatMap { article($0, kind: kind)?.item } : nil
+                card?.recommendedAt = Self.stamp(response.generated_at)
+                if card?.published == nil, card?.publicationDay == nil, let day = response.day, Self.dateOnly(day) {
+                    card?.publicationDay = day
+                }
                 return .cards(kind, card.map { [$0] } ?? [], response.state == "pending")
             case .personalized:
                 let path = query(kind.endpoint, [("count", "3"), ("presentation", "category_cards")])
@@ -2469,6 +2636,13 @@ private struct ForYouService: Sendable {
                     if ref.feedRequestID == nil { ref.feedRequestID = ForYouReference.optionalID(response.feed_request_id) }
                     guard var item = article(card, kind: kind, context: ref)?.item else { return nil }
                     item.recommendedAt = generated
+                    // A prepared "featured" pair can be selected automatically.
+                    // A human selection needs explicit provenance from the server.
+                    if card.is_editor_pick == true {
+                        item.topicSelected = true
+                        item.topicTitle = clean(card.topic_title, limit: 160) ?? clean(card.topic_label, limit: 160)
+                        item.topicQuestion = clean(card.question, limit: 360)
+                    }
                     return item
                 } ?? []
                 return .cards(kind, cards, response.publication_state == "preparing")
@@ -2599,6 +2773,8 @@ private struct ForYouService: Sendable {
         guard ForYouReference.validID(reference.itemID) else { return nil }
         let itemID = reference.itemID
         let card: ForYouWireCard?
+        var generated: Date?
+        var envelopeDay: String?
         switch reference.kind {
         case .dailyPost, .dailyVideo:
             var fields: [(String, String?)] = [("locale", language.code)]
@@ -2606,6 +2782,8 @@ private struct ForYouService: Sendable {
             let path = query(reference.kind.endpoint + "/" + itemID, fields)
             let response: ForYouEnvelope = try await AlphaAPI().get(path, token: token)
             card = response.state == "ready" ? response.card : nil
+            generated = Self.stamp(response.generated_at)
+            envelopeDay = response.day
         case .localActivity:
 #if NURI_PUBLIC
             return nil
@@ -2623,6 +2801,9 @@ private struct ForYouService: Sendable {
         }
         guard let card, card.id == itemID else { return nil }
         var result = article(card, kind: reference.kind, context: reference)
+        result?.item.recommendedAt = generated
+        if result?.item.published == nil, result?.item.publicationDay == nil,
+           let day = envelopeDay, Self.dateOnly(day) { result?.item.publicationDay = day }
         if reference.kind == .dailyVideo, aiAllowed, result != nil, clean(card.summary) == nil {
             struct VideoSummary: Decodable { let summary: String? }
             if let summary: VideoSummary = try? await AlphaAPI().get(query(
@@ -2776,17 +2957,21 @@ private struct ForYouService: Sendable {
         let prose = result.sections.map(\.body).joined(separator: "\n")
         result.item.contentFingerprint = ForYouItem.fingerprint(reference: result.item.reference, sourceURL: origin,
                                                                summary: result.item.summary, body: prose)
-        let day: Date? = card.day.flatMap { value in
-            guard Self.dateOnly(value) else { return nil }
-            let parser = ISO8601DateFormatter()
-            parser.formatOptions = [.withFullDate]
-            parser.timeZone = .current
-            return parser.date(from: value)
+        result.item.published = Self.stamp(card.push_published_at) ?? Self.stamp(card.published_at)
+        if result.item.published != nil {
+            result.item.hasPublicationTime = true
+        } else if let day = card.day, Self.dateOnly(day) {
+            result.item.publicationDay = day
         }
-        let publication = Self.stamp(card.push_published_at) ?? Self.stamp(card.published_at)
-        result.item.published = publication ?? day
         result.item.hasNarration = result.narrationText != nil
         if result.sourceAvailable {
+            if result.item.image == nil {
+                if result.item.reference.template == "U3", let original = result.originalURL {
+                    result.item.image = result.links.first { $0.url == original }?.thumbnail
+                } else {
+                    result.item.image = result.sections.lazy.compactMap { $0.images.first }.first
+                }
+            }
             // Resolve only the originating page. Secondary citations are never substituted for article photos.
             if kind == .localActivity || kind == .dailyVideo || result.item.reference.template == "U3" {
                 result.item.previewPage = result.links.first?.url
@@ -2904,6 +3089,10 @@ private struct ForYouService: Sendable {
         var source = source
         var links = sources((card.sources ?? []) + (card.resources ?? []), fallback: nil, title: nil)
         var details = sections(card.sections)
+        if details.isEmpty, reference.template != "U7", card.recall == nil {
+            // Use the same decoder so block IDs, captions and reviewed source bindings survive.
+            details = sections(card.long_form?.sections)
+        }
         if reference.template == "U7" || card.recall != nil {
             guard let recall = card.recall, recall.source_verified == true, recall.review_status == "approved",
                   recall.isMock != true, recall.is_mock != true,
@@ -3070,6 +3259,7 @@ private struct ForYouService: Sendable {
 }
 
 private struct ForYouEnvelope: Decodable {
+    let day: String?
     let feed_request_id: String?
     let generated_at: String?
     let state: String?
@@ -3197,6 +3387,9 @@ private struct ForYouWireCard: Decodable, Sendable {
     let related_session_id: String?
     let context_created_at: String?
     let content_category: String?
+    let topic_label: String?
+    let topic_title: String?
+    let is_editor_pick: Bool?
     let prepared_content_set_id: String?
     struct Block: Decodable, Sendable {
         let block_id: String
@@ -5488,6 +5681,7 @@ struct PushArtwork: View {
     var onImage: ((UIImage?) -> Void)?
     var podcastName: String? = nil
     var podcastHost: String? = nil
+    var fallbackAsset: String? = nil
     @State private var content: UIImage?
     @State private var displayed: [String]?
     @Environment(\.scenePhase) private var phase
@@ -5520,7 +5714,7 @@ struct PushArtwork: View {
                     .foregroundColor(Color(red: 1, green: 0.95, blue: 0.9))
                     .padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 } else {
-                    Image("AlphaPushPlaceholder").resizable().scaledToFill()
+                    Image(fallbackAsset ?? "AlphaPushPlaceholder").resizable().scaledToFill()
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height).clipped()

@@ -1,0 +1,12 @@
+identifier	x	y	width	height	result
+push-saved-toggle	288.0	45.0	92.0	44.0	PASS
+push-today-item-0	20.0	199.0	294.0	280.0	PASS
+nuri-tab-bar	28.0	798.0	346.0	56.0	PASS
+push-filter-all	20.0	95.0	44.0	40.0	PASS
+push-filter-articles	101.0	95.0	44.0	40.0	PASS
+push-filter-podcasts	182.0	95.0	44.0	40.0	PASS
+push-filter-videos	263.0	95.0	44.0	40.0	PASS
+push-filter-events	344.0	95.0	44.0	40.0	PASS
+push-topic-0	18.0	550.0	366.0	73.0	PASS
+push-topic-1	18.0	630.0	366.0	73.0	PASS
+push-topic-2	18.0	710.0	366.0	73.0	PASS
