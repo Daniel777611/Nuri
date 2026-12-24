@@ -1,0 +1,99 @@
+private extension AlphaWorkspace {
+    @MainActor
+    func runHomeFixture() async {
+        typealias F = HomeFixture
+        let scenario = F.scenario
+        let switched = user.id != F.owner
+        let daily = "/feed/daily-post"
+        let detail = daily + "/" + F.priorID
+        var sawPrior = false
+        var priorHits = 0
+        var stableTicks = 0
+        let ticks = scenario.hasPrefix("pending") ? 480 : 150
+        for _ in 0..<ticks {
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            guard session.user?.id == user.id else { return }
+            let dailyCount = F.hits(daily)
+            let history = F.hits("/notifications")
+            let details = F.hits(detail)
+            let prior = post?.id == F.priorID && post?.title == F.title(F.priorID) && post?.day == F.day(-1)
+            let current = post?.id == F.todayID && post?.title == F.title(F.todayID) && post?.day == F.day(0)
+            let learningHits = F.hits("/feed/article-personal/detail")
+            let firstFailed = F.hits("503/feed/daily-post/article-failed")
+            let historyFailed = F.hits("503/notifications")
+            let personalFailed = F.hits("503/feed/personalized")
+            let errors = "learningDetails=\(learningHits) http503(first/history/personal)=\(firstFailed)/\(historyFailed)/\(personalFailed)"
+            let measurements = "\(errors) video=\(video?.id ?? "-") id=\(post?.id ?? "-") day=\(post?.day ?? "-") title=\(post?.title ?? "-") status=\(postStatus) daily=\(dailyCount) history=\(history) yesterdayDetails=\(details) videoLookups=\(F.hits("/feed/daily-video/" + F.videoID))"
+            if switched && (post != nil || details > 1) {
+                F.mark(false, "other owner reused first owner's content or lookup: " + measurements)
+                return
+            }
+            if ["olderOnly", "wrongDay", "wrongID", "withdrawn", "yesterdayDisabled"].contains(scenario) && post != nil {
+                F.mark(false, "invalid fallback: " + measurements)
+                return
+            }
+            let valid: Bool
+            switch scenario {
+            case "today", "todayDetail":
+                valid = current && dailyCount == 1
+            case "yesterday", "yesterdayDetail", "unavailable":
+                valid = prior && dailyCount == 1 && history == 1 && details == 1
+            case "yesterdayVideo":
+                valid = prior && video?.id == F.videoID && video?.day == F.day(-1)
+                    && video?.title.contains(F.videoTitle) == true
+                    && F.hits("/feed/daily-video/" + F.videoID) > 0 && F.hits("/notifications/notice-video-yesterday") > 0
+            case "yesterdayLearning", "yesterdayFollowUp":
+                // Loading personalized detail writes delivery state. Never do so while previewing.
+                if learningHits > 0 { F.mark(false, "unexpected detail fetch: " + measurements); return }
+                valid = post?.id == F.personalID && post?.title == F.personalTitle && post?.day == F.day(-1)
+                    && history > 0 && F.hits("/notifications/notice-learning") > 0 && learningHits == 0
+            case "pending503":
+                valid = historyFailed > 0 && personalFailed > 0 && dailyCount >= 2 && current
+                    && F.hits("retry-after-two-failures") > 0
+            case "secondAfter503":
+                valid = firstFailed > 0 && prior && details > 0 && history > 0
+                    && F.hits("/notifications/notice-failed") > 0
+            case "personal":
+                valid = post?.id == F.personalID && post?.title == F.personalTitle && F.hits("/feed/personalized") > 0
+            case "pendingReady", "refresh", "repeatEmpty", "repeatDisabled", "switchOwner":
+                if !sawPrior && !switched && prior && history > 0 && details > 0 {
+                    sawPrior = true
+                    priorHits = details
+                    if ["switchOwner", "repeatEmpty"].contains(scenario) { _ = F.hits("owner-transition", add: true) }
+                    if scenario == "switchOwner" { session.switchFixtureOwner(); return }
+                    if scenario == "repeatEmpty" { post = nil; postStatus = .loading }
+                    if scenario != "pendingReady" { refreshID += 1 }
+                    continue
+                }
+                if scenario == "switchOwner" {
+                    valid = switched && dailyCount >= 2 && post == nil && postStatus == .empty
+                } else if scenario == "repeatDisabled" {
+                    valid = sawPrior && dailyCount >= 2 && post == nil && postStatus == .disabled && details == priorHits
+                } else if scenario == "repeatEmpty" {
+                    valid = sawPrior && dailyCount >= 2 && details > priorHits && prior
+                } else {
+                    valid = sawPrior && dailyCount >= 2 && current
+                }
+            case "yesterdayDisabled", "wrongDay", "wrongID":
+                valid = post == nil && postStatus != .loading && history > 0 && details > 0
+            case "olderOnly", "withdrawn":
+                valid = post == nil && postStatus == .empty && history > 0 && (scenario != "withdrawn" || details > 0)
+            case "disabled":
+                valid = post == nil && postStatus == .disabled && dailyCount > 0 && details == 0
+            case "noConsent":
+                valid = post == nil && postStatus == .disabled && dailyCount == 0 && history == 0
+                    && F.hits("/feed/daily-video") == 0 && F.hits("/feed/personalized") == 0
+            default: F.mark(false, "unknown case"); return
+            }
+            stableTicks = valid ? stableTicks + 1 : 0
+            guard stableTicks >= (post == nil || scenario == "yesterdayLearning" || scenario == "yesterdayFollowUp" ? 14 : 4) else { continue }
+            if scenario.hasSuffix("Detail") {
+                readingPost = true
+                return
+            }
+            F.mark(true, measurements + " observedPrevious=\(sawPrior) changedOwner=\(switched)")
+            return
+        }
+        F.mark(false, "home timeout status=\(postStatus) id=\(post?.id ?? "-") daily=\(F.hits(daily)) history=\(F.hits("/notifications")) prior=\(F.hits(detail)) previouslyVisible=\(sawPrior)")
+    }
+}

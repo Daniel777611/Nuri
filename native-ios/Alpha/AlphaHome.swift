@@ -575,8 +575,10 @@ private struct AlphaWorkspace: View {
     @State private var signOutError: String?
     @State private var readingPost = false
     @State private var readingVideo = false
-    @State private var post: DailyCard?
-    @State private var video: DailyCard?
+    @State private var post: AlphaHomeRecommendation?
+    @State private var video: AlphaHomeRecommendation?
+    @State private var homeDays = AlphaHomeDays()
+    @State private var resumeHome = false
     @State private var postStatus: DailyStatus = .loading
     @State private var preview: ConversationPreview?
     @State private var previewFailed = false
@@ -676,9 +678,23 @@ private struct AlphaWorkspace: View {
         }
         .onAppear { aiAllowed = UserDefaults.standard.bool(forKey: consentKey) }
         .onChange(of: workspacePhase) { phase in
-            if phase == .background { mainChat.reset() }
+            // The initial .active transition already has a home task.
+            if phase == .background {
+                resumeHome = true
+                mainChat.reset()
+            } else if phase == .active && resumeHome {
+                resumeHome = false
+                refreshHome()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+            refreshHome()
+        }
+        .onChange(of: readingPost || readingVideo) { reading in
+            if !reading { refreshHome() }
         }
         .onChange(of: token) { _ in
+            refreshID += 1
             mainChat.clearDraft()
             mainChat.reset()
         }
@@ -750,8 +766,11 @@ private struct AlphaWorkspace: View {
         .task(id: HomeRequestKey(allowed: aiAllowed, language: languageCode, revision: refreshID)) {
             async let conversation: Void = loadConversationPreview()
             if aiAllowed {
-                async let dailyPost: Void = loadDaily(isVideo: false)
-                async let dailyVideo: Void = loadDaily(isVideo: true)
+                let days = AlphaHomeDays()
+                homeDays = days
+                let feed = AlphaHomeFeed(userID: user.id, token: token, locale: languageCode, days: days)
+                async let dailyPost: Void = loadDaily(feed, isVideo: false)
+                async let dailyVideo: Void = loadDaily(feed, isVideo: true)
                 async let newCheckin: Void = loadMainCheckin()
                 _ = await (dailyPost, dailyVideo, newCheckin)
             } else {
@@ -808,9 +827,11 @@ private struct AlphaWorkspace: View {
                         postCard(post).frame(width: cardWidth)
                     }
                     .accessibilityIdentifier("home-daily-post-card")
-                } else {
+                } else if video == nil {
                     Button {
-                        if aiAllowed { refreshID += 1 } else { showSettings = true }
+                        if !aiAllowed || postStatus == .disabled { showSettings = true }
+                        else if postStatus == .empty { tab = .updates }
+                        else { refreshID += 1 }
                     } label: { postCard(nil).frame(width: cardWidth) }
                     .accessibilityIdentifier("home-daily-post-empty")
                 }
@@ -854,7 +875,7 @@ private struct AlphaWorkspace: View {
         .accessibilityIdentifier("home-recommendations")
     }
 
-    private func postCard(_ post: DailyCard?) -> some View {
+    private func postCard(_ post: AlphaHomeRecommendation?) -> some View {
         VStack(alignment: .leading) {
             title(post.map(postTitle) ?? dailyStatusCopy, size: 18)
                 .lineLimit(1)
@@ -872,7 +893,7 @@ private struct AlphaWorkspace: View {
         .background { cardBackground() }
     }
 
-    private func videoCard(_ video: DailyCard) -> some View {
+    private func videoCard(_ video: AlphaHomeRecommendation) -> some View {
         HStack(alignment: .top, spacing: 12) {
             ZStack(alignment: .bottomLeading) {
                 Color(red: 116 / 255, green: 107 / 255, blue: 126 / 255)
@@ -899,7 +920,7 @@ private struct AlphaWorkspace: View {
                 title(videoTitle(video), size: 18)
                     .lineLimit(1)
                     .accessibilityIdentifier("home-daily-video-external-title")
-                title(copy("育儿精选", "育兒精選", "Parenting picks"), size: 12)
+                title(video.day == homeDays.yesterday ? yesterdayLabel : copy("育儿精选", "育兒精選", "Parenting picks"), size: 12)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -912,10 +933,10 @@ private struct AlphaWorkspace: View {
         }
     }
 
-    private func dailyArticle(_ card: DailyCard, isVideo: Bool) -> some View {
+    private func dailyArticle(_ card: AlphaHomeRecommendation, isVideo: Bool) -> some View {
         AlphaForYouDailyArticle(
             userID: user.id, token: token, localeCode: languageCode, aiAllowed: aiAllowed,
-            itemID: card.id, title: isVideo ? videoTitle(card) : postTitle(card), isVideo: isVideo,
+            recommendation: card,
             onExit: { if isVideo { readingVideo = false } else { readingPost = false } },
             onUnauthorized: expireSession
         )
@@ -987,35 +1008,31 @@ private struct AlphaWorkspace: View {
         case .unavailable:
             return copy("加载失败，点此重试", "載入失敗，點此重試", "Could not load — tap to retry")
         case .ready, .empty:
-            return copy("暂时没有新的推荐", "暫時沒有新的推薦", "No recommendation yet")
+            return copy("浏览推送内容", "瀏覽推送內容", "Explore recommendations")
         }
     }
 
-    private func postTitle(_ post: DailyCard) -> String {
-        guard ["post", "facebook_ai_summary", "summary"].contains(post.summarySource ?? ""),
-              let headline = post.headline, !headline.isEmpty,
-              post.locale.map({ $0 == languageCode }) ?? (containsHan(headline) == chinese) else {
+    private var yesterdayLabel: String { copy("昨日推荐", "昨日推薦", "Yesterday’s pick") }
+
+    private func postTitle(_ post: AlphaHomeRecommendation) -> String {
+        if post.isLearningCard { return post.title }
+        guard post.locale.map({ $0 == languageCode }) ?? (containsHan(post.title) == chinese) else {
             return copy("为你找到的育儿话题", "為你找到的育兒話題", "A parenting topic for you")
         }
-        return headline
+        return post.title
     }
 
-    private func summarySource(_ post: DailyCard) -> String? {
-        guard post.format == "summary", post.summarySource == "summary" else { return nil }
-        let sources = Set((post.sources ?? []).compactMap { source -> String? in
-            guard let raw = source.url, let url = URLComponents(string: raw),
-                  url.scheme?.lowercased() == "https", url.host?.isEmpty == false,
-                  url.user == nil, url.password == nil else { return nil }
-            return raw
-        })
-        guard !sources.isEmpty else {
+    private func summarySource(_ post: AlphaHomeRecommendation) -> String? {
+        if post.day == homeDays.yesterday { return yesterdayLabel }
+        guard let count = post.sourceCount else { return nil }
+        guard count > 0 else {
             return copy("参考来源暂时无法查看", "參考來源暫時無法查看", "Sources aren’t available right now")
         }
-        return copy("参考全网\(sources.count)篇内容", "參考全網\(sources.count)篇內容",
-                    "Based on \(sources.count) \(sources.count == 1 ? "source" : "sources")")
+        return copy("参考全网\(count)篇内容", "參考全網\(count)篇內容",
+                    "Based on \(count) \(count == 1 ? "source" : "sources")")
     }
 
-    private func videoTitle(_ video: DailyCard) -> String {
+    private func videoTitle(_ video: AlphaHomeRecommendation) -> String {
         let topic = video.concern?
             .replacingOccurrences(of: #"<[^>]*>|https?://\S+|\S+@\S+"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1116,37 +1133,75 @@ private struct AlphaWorkspace: View {
         selectedCheckinID = nil
     }
 
-    private func loadDaily(isVideo: Bool) async {
-        guard !Task.isCancelled, isCurrentHome, aiAllowed else { return }
+    private func refreshHome() {
+        guard isCurrentHome, !readingPost, !readingVideo else { return }
+        refreshID += 1
+    }
+
+    private func loadDaily(_ feed: AlphaHomeFeed, isVideo: Bool) async {
         let lang = languageCode
-        let path = isVideo ? "/feed/daily-video" : "/feed/daily-post"
-        var query = URLComponents()
-        query.queryItems = [URLQueryItem(name: "tz", value: TimeZone.current.identifier), URLQueryItem(name: "locale", value: lang)]
+        let revision = refreshID
+        // Do not let a late response move an open reader to a different article.
+        func current() -> Bool {
+            !Task.isCancelled && isCurrentHome && aiAllowed && !readingPost && !readingVideo &&
+                lang == languageCode && revision == refreshID && feed.days == homeDays
+        }
+        guard current() else { return }
+        let existing = isVideo ? video : post
+        if let day = existing?.day, day != feed.days.today && day != feed.days.yesterday {
+            if isVideo { video = nil } else { post = nil }
+        }
         if !isVideo && post == nil { postStatus = .loading }
-        for attempt in 0...12 {
-            guard !Task.isCancelled, isCurrentHome, aiAllowed, lang == languageCode else { return }
+        var fallback: AlphaHomeRecommendation?
+        // A generation claim can stay pending for 120 seconds. Allow one
+        // refresh beyond that window without repeating notification lookups.
+        let lastPoll = 25
+        for attempt in 0...lastPoll {
+            guard current() else { return }
             do {
-                let value: DailyResponse = try await AlphaAPI().get(path + (query.string ?? ""), token: token)
-                guard !Task.isCancelled, isCurrentHome, aiAllowed, lang == languageCode else { return }
-                if !isVideo {
-                    postStatus = value.state
-                    if value.state != .pending { post = value.state == .ready ? value.card : nil }
-                } else if value.state != .pending {
-                    video = value.state == .ready ? value.card : nil
+                let response: AlphaHomeFeed.Result
+                do {
+                    response = try await feed.today(video: isVideo)
+                } catch AlphaAPIError.unauthorized { throw AlphaAPIError.unauthorized }
+                catch is CancellationError { return }
+                catch { response = .init(state: "unavailable", card: nil, retry: 5) }
+                guard current() else { return }
+                let state = DailyStatus(rawValue: response.state) ?? .unavailable
+                // Resolve yesterday only once, not for every generation poll.
+                if attempt == 0, response.card == nil, state != .disabled {
+                    do {
+                        fallback = try await feed.fallback(video: isVideo)
+                    } catch AlphaAPIError.unauthorized { throw AlphaAPIError.unauthorized }
+                    catch is CancellationError { return }
+                    catch {
+                        // The two sources fail independently. Keep polling today.
+                        if state != .pending { throw error }
+                    }
                 }
-                if value.state != .pending { return }
-                if attempt < 12 { try await Task.sleep(nanoseconds: 5_000_000_000) }
+                guard current() else { return }
+                let selected = state == .disabled ? nil : (response.card ?? fallback)
+                if let selected { feed.remember(selected) }
+                if isVideo {
+                    video = selected
+                } else {
+                    post = selected
+                    if selected != nil { postStatus = .ready }
+                    else if state == .ready { postStatus = .empty }
+                    else if state == .pending && attempt == lastPoll { postStatus = .unavailable }
+                    else { postStatus = state }
+                }
+                guard state == .pending && attempt < lastPoll else { return }
+                try await Task.sleep(nanoseconds: UInt64(response.retry) * 1_000_000_000)
             } catch AlphaAPIError.unauthorized {
-                if !Task.isCancelled { expireSession() }
-                return
-            } catch is CancellationError {
+                if current() { expireSession() }
                 return
             } catch {
-                if !Task.isCancelled, isCurrentHome, !isVideo, post == nil { postStatus = .unavailable }
+                guard current() else { return }
+                if isVideo { video = nil }
+                else { post = nil; postStatus = .unavailable }
                 return
             }
         }
-        if !Task.isCancelled, isCurrentHome, !isVideo, post == nil { postStatus = .empty }
     }
 
     private func loadConversationPreview() async {
@@ -1199,35 +1254,6 @@ private struct AlphaWorkspace: View {
         let allowed: Bool
         let language: String
         let revision: Int
-    }
-
-    private struct DailyResponse: Decodable {
-        let state: DailyStatus
-        let card: DailyCard?
-    }
-
-    private struct DailyCard: Decodable {
-        let id: String
-        let headline: String?
-        let locale: String?
-        let format: String?
-        let summarySource: String?
-        let concern: String?
-        let videoID: String?
-        let sources: [Source]?
-
-        enum CodingKeys: String, CodingKey {
-            case id, headline, locale, format, concern, sources
-            case summarySource = "summary_source"
-            case videoID = "video_id"
-        }
-
-        struct Source: Decodable { let url: String? }
-
-        var videoThumbnail: URL? {
-            guard let videoID, videoID.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil else { return nil }
-            return URL(string: "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg")
-        }
     }
 
     private struct ConversationPreview: Decodable {

@@ -40,20 +40,207 @@ struct AlphaForYou: View {
     }
 }
 
+// The home carousel and the reader must use the same validated reference,
+// including the recommendation/session context of a learning card.
+struct AlphaHomeRecommendation: Sendable {
+    fileprivate let item: ForYouItem
+    let day: String?
+    var id: String { item.reference.itemID }
+    var title: String { item.title }
+    var isLearningCard: Bool { item.reference.kind == .personalized }
+    var videoThumbnail: URL? { item.image }
+    var concern: String?
+    var locale: String?
+    var sourceCount: Int?
+}
+
+// Read both days in one captured time zone. A calendar day can be 23 or 25 hours.
+struct AlphaHomeDays: Equatable, Sendable {
+    let zone: TimeZone
+    let today: String
+    let yesterday: String
+    let previousDay: Range<Date>
+
+    init(now: Date = .now, zone: TimeZone = .current) {
+        self.zone = zone
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = zone
+        formatter.formatOptions = [.withFullDate]
+        today = formatter.string(from: now)
+        let start = calendar.startOfDay(for: now)
+        let previous = calendar.startOfDay(for: start.addingTimeInterval(-1))
+        yesterday = formatter.string(from: previous)
+        previousDay = previous..<start
+    }
+}
+
+// One in-flight notification list per home refresh, shared by the two lanes.
+// No open/read events and no conversation creation during discovery.
+private actor AlphaHomeNotices {
+    private var lookup: Task<[ForYouDelivery], Error>?
+
+    func list(token: String) async throws -> [ForYouDelivery] {
+        try Task.checkCancellation()
+        if let lookup { return try await lookup.value }
+        let request = Task {
+            let list: ForYouDeliveryList = try await AlphaAPI().get("/notifications?limit=100", token: token)
+            return list.items
+        }
+        lookup = request
+        return try await request.value
+    }
+}
+
+struct AlphaHomeFeed: Sendable {
+    private let userID: String
+    private let service: ForYouService
+    private let notices = AlphaHomeNotices()
+    let days: AlphaHomeDays
+
+    init(userID: String, token: String, locale: String, days: AlphaHomeDays) {
+        self.userID = userID
+        self.days = days
+        // Previews must not request video summaries or translate an article.
+        service = ForYouService(token: token, language: ForYouLanguage(locale), aiAllowed: false)
+    }
+
+    private func cacheKey(_ kind: ForYouKind) -> String {
+        "nuri.swiftAlpha.home.daily.v1.\(userID).\(service.language.code).\(kind.rawValue)"
+    }
+
+    // Keep only two opaque row IDs. Opening Home is not a history entry or a delivery.
+    func remember(_ card: AlphaHomeRecommendation) {
+        guard card.item.reference.kind != .personalized,
+              let day = card.day, day == days.today || day == days.yesterday,
+              ForYouReference.validID(userID) else { return }
+        let key = cacheKey(card.item.reference.kind)
+        var ids = UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
+        ids = ids.filter { $0.key == days.today || $0.key == days.yesterday }
+        ids[day] = card.id
+        UserDefaults.standard.set(ids, forKey: key)
+    }
+
+    private func preview(_ response: ForYouEnvelope, kind: ForYouKind, day: String,
+                         expectedID: String? = nil) -> AlphaHomeRecommendation? {
+        guard response.state == "ready", let card = response.card,
+              (card.day ?? response.day) == day, response.day == nil || response.day == day,
+              expectedID == nil || card.id == expectedID,
+              let article = service.article(card, kind: kind) else { return nil }
+        var item = article.item
+        if item.publicationDay == nil && item.published == nil { item.publicationDay = day }
+        let history = ForYouHistory.read(userID: userID)
+        guard !history.isHidden(item.id), history.disliked?.contains(item.id) != true else { return nil }
+        let count = card.format == "summary" && card.summary_source == "summary"
+            ? Set(article.links.map(\.url)).count : nil
+        return AlphaHomeRecommendation(item: item, day: day, concern: card.concern, locale: card.locale,
+                                       sourceCount: count)
+    }
+
+    struct Result: Sendable {
+        let state: String
+        let card: AlphaHomeRecommendation?
+        let retry: Int
+    }
+
+    func today(video: Bool) async throws -> Result {
+        let kind: ForYouKind = video ? .dailyVideo : .dailyPost
+        let path = service.query(kind.endpoint, [("tz", days.zone.identifier), ("locale", service.language.code)])
+        let response: ForYouEnvelope = try await AlphaAPI().get(path, token: service.token)
+        try Task.checkCancellation()
+        let current = preview(response, kind: kind, day: days.today)
+        return Result(state: response.state ?? "unavailable", card: current,
+                      retry: max(5, min(30, response.retry_after_s ?? 5)))
+    }
+
+    // A delivery time, a cached title or an open date is only a hint. Require a
+    // fresh, owner-authorized detail for the exact ID and civil day before display.
+    private func yesterday(_ kind: ForYouKind) async throws -> AlphaHomeRecommendation? {
+        let history = ForYouHistory.read(userID: userID)
+        var candidates = history.recent + history.saved
+#if !NURI_PUBLIC
+        candidates = (history.deliveries ?? []) + candidates
+#endif
+        let cached = UserDefaults.standard.dictionary(forKey: cacheKey(kind))?[days.yesterday] as? String
+        var tried = Set<String>()
+        func resolve(_ id: String) async throws -> AlphaHomeRecommendation? {
+            try Task.checkCancellation()
+            guard ForYouReference.validID(id), tried.insert(id).inserted else { return nil }
+            let path = service.query(kind.endpoint + "/" + id, [("locale", service.language.code)])
+            do {
+                let detail: ForYouEnvelope = try await AlphaAPI().get(path, token: service.token)
+                return preview(detail, kind: kind, day: days.yesterday, expectedID: id)
+            } catch AlphaAPIError.unauthorized { throw AlphaAPIError.unauthorized }
+            catch is CancellationError { throw CancellationError() }
+            catch { return nil } // A missing or failed detail must not mask a different delivery.
+        }
+        if let cached, let row = try await resolve(cached) { return row }
+        for item in candidates where item.reference.kind == kind {
+            guard item.publicationDay == days.yesterday ||
+                    days.previousDay.contains(item.published ?? item.seenAt) else { continue }
+            if let row = try await resolve(item.reference.itemID) { return row }
+            if tried.count >= 3 { break }
+        }
+        let deliveries = try await notices.list(token: service.token)
+        for delivery in deliveries.prefix(100) {
+            try Task.checkCancellation()
+            let isPost = kind == .dailyPost
+            guard delivery.kind == kind.rawValue || delivery.kind == "follow_up" ||
+                    (isPost && (delivery.kind == "care" || delivery.kind == ForYouKind.personalized.rawValue)),
+                  ForYouReference.validID(delivery.id),
+                  let sent = ForYouService.stamp(delivery.sent_at), days.previousDay.contains(sent) else { continue }
+            do {
+                guard case .article(let item) = try await service.deliveredItem(delivery),
+                      !history.isHidden(item.id), history.disliked?.contains(item.id) != true else { continue }
+                // For a learning card the authenticated notification target is
+                // authoritative. Its detail endpoint records a delivery on open.
+                if isPost && item.reference.kind == .personalized {
+                    return AlphaHomeRecommendation(item: item, day: days.yesterday, locale: item.contentLanguage)
+                }
+                if item.reference.kind == kind, let row = try await resolve(item.reference.itemID) { return row }
+            } catch AlphaAPIError.unauthorized { throw AlphaAPIError.unauthorized }
+            catch is CancellationError { throw CancellationError() }
+            catch { continue }
+        }
+        return nil
+    }
+
+    func fallback(video: Bool) async throws -> AlphaHomeRecommendation? {
+        do {
+            if let prior = try await yesterday(video ? .dailyVideo : .dailyPost) { return prior }
+        } catch AlphaAPIError.unauthorized { throw AlphaAPIError.unauthorized }
+        catch is CancellationError { throw CancellationError() }
+        catch { if video { throw error } }
+        try Task.checkCancellation()
+        guard !video else { return nil }
+        // With no retrievable daily post, use the same real recommendations as
+        // the push tab. Do not attribute a delivery day to an undated shelf item.
+        switch await service.fetch(.personalized) {
+        case .unauthorized: throw AlphaAPIError.unauthorized
+        case .cards(_, let items, _):
+            let history = ForYouHistory.read(userID: userID)
+            guard let item = history.picks(items, at: .now).first(where: {
+                !history.isHidden($0.id) && history.disliked?.contains($0.id) != true
+            }) else { return nil }
+            return AlphaHomeRecommendation(item: item, day: nil, locale: item.contentLanguage)
+        case .failed: throw AlphaAPIError.invalidResponse
+        default: return nil
+        }
+    }
+}
+
 struct AlphaForYouDailyArticle: View {
     let userID: String
     let token: String
     let localeCode: String
     let aiAllowed: Bool
-    let itemID: String
-    let title: String
-    let isVideo: Bool
+    let recommendation: AlphaHomeRecommendation
     var onExit: (() -> Void)? = nil
     let onUnauthorized: () -> Void
 
     var body: some View {
-        let reference = ForYouReference(kind: isVideo ? .dailyVideo : .dailyPost, itemID: itemID)
-        let item = ForYouItem(reference: reference, title: title)
+        let item = recommendation.item
         return ForYouDetail(
             userID: userID,
             item: item,
@@ -61,7 +248,7 @@ struct AlphaForYouDailyArticle: View {
             onExit: onExit, onUnauthorized: onUnauthorized
         )
         .task(id: item.id) {
-            guard !Task.isCancelled, ForYouReference.validID(itemID) else { return }
+            guard !Task.isCancelled, ForYouReference.validID(item.reference.itemID) else { return }
             var history = ForYouHistory.read(userID: userID)
             history.remember([item])
             history.persist(userID: userID)
@@ -2731,13 +2918,13 @@ private struct ForYouService: Sendable {
         }
     }
 
-    private enum DeliveryResult: Sendable {
+    fileprivate enum DeliveryResult: Sendable {
         case article(ForYouItem)
         case conversation(String)
         case skip
     }
 
-    private func deliveredItem(_ delivery: ForYouDelivery) async throws -> DeliveryResult {
+    fileprivate func deliveredItem(_ delivery: ForYouDelivery) async throws -> DeliveryResult {
         do {
             let detail: ForYouDelivery = try await AlphaAPI().get("/notifications/\(delivery.id)", token: token)
             guard detail.id == delivery.id, let target = detail.target else { return .skip }
@@ -2820,7 +3007,7 @@ private struct ForYouService: Sendable {
         return result
     }
 
-    private func query(_ path: String, _ fields: [(String, String?)]) -> String {
+    fileprivate func query(_ path: String, _ fields: [(String, String?)]) -> String {
         var query = URLComponents()
         query.queryItems = fields.compactMap { key, value in value.map { URLQueryItem(name: key, value: $0) } }
         guard let value = query.percentEncodedQuery, !value.isEmpty else { return path }
@@ -2839,7 +3026,7 @@ private struct ForYouService: Sendable {
             feedRequestID: ForYouReference.optionalID(card.feed_request_id))
     }
 
-    private func article(_ card: ForYouWireCard, kind: ForYouKind, context: ForYouReference? = nil) -> ForYouArticle? {
+    fileprivate func article(_ card: ForYouWireCard, kind: ForYouKind, context: ForYouReference? = nil) -> ForYouArticle? {
         guard var result = decodeArticle(card, kind: kind, context: context) else { return nil }
         // Legacy APIs omit this field. Only an explicit status gates actions.
         if let status = card.source_status { result.sourceAvailable = status == "available" }
@@ -3238,7 +3425,7 @@ private struct ForYouService: Sendable {
         return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains { $0.name == "v" && $0.value == id } == true ? url : nil
     }
 
-    private static func stamp(_ value: String?) -> Date? {
+    fileprivate static func stamp(_ value: String?) -> Date? {
         guard let value else { return nil }
         let parser = ISO8601DateFormatter()
         let needsOffset = value.range(of: "(?:Z|[+-][0-9]{2}:[0-9]{2})$", options: .regularExpression) == nil
@@ -3258,7 +3445,8 @@ private struct ForYouService: Sendable {
     }
 }
 
-private struct ForYouEnvelope: Decodable {
+private struct ForYouEnvelope: Decodable, Sendable {
+    let retry_after_s: Int?
     let day: String?
     let feed_request_id: String?
     let generated_at: String?
@@ -3323,6 +3511,8 @@ private struct PushTimeHint: Decodable, Sendable {
 }
 
 private struct ForYouWireCard: Decodable, Sendable {
+    let concern: String?
+    let format: String?
     struct LongForm: Decodable, Sendable {
         let sections: [ForYouWireSection]?
     }

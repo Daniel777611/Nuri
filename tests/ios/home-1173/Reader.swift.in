@@ -1,0 +1,21 @@
+private extension ForYouDetail {
+    @MainActor
+    func runDetailFixture() async {
+        typealias F = HomeFixture
+        let isToday = F.scenario == "todayDetail"
+        let id = isToday ? F.todayID : F.priorID
+        let day = F.day(isToday ? 0 : -1, label: true)
+        for _ in 0..<200 {
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            guard let article = displayedArticle else { continue }
+            let stamp = readerTimestamp(article)
+            let valid = article.isReading && article.item.reference.kind == .dailyPost
+                && article.item.reference.itemID == id && article.item.title == F.title(id)
+                && stamp.contains(day) && article.bodyText.contains("一起看看画面里藏着哪些线索")
+                && F.hits("/feed/daily-post/" + id) > 0
+            F.mark(valid, "reader=\(article.item.reference.itemID) date=\(stamp) title=\(article.item.title) sections=\(article.sections.count)")
+            return
+        }
+        F.mark(false, "reader timed out")
+    }
+}
