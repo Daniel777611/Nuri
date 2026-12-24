@@ -1,0 +1,50 @@
+private extension AlphaWorkspace {
+    @MainActor
+    func runHomeFixture() async {
+        typealias F = RouteFixture
+        guard !F.touch else { return }
+        for _ in 0..<250 {
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            guard tab == .home, aiAllowed, user.id == F.owner, session.user?.id == user.id else { continue }
+            if F.hits("go-home") > 0 {
+                guard homePush == nil, F.hits("returned-home", add: true) == 1 else {
+                    F.mark(false, "stale destination on return to home")
+                    return
+                }
+                tab = .updates
+                return
+            }
+            guard F.hits("open") == 0, F.hits("/feed/daily-post") > 0 else { continue }
+            if !F.expectsReader {
+                guard post?.id == F.todayID else { continue }
+                _ = F.hits("open", add: true)
+                if F.scenario == "nearby" {
+                    openPush(.nearby)
+                } else {
+                    tab = .updates
+                }
+                return
+            }
+            guard let card = F.isVideo ? video : post, card.id == F.expectedID else { continue }
+            if F.scenario == "doubleTap", video?.id != F.videoID { continue }
+            if F.scenario.hasPrefix("yesterday") {
+                guard card.day == F.day(-1), F.hits(F.expectedPath) > 0 else {
+                    F.mark(false, "missing validated previous-day card")
+                    return
+                }
+            } else if F.hits(F.expectedPath) != 0 {
+                F.mark(false, "unexpected detail fetch before opening card")
+                return
+            }
+            _ = F.hits("open", add: true)
+            if F.isVideo, let video {
+                openPush(.recommendation(video))
+            } else if let post {
+                openPush(.recommendation(post))
+                if F.scenario == "doubleTap", let video { openPush(.recommendation(video)) }
+            }
+            return
+        }
+        F.mark(false, "home timeout post=\(post?.id ?? "-") video=\(video?.id ?? "-") status=\(postStatus)")
+    }
+}

@@ -1,0 +1,77 @@
+private extension ForYouPage {
+    @MainActor
+    func runRouteFixture() async {
+        typealias F = RouteFixture
+        guard !F.touch else { return }
+        var stable = 0
+        for _ in 0..<350 {
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            if let route = selected {
+                guard F.expectsReader, route.item.reference.itemID == F.expectedID,
+                      route.homeCard?.id == F.expectedID, !route.listen else {
+                    F.mark(false, "unexpected selected route \(route.item.reference.itemID)")
+                    return
+                }
+                stable = 0
+                continue
+            }
+            guard !loading, F.hits("open") == 1, (!F.expectsReader || F.hits("closed") == 1)
+            else { stable = 0; continue }
+            stable += 1
+            guard stable >= 10 else { continue }
+            let ids = picks.map { $0.reference.itemID }
+            let topics = highlights.map { $0.reference.itemID }
+            let returned = F.hits("returned-home") == 1
+            let info = "filter=\(filter.rawValue) cards=\(ids) topics=\(topics) readers=\(F.hits("reader")) back=\(F.hits("closed")) refresh=\(F.hits("refresh")) returned=\(returned)"
+            guard userID == F.owner, homePush == nil, !failed,
+                  F.hits("reader") == (F.expectsReader ? 1 : 0),
+                  F.hits("detail-after-open") == (F.expectsReader ? 1 : 0),
+                  F.hits("topic-detail") == 0, F.hits("/feed/local-activities") > 0 else {
+                F.mark(false, "route lifecycle mismatch " + info)
+                return
+            }
+            let all = F.scenario == "ordinaryTab" || returned
+            let target: PushFilter = all ? .all : (F.scenario == "nearby" ? .events : (F.isVideo ? .videos : .articles))
+            guard filter == target, topics == (target == .articles || all ? F.topics : []),
+                  Set(ids).count == ids.count, picks.allSatisfy({ target.includes($0) }) else {
+                F.mark(false, "wrong filter, topic visibility or duplicates " + info)
+                return
+            }
+            if F.scenario == "failedDetail" {
+                F.mark(ids == [F.nextID] && homeFocus == nil, "withdrawn=\(F.expectedID) " + info)
+                return
+            }
+            if F.scenario == "nearby" {
+                F.mark(ids == [F.eventID] && homeFocus == nil, info)
+                return
+            }
+            if all {
+                F.mark(ids.contains(F.todayID) && homeFocus == nil, info)
+                return
+            }
+            if F.scenario == "refresh", F.hits("refresh") == 1 {
+                F.mark(ids == [F.nextID] && F.hits("/feed/daily-post") >= 3 && homeFocus == nil, info)
+                return
+            }
+            guard ids.first == F.expectedID, homeFocus?.id == F.expectedID else {
+                F.mark(false, "incorrect first card \(F.expectedID) " + info)
+                return
+            }
+            if F.scenario == "refresh" {
+                _ = F.hits("refresh", add: true)
+                stable = 0
+                homeFocus = nil
+                await refresh()
+                continue
+            }
+            if F.scenario == "reenter" {
+                _ = F.hits("go-home", add: true)
+                NotificationCenter.default.post(name: F.goHome, object: nil)
+                return
+            }
+            F.mark(true, "returned from \(F.expectedID) " + info)
+            return
+        }
+        F.mark(false, "hub timeout loading=\(loading) route=\(selected?.item.reference.itemID ?? "-") readers=\(F.hits("reader"))")
+    }
+}

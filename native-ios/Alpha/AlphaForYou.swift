@@ -23,18 +23,24 @@ struct AlphaPushShelf: View {
     }
 }
 
+enum AlphaHomePushDestination {
+    case recommendation(AlphaHomeRecommendation)
+    case nearby
+}
+
 struct AlphaForYou: View {
     let userID: String
     let token: String
     let localeCode: String
     let aiAllowed: Bool
     let onUnauthorized: () -> Void
+    @Binding var homePush: AlphaHomePushDestination?
 
     var body: some View {
         ForYouPage(
             userID: userID,
             service: ForYouService(token: token, language: ForYouLanguage(localeCode), aiAllowed: aiAllowed),
-            onUnauthorized: onUnauthorized
+            onUnauthorized: onUnauthorized, homePush: $homePush
         )
         .id(userID + ":" + localeCode + ":" + String(aiAllowed))
     }
@@ -226,32 +232,6 @@ struct AlphaHomeFeed: Sendable {
             return AlphaHomeRecommendation(item: item, day: nil, locale: item.contentLanguage)
         case .failed: throw AlphaAPIError.invalidResponse
         default: return nil
-        }
-    }
-}
-
-struct AlphaForYouDailyArticle: View {
-    let userID: String
-    let token: String
-    let localeCode: String
-    let aiAllowed: Bool
-    let recommendation: AlphaHomeRecommendation
-    var onExit: (() -> Void)? = nil
-    let onUnauthorized: () -> Void
-
-    var body: some View {
-        let item = recommendation.item
-        return ForYouDetail(
-            userID: userID,
-            item: item,
-            service: ForYouService(token: token, language: ForYouLanguage(localeCode), aiAllowed: aiAllowed),
-            onExit: onExit, onUnauthorized: onUnauthorized
-        )
-        .task(id: item.id) {
-            guard !Task.isCancelled, ForYouReference.validID(item.reference.itemID) else { return }
-            var history = ForYouHistory.read(userID: userID)
-            history.remember([item])
-            history.persist(userID: userID)
         }
     }
 }
@@ -513,6 +493,8 @@ private struct ForYouPage: View {
     let service: ForYouService
     let onUnauthorized: () -> Void
 
+    @Binding var homePush: AlphaHomePushDestination?
+    @State private var homeFocus: AlphaHomeRecommendation?
     @State private var today: [ForYouItem] = []
     @State private var feedDay = Calendar.current.startOfDay(for: .now)
     @State private var history = ForYouHistory()
@@ -523,6 +505,7 @@ private struct ForYouPage: View {
     private struct ReaderRoute: Identifiable {
         let item: ForYouItem
         let listen: Bool
+        var homeCard: AlphaHomeRecommendation? = nil
         var id: String { item.id }
     }
     @State private var selected: ReaderRoute?
@@ -563,6 +546,7 @@ private struct ForYouPage: View {
             let parts = key.split(separator: ":", omittingEmptySubsequences: false)
             if parts.count >= 2, parts[0] == "learning_card" { excluded.insert(String(parts[1])) }
         }
+        if let focus = focusedItem { excluded.insert(focus.reference.itemID) }
         var rows: [ForYouItem] = []
         for item in visible where item.topicSelected == true && filter.includes(item) {
             guard !history.isHidden(item.id), history.disliked?.contains(item.id) != true,
@@ -580,8 +564,36 @@ private struct ForYouPage: View {
         return rows
     }
 
+    // Landing from Home keeps the exact selection first even when the
+    // parallel feed refresh changes the order or rolls over to a newer issue.
+    // Don't mutate today's feed, the delivery history or the playback queue.
+    private var focusedItem: ForYouItem? {
+        guard let item = homeFocus?.item, filter.includes(item),
+              !history.isHidden(item.id), history.disliked?.contains(item.id) != true else { return nil }
+        return item
+    }
+
     private var picks: [ForYouItem] {
-        visibleToday.filter { $0.topicSelected != true && filter.includes($0) }
+        let rows = visibleToday.filter { $0.topicSelected != true && filter.includes($0) }
+        guard let focus = focusedItem else { return rows }
+        return [focus] + rows.filter { row in
+            row.id != focus.id && (focus.contentFingerprint == nil || row.contentFingerprint != focus.contentFingerprint)
+        }
+    }
+
+    private func receiveHomePush() {
+        guard let destination = homePush else { return }
+        // Consume once. Dismissing the reader, refreshing, or revisiting this
+        // tab must never present the same route again.
+        homePush = nil
+        switch destination {
+        case .nearby:
+            filter = .events
+        case .recommendation(let card):
+            guard service.aiAllowed else { return }
+            filter = PushFilter.allCases.first { $0 != .all && $0.includes(card.item) } ?? .all
+            selected = ReaderRoute(item: card.item, listen: false, homeCard: card)
+        }
     }
 
     var body: some View {
@@ -589,7 +601,10 @@ private struct ForYouPage: View {
             VStack(spacing: 0) {
                 header
                 ScrollView(showsIndicators: false) { content }
-                    .refreshable { await refresh() }
+                    .refreshable {
+                        homeFocus = nil
+                        await refresh()
+                    }
             }
             .padding(.top, max(45, frame.safeAreaInsets.top - 18))
             .ignoresSafeArea(.container, edges: .top)
@@ -616,7 +631,7 @@ private struct ForYouPage: View {
             PushShelf(userID: userID, service: service, onUnauthorized: onUnauthorized)
         }
         .fullScreenCover(item: $selected) { route in
-            detail(route.item, listen: route.listen)
+            detail(route)
         }
         .task(id: [service.token, String(feedDay.timeIntervalSince1970)]) { await refresh() }
 #if !NURI_PUBLIC
@@ -624,7 +639,10 @@ private struct ForYouPage: View {
             await eventText.load(request) { eventText = $0 }
         }
 #endif
-        .onAppear { checkDay() }
+        .onAppear {
+            checkDay()
+            receiveHomePush()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in checkDay() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in checkDay() }
         .task(id: nextActivityEnd) {
@@ -640,6 +658,7 @@ private struct ForYouPage: View {
         let day = Calendar.current.startOfDay(for: activityClock)
         if day != feedDay {
             loadID = nil
+            homeFocus = nil
             today = []
             feedDay = day
             filter = .all
@@ -668,7 +687,10 @@ private struct ForYouPage: View {
                 ForEach(PushFilter.allCases, id: \.self) { option in
                     if option != .all { Spacer(minLength: 0) }
                     let active = filter == option
-                    Button { filter = option } label: {
+                    Button {
+                        if option != filter { homeFocus = nil }
+                        filter = option
+                    } label: {
                         Text(option.label(language))
                             .font(active ? NuriTheme.font(18, bold: true) : NuriTheme.font(16).weight(.medium))
                             .foregroundStyle(active ? NuriTheme.title : NuriTheme.secondary)
@@ -686,13 +708,18 @@ private struct ForYouPage: View {
     private var content: some View {
         let cards = picks
         let topics = highlights
+        // Yesterday's fallback and undated cards aren't today's deliveries.
+        let mixedDates = focusedItem != nil && homeFocus?.day != AlphaHomeDays().today
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Text(language.copy("Today’s picks", "今日推荐", "今日推薦"))
+                Text(mixedDates ? language.copy("For you", "推荐给您", "推薦給您")
+                     : language.copy("Today’s picks", "今日推荐", "今日推薦"))
                     .font(NuriTheme.font(24, bold: true)).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
-                Text(dateLabel).font(NuriTheme.font(14)).foregroundStyle(Color(red: 81/255, green: 51/255, blue: 68/255))
-                    .lineLimit(1).minimumScaleFactor(0.72)
+                if !mixedDates {
+                    Text(dateLabel).font(NuriTheme.font(14)).foregroundStyle(Color(red: 81/255, green: 51/255, blue: 68/255))
+                        .lineLimit(1).minimumScaleFactor(0.72)
+                }
             }.frame(minHeight: 36)
                 .padding(.leading, 22).padding(.trailing, 20).padding(.top, 16)
                 .padding(.bottom, 8)
@@ -761,7 +788,10 @@ private struct ForYouPage: View {
     }
 
     private func caption(_ item: ForYouItem) -> String {
-        let label = item.reference.label(language)
+        var label = item.reference.label(language)
+        if homeFocus?.item.id == item.id, homeFocus?.day == AlphaHomeDays().yesterday {
+            label = language.copy("Yesterday · ", "昨日 · ", "昨日 · ") + label
+        }
 #if !NURI_PUBLIC
         if item.canListen, let n = item.shelfMinutes {
             return label + language.copy(" · \(n) min", " · \(n) 分钟", " · \(n) 分鐘")
@@ -865,15 +895,20 @@ private struct ForYouPage: View {
     }
 
 
-    private func detail(_ item: ForYouItem, listen: Bool = false) -> some View {
+    private func detail(_ route: ReaderRoute) -> some View {
         var page = ForYouDetail(
             userID: userID,
-            item: item,
+            item: route.item,
             service: service,
-            openListening: listen,
+            openListening: route.listen,
             today: visibleToday,
             onHistoryChanged: { history = ForYouHistory.read(userID: userID) },
             onExit: { selected = nil },
+            onRead: {
+                guard let card = route.homeCard, selected?.id == route.id else { return }
+                remember([card.item])
+                homeFocus = card
+            },
             onUnauthorized: onUnauthorized
         )
 #if !NURI_PUBLIC
@@ -962,6 +997,7 @@ private struct ForYouDetail: View {
     var albumOldestFirst = false
     var onHistoryChanged: () -> Void = {}
     var onExit: (() -> Void)? = nil
+    var onRead: () -> Void = {}
     let onUnauthorized: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -2136,6 +2172,7 @@ private struct ForYouDetail: View {
             }
             if let next, !recordedOpen {
                 recordedOpen = true
+                onRead()
                 if openListening && next.item.canListen { listen(to: next) }
                 Task { await service.record(next.item.reference, event: "card_open") }
             }

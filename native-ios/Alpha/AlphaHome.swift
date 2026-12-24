@@ -573,8 +573,7 @@ private struct AlphaWorkspace: View {
     @State private var aiAllowed = false
     @State private var showSettings = false
     @State private var signOutError: String?
-    @State private var readingPost = false
-    @State private var readingVideo = false
+    @State private var homePush: AlphaHomePushDestination?
     @State private var post: AlphaHomeRecommendation?
     @State private var video: AlphaHomeRecommendation?
     @State private var homeDays = AlphaHomeDays()
@@ -690,10 +689,11 @@ private struct AlphaWorkspace: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
             refreshHome()
         }
-        .onChange(of: readingPost || readingVideo) { reading in
-            if !reading { refreshHome() }
+        .onChange(of: tab) { destination in
+            if destination != .updates { homePush = nil }
         }
         .onChange(of: token) { _ in
+            homePush = nil
             refreshID += 1
             mainChat.clearDraft()
             mainChat.reset()
@@ -731,7 +731,7 @@ private struct AlphaWorkspace: View {
                 .navigationBarHidden(true)
         case .updates:
             AlphaForYou(userID: user.id, token: token, localeCode: languageCode,
-                        aiAllowed: aiAllowed, onUnauthorized: expireSession)
+                        aiAllowed: aiAllowed, onUnauthorized: expireSession, homePush: $homePush)
 #if NURI_PUBLIC
                 .overlay(alignment: .topTrailing) { profileButton.padding(.trailing, 18) }
 #endif
@@ -821,9 +821,7 @@ private struct AlphaWorkspace: View {
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 12) {
                 if let post {
-                    NavigationLink(isActive: $readingPost) {
-                        dailyArticle(post, isVideo: false)
-                    } label: {
+                    Button { openPush(.recommendation(post)) } label: {
                         postCard(post).frame(width: cardWidth)
                     }
                     .accessibilityIdentifier("home-daily-post-card")
@@ -836,19 +834,13 @@ private struct AlphaWorkspace: View {
                     .accessibilityIdentifier("home-daily-post-empty")
                 }
                 if let video {
-                    NavigationLink(isActive: $readingVideo) {
-                        dailyArticle(video, isVideo: true)
-                    } label: {
+                    Button { openPush(.recommendation(video)) } label: {
                         videoCard(video).frame(width: cardWidth)
                     }
                     .accessibilityIdentifier("home-daily-video-card")
                 }
 #if !NURI_PUBLIC
-                NavigationLink {
-                    AlphaPushNearbyActivities(activityID: nil, token: token, languageCode: languageCode,
-                                              aiAllowed: aiAllowed, onUnauthorized: expireSession)
-                        .navigationBarHidden(false)
-                } label: {
+                Button { openPush(.nearby) } label: {
                     VStack(alignment: .leading) {
                         title(copy("附近亲子活动", "附近親子活動", "Nearby family activities"), size: 18)
                             .lineLimit(1)
@@ -933,13 +925,13 @@ private struct AlphaWorkspace: View {
         }
     }
 
-    private func dailyArticle(_ card: AlphaHomeRecommendation, isVideo: Bool) -> some View {
-        AlphaForYouDailyArticle(
-            userID: user.id, token: token, localeCode: languageCode, aiAllowed: aiAllowed,
-            recommendation: card,
-            onExit: { if isVideo { readingVideo = false } else { readingPost = false } },
-            onUnauthorized: expireSession
-        )
+    // The push tab owns the reader. Capture the tapped card before a late
+    // home refresh can change the carousel or a second tap can replace it.
+    private func openPush(_ destination: AlphaHomePushDestination) {
+        guard isCurrentHome, homePush == nil else { return }
+        if case .recommendation = destination, !aiAllowed { return }
+        homePush = destination
+        tab = .updates
     }
 
     private var homeChatCard: some View {
@@ -1134,7 +1126,7 @@ private struct AlphaWorkspace: View {
     }
 
     private func refreshHome() {
-        guard isCurrentHome, !readingPost, !readingVideo else { return }
+        guard isCurrentHome else { return }
         refreshID += 1
     }
 
@@ -1143,7 +1135,7 @@ private struct AlphaWorkspace: View {
         let revision = refreshID
         // Do not let a late response move an open reader to a different article.
         func current() -> Bool {
-            !Task.isCancelled && isCurrentHome && aiAllowed && !readingPost && !readingVideo &&
+            !Task.isCancelled && isCurrentHome && aiAllowed &&
                 lang == languageCode && revision == refreshID && feed.days == homeDays
         }
         guard current() else { return }
