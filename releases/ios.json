@@ -5,10 +5,10 @@
       "appId": "6831012896",
       "bundleId": "com.ordashtech.nuri.beta",
       "version": "0.4.0",
-      "build": "1171",
+      "build": "1172",
       "minimumOSVersion": "15.1",
-      "publishedAt": "2026-12-23T15:42:16.145Z",
-      "expiresAt": "2027-03-23T15:39:33.000Z",
+      "publishedAt": "2026-12-24T07:09:19.363Z",
+      "expiresAt": "2027-03-24T07:07:05.000Z",
       "installable": true
     },
     "beta": {
