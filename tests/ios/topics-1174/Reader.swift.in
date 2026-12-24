@@ -1,0 +1,39 @@
+private extension ForYouDetail {
+    @MainActor
+    func runDetailFixture() async {
+        typealias F = TopicFixture
+        for _ in 0..<250 {
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            guard !loading else { continue }
+            if F.scenario == "removed" || F.scenario == "denied" {
+                F.mark(displayedArticle == nil && F.hits("GET " + F.topicPath) == 1, "explicit refusal")
+                return
+            }
+            if F.scenario.hasPrefix("edition") {
+                let expected = PushEditorialTopic.library[0].edition(ForYouLanguage(F.locale))
+                F.mark(displayedArticle?.item.title == F.question && displayedArticle?.bodyText == expected.bodyText &&
+                       displayedArticle?.links.first?.url.absoluteString == "https://offline.invalid/source" &&
+                       F.hits("GET " + F.topicPath) == 1, "localized edition and source " + F.locale)
+                return
+            }
+            guard let current = displayedArticle, current.isReading,
+                  current.item.reference.kind == .personalized,
+                  current.item.reference.itemID == F.topics[0],
+                  current.item.reference.recommendationID == nil,
+                  current.item.title == (F.scenario == "detailOffline" ? F.question : F.topicTitle),
+                  (F.scenario == "detailOffline" ? current.sections.count >= 2 : current.bodyText.contains(F.detailBody)),
+                  F.hits("GET " + F.topicPath) == 1 else {
+                F.mark(false, "wrong topic response, route, body or request count")
+                return
+            }
+            if F.scenario == "back" {
+                _ = F.hits("close-topic", add: true)
+                exitReader()
+                return
+            }
+            F.mark(true, "reader " + F.locale + " id=" + current.item.reference.itemID + " " + current.item.title)
+            return
+        }
+        F.mark(false, "reader timeout")
+    }
+}

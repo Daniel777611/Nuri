@@ -1,0 +1,175 @@
+// Called only by the staged simulator bundle, with a fresh account per launch.
+func seedTopicHistory() {
+    typealias F = TopicFixture
+    var history = ForYouHistory()
+    var delivered = ForYouItem(reference: ForYouReference(kind: .dailyPost, itemID: "history-only"),
+                               title: "历史阅读")
+    delivered.deliveryID = "historic"
+    history.remember([delivered])
+    if F.scenario == "hiddenAndDisliked" || F.scenario == "switchOwner" {
+        let index = F.scenario == "hiddenAndDisliked" ? 1 : 0
+        history.hiddenKeys = [ForYouReference(kind: .personalized, itemID: F.topics[index], template: "U2").stableID]
+    }
+    history.persist(userID: F.owner)
+}
+
+private extension ForYouPage {
+    @MainActor
+    func runTopicFixture() async {
+        typealias F = TopicFixture
+        let scenario = F.scenario
+        let second = userID == F.secondOwner
+        var stableTicks = 0
+        for _ in 0..<250 {
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            if loading || selected != nil { stableTicks = 0; continue }
+            stableTicks += 1
+            guard stableTicks >= 5 else { continue }
+            let ids = highlights.map { $0.reference.itemID }
+            let cardIDs = picks.map { $0.reference.itemID }
+            let details = F.hits("GET " + F.topicPath)
+            let reads = F.hits("GET /feed/personalized")
+            let summary = "topics=\(ids) cards=\(cardIDs) locale=\(language.code) filter=\(filter.rawValue) refresh=\(reads) detail=\(details)"
+            guard language.code == F.locale, Set(ids).count == ids.count,
+                  Set(cardIDs).isDisjoint(with: ids), !ids.contains("history-only"),
+                  highlights.allSatisfy({ item in
+                      item.topicTitle?.isEmpty == false && item.topicQuestion?.isEmpty == false
+                  }) else {
+                F.mark(false, "metadata, type or overlap " + summary)
+                return
+            }
+            if F.hits("close-topic") == 1 {
+                F.mark(scenario == "back" && details == 1 && ids == F.topics && filter == .all,
+                       "returned from reader " + summary)
+                return
+            }
+            // Previews must not look up articles or record a delivery on the server.
+            guard details == 0, F.hits("open-topic") == 0 else {
+                F.mark(false, "premature lookup " + summary)
+                return
+            }
+            if scenario == "noConsent" {
+                F.mark(ids == F.topics && reads == 0 && F.hits("GET /feed/daily-video") == 0
+                       && F.hits("GET /feed/daily-post") == 0, summary)
+                return
+            }
+            guard reads > 0 else { F.mark(false, "feed not attempted " + summary); return }
+            if scenario == "offline" {
+                F.mark(ids == F.topics && cardIDs.isEmpty && failed, summary)
+                return
+            }
+            if scenario == "otherFilters" && filter != .all {
+                guard ids.isEmpty, picks.allSatisfy({ filter.includes($0) }) else {
+                    F.mark(false, "wrong media category " + summary)
+                    return
+                }
+                stableTicks = 0
+                switch filter {
+                case .podcasts: filter = .events
+                case .events: filter = .videos
+                case .videos:
+                    F.mark(cardIDs == ["movie"], "podcast and event filters checked, then " + summary)
+                    return
+                default: F.mark(false, "unexpected filter"); return
+                }
+                continue
+            }
+            guard !failed, ids.count >= 3, filter != .all || cardIDs.contains("movie") else {
+                F.mark(false, "missing list or today's picks " + summary)
+                return
+            }
+            if scenario == "duplicate" {
+                F.mark(cardIDs.contains(F.topics[0]) && !ids.contains(F.topics[0]), summary)
+                return
+            }
+            guard cardIDs.contains(F.todayID) else { F.mark(false, "lost today card " + summary); return }
+            if scenario == "hiddenAndDisliked" {
+                let disliked = ForYouReference(kind: .personalized, itemID: F.topics[0], template: "U2").stableID
+                F.mark(history.disliked?.contains(disliked) == true && !ids.contains(F.topics[0])
+                       && !ids.contains(F.topics[1]) && ids.contains(F.topics[2]), summary)
+                return
+            }
+            if scenario == "switchOwner" {
+                if second {
+                    F.mark(ids == F.topics && reads >= 2 && F.hits("owner-verified") == 1, "second owner " + summary)
+                } else {
+                    guard !ids.contains(F.topics[0]), F.hits("owner-verified", add: true) == 1 else {
+                        F.mark(false, "first owner " + summary)
+                        return
+                    }
+                    NotificationCenter.default.post(name: F.changeOwner, object: nil)
+                }
+                return
+            }
+            if scenario == "editor" || (scenario == "refresh" && F.hits("refresh") > 0) {
+                F.mark(ids.contains(F.selectedID) && !cardIDs.contains(F.selectedID)
+                       && (scenario == "editor" || reads >= 2), "editor " + summary)
+                return
+            }
+            let article = highlights[0]
+            guard ids == F.topics, article.reference.kind == .personalized,
+                  article.reference.template == "U2", article.reference.recommendationID == nil,
+                  article.topicTitle == F.topicLabel, article.topicQuestion == F.question else {
+                F.mark(false, "unexpected topic order, reference or localization " + summary)
+                return
+            }
+            switch scenario {
+            case "library":
+                let library = PushEditorialTopic.library
+                guard Set(library.map { $0.id }).count == 8 else { F.mark(false, "library size"); return }
+                for topic in library {
+                    for code in ["en", "zh-CN", "zh-TW"] {
+                        let reader = topic.edition(ForYouLanguage(code))
+                        var linked = reader.item.reference.link(code)
+                        guard linked.reference?.editorial?.id == topic.id else { F.mark(false, "lost link"); return }
+                        linked.recommendation_id = "rv1"
+                        guard linked.reference?.editorial == nil else { F.mark(false, "lost recommendation scope"); return }
+                        linked.recommendation_id = nil
+                        linked.content_category = "family"
+                        guard linked.reference?.editorial == nil else { F.mark(false, "lost category scope"); return }
+                        guard reader.item.reference.editorial?.id == topic.id, reader.isReading,
+                              reader.sections.count >= 2, reader.sections.allSatisfy({ !$0.body.isEmpty }),
+                              code == "zh-CN" || reader.sections.first?.body != topic.original.components(separatedBy: "\n\n").first else {
+                            F.mark(false, "bad edition " + topic.id + " " + code); return
+                        }
+                    }
+                }
+                F.mark(true, "8 topics and 24 language editions")
+                return
+            case "defaultFeed":
+                F.mark(true, summary)
+                return
+            case "articleFilter":
+                if filter == .all { filter = .articles; stableTicks = 0; continue }
+                F.mark(filter == .articles && cardIDs == [F.todayID], summary)
+                return
+            case "otherFilters":
+                filter = .podcasts
+                stableTicks = 0
+            case "refresh":
+                _ = F.hits("refresh", add: true)
+                await refresh()
+                stableTicks = 0
+            case "restore":
+                guard let saved = history.saved.first, saved.reference.editorial?.id == F.topics[0],
+                      saved.reference.link().key == article.reference.link().key else {
+                    F.mark(false, "lost restored bookmark"); return
+                }
+                _ = F.hits("open-topic", add: true)
+                selected = ReaderRoute(item: saved, listen: false)
+                return
+            case "editionEN", "editionTW", "removed", "denied", "detailOffline", "detail", "detailTW", "detailEN", "back":
+                _ = F.hits("open-topic", add: true)
+                selected = ReaderRoute(item: article, listen: false)
+                if scenario != "back" { return }
+                stableTicks = 0
+            default: F.mark(false, "unknown scenario"); return
+            }
+        }
+        F.mark(false, "topics timed out, filter=\(filter.rawValue)")
+    }
+}
+
+extension TopicFixture {
+    static var publicBody: String { PushEditorialTopic.library[0].original }
+}

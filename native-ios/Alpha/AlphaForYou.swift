@@ -429,6 +429,85 @@ private enum PushFilter: String, CaseIterable {
 }
 
 
+// P01's editorial selection, not an inferred ranking of private recommendations.
+// IDs and original copy are from Nuri's public learning library. Keep the visual
+// subject with the article when a duplicate or a dismissed topic is replaced.
+private struct PushEditorialTopic: Sendable {
+    let id: String
+    let cover: String
+    let heading: (String, String, String)
+    let question: (String, String, String)
+    let original: String
+    let english: String
+
+    static let library: [Self] = [
+        .init(id: "learn_picky_eating", cover: "PushP01Topic0",
+              heading: ("Picky eating", "挑食与进餐", "挑食與進餐"),
+              question: ("What if my child only eats familiar foods?", "孩子只吃熟悉的食物，怎么办？", "孩子只吃熟悉的食物，怎麼辦？"),
+              original: "很多幼儿会经历食物选择突然变窄的阶段。照顾者负责提供规律、相对均衡的选择，孩子决定吃不吃以及吃多少。可以把一种熟悉食物和少量新食物放在同一餐里，让孩子先看、闻、碰，不急着要求吞下。\n\n连续记录一到两周，比单看某一顿更有意义。若孩子持续体重下降、吞咽困难、频繁呛咳，或可接受的食物越来越少，应向儿科医生或喂养专业人员咨询。",
+              english: "Many toddlers suddenly narrow the range of foods they’ll eat. Offer regular, balanced meals and let your child decide whether and how much to eat. Try serving a little of a new food alongside something familiar. Give them time to look, smell or touch it without having to take a bite.\n\nWhat happens over a week or two tells you more than any one meal. If your child keeps losing weight, has trouble swallowing, often coughs or chokes when eating, or accepts fewer and fewer foods, talk to a pediatrician or feeding specialist."),
+        .init(id: "learn_sleep_routine", cover: "PushP01Topic1",
+              heading: ("Bedtime", "睡前时光", "睡前時光"),
+              question: ("What helps a child settle at bedtime?", "怎样让孩子安心入睡？", "怎樣讓孩子安心入睡？"),
+              original: "孩子的睡眠很少靠某一个技巧立刻改变。更值得先做的，是把每天睡前的顺序变得简单、温和、可重复：例如洗漱、调暗灯光、读一本书、拥抱和晚安。夜里醒来时，照顾者也尽量使用相近的安抚方式。\n\n你可以连续记录三到七晚：入睡时间、夜醒次数、白天小睡和当天是否有明显变化。记录的目的不是追求完美，而是找到最可能影响孩子的规律。如果伴随呼吸异常、持续疼痛或明显精神状态变化，应及时联系医疗专业人员。",
+              english: "A single trick rarely changes a child’s sleep overnight. Keep the bedtime routine simple, gentle and familiar. Wash up, dim the lights, read a book, share a hug and say goodnight. Try to respond in a similar way when your child wakes at night.\n\nFor three to seven nights, note when your child falls asleep, night wakings, naps and changes in the day. Look for patterns. If you notice unusual breathing, persistent pain or a marked change in alertness, seek medical advice promptly."),
+        .init(id: "learn_big_feelings", cover: "PushP01Topic2",
+              heading: ("Big feelings", "情绪与沟通", "情緒與溝通"),
+              question: ("What if turning off a cartoon leads to tears?", "关掉动画片，孩子就哭？", "關掉動畫片，孩子就哭？"),
+              original: "幼儿还不能独自完成复杂的情绪调节。情绪很强烈时，可以先降低声音、靠近并保证安全，再用很短的话替孩子命名感受，例如“你很失望，因为现在要离开”。等身体慢慢平静后，再讨论边界和下一次可以怎么做。\n\n共情不等于取消规则。你可以同时说“我知道你很生气”和“我不会让你打人”。稳定、可预测的回应，会逐渐成为孩子日后自己调节情绪时可以调用的经验。",
+              english: "Toddlers still need help with strong feelings. Move closer, lower your voice and make sure everyone is safe. Name the feeling in a few words, such as “You’re disappointed that we have to leave.” When your child settles, talk about the limit and what to try next time.\n\nYou can acknowledge feelings and keep a limit at the same time. “I know you’re angry. I won’t let you hit.” Steady responses give your child a pattern to draw on as they learn to manage emotions."),
+        .init(id: "learn_serve_and_return", cover: "PushP01Cover0",
+              heading: ("Connecting through play", "亲子互动", "親子互動"),
+              question: ("How can I follow my child’s lead?", "孩子指着东西时，我怎么接话？", "孩子指著東西時，我怎麼接話？"),
+              original: "高质量陪伴不一定需要复杂活动。孩子看向、指向、发声或提出问题，就像向你“发球”；你注意到并回应，再等待他的下一次反应，就形成了来回互动。你可以给他正在关注的事物命名，跟随他的节奏，并在他转移注意时自然结束。\n\n这种互动可以发生在换衣、吃饭、散步或读绘本时。比起追求一次陪伴很久，更重要的是让孩子感受到：他的信号被看见，回应是可靠的。",
+              english: "When your child looks at something, points, makes a sound or asks a question, they’re inviting a response. Name what caught their attention and pause. Let them take the next turn. When they move on, let the exchange end naturally.\n\nYou can do this while getting dressed, eating, walking or looking at a picture book. Even a short exchange helps your child feel noticed and learn that they can count on you to respond."),
+        .init(id: "learn_tantrum_boundaries", cover: "PushP01Topic2",
+              heading: ("Setting limits", "行为与边界", "行為與界線"),
+              question: ("How can I set a limit during a tantrum?", "孩子发脾气时，怎么守住规则？", "孩子發脾氣時，怎麼守住規則？"),
+              original: "孩子失控时，大段说理通常很难被听进去。先移开危险物、阻止伤害，再用一句稳定的话说明边界，例如“我不会让你打人”。等强烈情绪过去后，再简短复盘并练习替代动作。\n\n规则越少、越明确，照顾者之间越一致，孩子越容易预测结果。纪律的目标不是让孩子害怕，而是帮助他逐渐学会安全、尊重和自我控制。",
+              english: "Long explanations can be hard to take in during a tantrum. Move hazards away, stop anyone from getting hurt and set the limit in a calm sentence, such as “I won’t let you hit.” Once your child settles, briefly revisit what happened and practice another way to respond.\n\nA few clear rules that caregivers apply consistently help children know what to expect. The aim is to learn safety, respect and self-control without fear."),
+        .init(id: "learn_language_milestones", cover: "PushP01Cover0",
+              heading: ("Early communication", "语言与沟通", "語言與溝通"),
+              question: ("Besides words, what else should I notice?", "除了会说几个词，还可以观察什么？", "除了會說幾個詞，還可以觀察什麼？"),
+              original: "语言发展不只包括会说多少词，也包括是否会看向交流对象、使用手势、理解简单指令和轮流互动。你可以记录孩子自然表达的方式，并在日常活动中跟随他的注意点，用短句描述正在发生的事，留出回应时间。\n\n里程碑是帮助家长及时行动的观察工具，不是给孩子贴标签。如果孩子出现已掌握能力倒退、对声音反应很少，或你持续担心，请和儿科医生讨论听力与发展筛查。",
+              english: "Notice how your child looks toward a speaker, uses gestures, follows simple directions and takes turns. Write down how they communicate naturally. Follow their attention in daily activities, describe what’s happening in short phrases and pause for a response.\n\nMilestones help families decide when to act. If your child loses a skill, rarely responds to sounds, or you have ongoing concerns, talk with a pediatrician about hearing and developmental screening."),
+        .init(id: "learn_home_safety", cover: "PushP01Cover2",
+              heading: ("Safer spaces", "居家安全", "居家安全"),
+              question: ("What changes once my child starts climbing?", "孩子会爬了，家里要检查哪里？", "孩子會爬了，家裡要檢查哪裡？"),
+              original: "孩子会爬、会走或开始攀爬后，原本够不到的地方会很快变得可达。可以蹲到孩子的高度逐个房间查看：药品和清洁剂是否上锁，纽扣电池和小物是否收好，家具是否固定，热水、窗户和水域是否有保护。\n\n安全措施要随着能力变化定期更新。如果怀疑误食、中毒、窒息或出现呼吸困难，应立即联系当地急救或毒物控制服务，不要等待普通线上建议。",
+              english: "Crawling, walking and climbing can quickly bring new things within reach. Look around each room from your child’s height. Check that medicines and cleaners are locked away, button batteries and small objects are out of reach, furniture is secured, and hot water, windows and bodies of water are guarded.\n\nRecheck your space as your child gains skills. For suspected poisoning or ingestion, choking or trouble breathing, contact local emergency or poison control services immediately. Don’t wait for online advice."),
+        .init(id: "learn_development_milestones", cover: "PushP01Cover0",
+              heading: ("Growing skills", "成长里程碑", "成長里程碑"),
+              question: ("Which skills is my child practicing now?", "怎么发现孩子正在学的新本领？", "怎麼發現孩子正在學的新本領？"),
+              original: "家长常说的“关键期”，更适合被理解为某些能力在一段时间里发展得特别活跃，而不是错过某一天就无法补回。可以先按孩子的月龄查看社交情绪、语言沟通、认知和动作里程碑，再结合他已经会什么、正在反复练什么，决定现在最值得提供的环境和互动。\n\n例如九个月左右，很多宝宝会更频繁地练习坐起、爬行、扶站和手部操作，也可能出现更明显的分离反应、寻找被藏起来的物品、模仿声音等变化。照顾者可以提供安全的地面探索、简单的轮流游戏、短句回应和可预测的离开—回来。里程碑是观察与沟通工具，不是给孩子打分；如果孩子失去已经掌握的能力，或你持续担心他的反应和发展，应及时与儿科医生讨论。",
+              english: "Some skills develop particularly quickly at certain ages. There isn’t a single day after which it’s too late. Look at social, communication, thinking and movement milestones for your child’s age. Notice the things your child can do and the skills they keep trying.\n\nAround nine months, babies may be working on sitting, crawling, pulling up or handling objects. They may look for hidden toys, imitate sounds or react to separation. Offer safe floor play, simple turn-taking, short responses and predictable goodbyes and returns. Milestones are observations, not a score. If a child loses skills or you have ongoing concerns, talk with a pediatrician promptly.")
+    ]
+
+    func preview(_ language: ForYouLanguage) -> ForYouItem {
+        let title = language.copy(heading.0, heading.1, heading.2)
+        let line = language.copy(question.0, question.1, question.2)
+        let ref = ForYouReference(kind: .personalized, itemID: id, template: "U2", publicTopic: true)
+        return ForYouItem(reference: ref, title: line, topicTitle: title, topicQuestion: line,
+                          contentLanguage: language.code)
+    }
+
+    // Prefer live content. Only translate the matching edition, never overlay
+    // the old copy on a revised article. The same edition works without a signal.
+    func edition(_ language: ForYouLanguage, links: [ForYouArticle.Source] = []) -> ForYouArticle {
+        let text: String
+        switch language.code {
+        case "en": text = english
+        case "zh-TW":
+            text = original.applyingTransform(StringTransform("Simplified-Traditional"), reverse: false) ?? original
+        default: text = original
+        }
+        var item = preview(language)
+        item.hasNarration = true
+        let paragraphs = text.components(separatedBy: "\n\n").map { ForYouArticle.Section(body: $0) }
+        return ForYouArticle(item: item, sections: paragraphs, links: links)
+    }
+}
+
 private struct ForYouPage: View {
     let userID: String
     let service: ForYouService
@@ -476,10 +555,29 @@ private struct ForYouPage: View {
     @State private var bookmark: ForYouItem?
     @ScaledMetric(relativeTo: .body) private var coverTitleHeight: CGFloat = 62
 
-    // A personal delivery log is not a popularity signal. Only the verified
-    // selections in the live feed participate here. History stays in My Favorites.
     private var highlights: [ForYouItem] {
-        visibleToday.filter { $0.topicSelected == true && filter.includes($0) }
+        let visible = visibleToday
+        var excluded = Set(visible.filter { $0.topicSelected != true }.map { $0.reference.itemID })
+        // Feedback may refer to a different recommendation of this same article.
+        for key in (history.hiddenKeys ?? []) + Array(history.disliked ?? []) {
+            let parts = key.split(separator: ":", omittingEmptySubsequences: false)
+            if parts.count >= 2, parts[0] == "learning_card" { excluded.insert(String(parts[1])) }
+        }
+        var rows: [ForYouItem] = []
+        for item in visible where item.topicSelected == true && filter.includes(item) {
+            guard !history.isHidden(item.id), history.disliked?.contains(item.id) != true,
+                  excluded.insert(item.reference.itemID).inserted else { continue }
+            rows.append(item)
+        }
+        // Only All and Articles include the curated reading list. Never refill a
+        // media filter with unrelated articles or use the user's reading history.
+        if filter == .all || filter == .articles {
+            for topic in PushEditorialTopic.library where rows.count < 3 {
+                guard excluded.insert(topic.id).inserted else { continue }
+                rows.append(topic.preview(language))
+            }
+        }
+        return rows
     }
 
     private var picks: [ForYouItem] {
@@ -609,26 +707,21 @@ private struct ForYouPage: View {
                     }.padding(.horizontal, 20).padding(.top, 4).padding(.bottom, 10)
                 }.id(filter)
             }
-            Text(language.copy("Hot topics", "热门话题", "熱門話題"))
-                .font(NuriTheme.font(24, bold: true)).frame(minHeight: 34)
-                .accessibilityAddTraits(.isHeader).padding(.leading, 22).padding(.top, 14).padding(.bottom, 12)
-            VStack(spacing: 7) {
-                ForEach(Array(topics.enumerated()), id: \.element.id) { index, item in
-                    Button { selected = ReaderRoute(item: item, listen: false) } label: {
-                        topicRow(item, index: index)
+            if !topics.isEmpty {
+                Text(language.copy("Hot topics", "热门话题", "熱門話題"))
+                    .font(NuriTheme.font(24, bold: true)).frame(minHeight: 34)
+                    .accessibilityAddTraits(.isHeader).padding(.leading, 22).padding(.top, 14).padding(.bottom, 12)
+                VStack(spacing: 7) {
+                    ForEach(Array(topics.enumerated()), id: \.element.id) { index, item in
+                        Button { selected = ReaderRoute(item: item, listen: false) } label: {
+                            topicRow(item, index: index)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel([item.topicTitle, item.topicQuestion ?? item.title].compactMap { $0 }.joined(separator: ", "))
+                        .accessibilityIdentifier("push-topic-\(index)")
                     }
-                    .buttonStyle(.plain).accessibilityLabel(item.title)
-                    .accessibilityIdentifier("push-topic-\(index)")
-                }
-                if topics.isEmpty {
-                    if loading { ProgressView().tint(NuriTheme.accent).frame(maxWidth: .infinity, minHeight: 60) }
-                    else {
-                        Text(language.copy("No topics available yet.", "暂无热门话题", "暫無熱門話題"))
-                            .font(NuriTheme.font(14)).foregroundStyle(NuriTheme.secondary)
-                            .frame(maxWidth: .infinity, minHeight: 60)
-                    }
-                }
-            }.padding(.horizontal, 18)
+                }.padding(.horizontal, 18)
+            }
         }
         .foregroundStyle(NuriTheme.title)
         .padding(.bottom, 18)
@@ -753,7 +846,7 @@ private struct ForYouPage: View {
     private func topicRow(_ item: ForYouItem, index: Int) -> some View {
         HStack(spacing: 14) {
             PushArtwork(primary: item.image, page: item.previewPage, purpose: item.artworkPurpose,
-                        fallbackAsset: "PushP01Topic\(index % 3)")
+                        fallbackAsset: item.reference.editorial?.cover ?? "PushP01Topic\(index % 3)")
                 .frame(width: 82, height: 60)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
             VStack(alignment: .leading, spacing: 1) {
@@ -2294,6 +2387,14 @@ private struct ForYouReference: Codable, Sendable {
     var category: String?
     var contentSetID: String?
     var feedRequestID: String?
+    var publicTopic: Bool?
+
+    var editorial: PushEditorialTopic? {
+        guard publicTopic == true, kind == .personalized, template == "U2",
+              recommendationID == nil, sessionID == nil, contextDate == nil,
+              category == nil, contentSetID == nil, feedRequestID == nil else { return nil }
+        return PushEditorialTopic.library.first { $0.id == itemID }
+    }
 
     static func validID(_ value: String) -> Bool {
         value.range(of: "^[A-Za-z0-9_-]{1,128}$", options: .regularExpression) != nil
@@ -2338,6 +2439,13 @@ private extension ForYouReference {
 private extension PushContentLink {
     var reference: ForYouReference? {
         guard let type = ForYouKind(rawValue: kind), ForYouReference.validID(item_id) else { return nil }
+        // Feedback only carries the standard content key, not our local flag.
+        // Never demote a scoped recommendation to an anonymous library lookup.
+        if type == .personalized, template == nil || template == "U2",
+           recommendation_id == nil, content_category == nil, prepared_content_set_id == nil,
+           feed_request_id == nil, PushEditorialTopic.library.contains(where: { $0.id == item_id }) {
+            return ForYouReference(kind: type, itemID: item_id, template: "U2", publicTopic: true)
+        }
         return ForYouReference(kind: type, itemID: item_id, template: template,
                                recommendationID: ForYouReference.optionalID(recommendation_id),
                                category: content_category, contentSetID: ForYouReference.optionalID(prepared_content_set_id),
@@ -2826,6 +2934,8 @@ private struct ForYouService: Sendable {
                     // A prepared "featured" pair can be selected automatically.
                     // A human selection needs explicit provenance from the server.
                     if card.is_editor_pick == true {
+                        guard card.status != "permission_denied", card.retracted != true,
+                              card.source_status == nil || card.source_status == "available" else { return nil }
                         item.topicSelected = true
                         item.topicTitle = clean(card.topic_title, limit: 160) ?? clean(card.topic_label, limit: 160)
                         item.topicQuestion = clean(card.question, limit: 360)
@@ -2956,7 +3066,38 @@ private struct ForYouService: Sendable {
         }
     }
 
+    private func publicArticle(_ topic: PushEditorialTopic, reference: ForYouReference) async throws -> ForYouArticle? {
+        let path = query("/feed/\(topic.id)/detail", [("preferred_locale", language.code)])
+        let card: ForYouWireCard
+        do {
+            // Deliberately public: no family context, API token, recommendation
+            // snapshot or delivery tracking is needed to read the editorial copy.
+            card = try await AlphaAPI().get(path)
+        } catch let error as AlphaAPIError where error.isTransient {
+            try Task.checkCancellation()
+            return topic.edition(language)
+        } catch AlphaAPIError.unauthorized {
+            // An anonymous response cannot invalidate the signed-in session.
+            throw AlphaAPIError.invalidResponse
+        }
+        try Task.checkCancellation()
+        guard card.id == topic.id, card.recommendation_id == nil,
+              card.is_dynamic_research_card != true, card.related_session_id == nil,
+              card.source_status == nil || card.source_status == "available",
+              card.status != "permission_denied", card.retracted != true,
+              let live = article(card, kind: .personalized, context: reference) else { return nil }
+        if language.code != "zh-CN", card.body == topic.original, card.sections?.isEmpty != false,
+           card.long_form?.sections?.isEmpty != false {
+            return topic.edition(language, links: live.links)
+        }
+        return live
+    }
+
     func detail(_ reference: ForYouReference) async throws -> ForYouArticle? {
+        if reference.publicTopic == true {
+            guard let topic = reference.editorial else { return nil }
+            return try await publicArticle(topic, reference: reference)
+        }
         guard ForYouReference.validID(reference.itemID) else { return nil }
         let itemID = reference.itemID
         let card: ForYouWireCard?
@@ -3641,6 +3782,7 @@ private struct ForYouWireCard: Decodable, Sendable {
     let status: String?
     let guide_scope: String?
     let withdrawn: Bool?
+    let retracted: Bool?
     let is_mock: Bool?
     let caution: String?
 }

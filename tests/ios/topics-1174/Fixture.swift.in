@@ -1,0 +1,208 @@
+import Foundation
+import SwiftUI
+import UIKit
+
+#if !targetEnvironment(simulator)
+#error("Topic fixtures are simulator-only.")
+#endif
+
+@main
+struct AlphaApp: App {
+    init() {
+        precondition(Bundle.main.bundleIdentifier == "com.ordashtech.nuri.qa.topics1174")
+        URLProtocol.registerClass(TopicFixture.self)
+        seedTopicHistory()
+    }
+
+    var body: some Scene {
+        WindowGroup { TopicsFixtureRoot() }
+    }
+}
+
+private struct TopicsFixtureRoot: View {
+    @State private var owner = TopicFixture.owner
+    var body: some View {
+        NavigationView {
+            AlphaForYou(userID: owner, token: TopicFixture.authorization, localeCode: TopicFixture.locale,
+                        aiAllowed: TopicFixture.allowed,
+                        onUnauthorized: { TopicFixture.mark(false, "unexpected authentication failure") })
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    PushHomeDock(language: ForYouLanguage(TopicFixture.locale), select: { _ in })
+                        .padding(.bottom, 20)
+                }
+                .ignoresSafeArea(.container, edges: .bottom)
+        }
+        .navigationViewStyle(.stack)
+        .environment(\.openURL, OpenURLAction { _ in .discarded })
+        .onReceive(NotificationCenter.default.publisher(for: TopicFixture.changeOwner)) { _ in
+            owner = TopicFixture.secondOwner
+        }
+    }
+}
+
+final class TopicFixture: URLProtocol {
+    typealias Row = [String: Any]
+    private static func argument(_ key: String) -> String {
+        let args = ProcessInfo.processInfo.arguments
+        guard let index = args.firstIndex(of: key), args.indices.contains(index + 1) else {
+            preconditionFailure("Missing topic simulator launch argument")
+        }
+        let value = args[index + 1]
+        precondition(value.range(of: "^[A-Za-z0-9_-]{1,72}$", options: .regularExpression) != nil)
+        return value
+    }
+
+    static let scenario = argument("-TopicScenario")
+    static let runID = argument("-TopicRun")
+    static let owner = "offline-" + runID
+    static let authorization = "qa-" + runID
+    static let locale = scenario.hasSuffix("EN") ? "en" : (scenario.hasSuffix("TW") ? "zh-TW" : "zh-CN")
+    static let allowed = scenario != "noConsent"
+    static let now = Date()
+    static let stamp = ISO8601DateFormatter().string(from: now.addingTimeInterval(-120))
+
+    static let secondOwner = "second-" + runID
+    static let changeOwner = Notification.Name("change-qa-owner")
+    static let topics = ["learn_picky_eating", "learn_sleep_routine", "learn_big_feelings"]
+    static let topicLabel = locale == "en" ? "Picky eating" : (locale == "zh-TW" ? "挑食與進餐" : "挑食与进餐")
+    static let question = locale == "en" ? "What if my child only eats familiar foods?" :
+        (locale == "zh-TW" ? "孩子只吃熟悉的食物，怎麼辦？" : "孩子只吃熟悉的食物，怎么办？")
+    static let topicPath = "/feed/" + topics[0] + "/detail"
+    static let topicTitle = locale == "en" ? "Exploring new flavors" :
+        (locale == "zh-TW" ? "小朋友嘗試新口味" : "小朋友尝试新口味")
+    static let detailBody = locale == "en" ? "Try describing the colors of the fruit together." :
+        (locale == "zh-TW" ? "一起說說盤子裡的水果有哪些顏色。" : "一起说说盘子里的水果有哪些颜色。")
+    static let article: Row = [
+        "id":topics[0], "title":topicTitle, "template":"U2", "summary":detailBody,
+        "sections":[["title":topicTitle, "body":detailBody]], "preferred_locale":locale
+    ]
+
+    static let todayID = "book"
+    static var duplicate: Row {
+        var value = todayCard
+        value["id"] = topics[0]
+        value["recommendation_id"] = "r-one"
+        return value
+    }
+    static let firstTitle = "和宝宝一起读，怎样让故事更有趣？"
+    static let todayCard: Row = [
+        "id": todayID, "title": firstTitle, "template": "U2", "content_category": "featured",
+        "resource_readiness":"ready", "resource_pair_complete": true, "reading_minutes": 2,
+        "summary": "合成示例一", "sections": [["body":"一起找找绘本里的小猫。"]]
+    ]
+    static let video: Row = [
+        "id":"movie", "title":"和孩子一起，做个会转的小风车", "summary":"示例视频",
+        "source_url":"https://www.youtube.com/watch?v=abcdef12345", "video_id":"abcdef12345",
+        "reading_minutes":4
+    ]
+    static let selectedID = "editor-example"
+    static let selectedTitle = "小朋友第一次露营要带些什么？"
+    static let selected: Row = [
+        "id":selectedID, "title":selectedTitle, "question":selectedTitle, "template":"U2",
+        "is_editor_pick": true, "topic_label":"亲子露营", "summary":"合成的户外活动话题",
+        "sections":[["body":"把小手电筒收进背包，一起找找夜空里的星星。"]]
+    ]
+
+    private static let lock = NSLock()
+    private static var counts: [String:Int] = [:]
+    private static var finished = false
+
+    static func hits(_ key: String, add: Bool = false) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        if add { counts[key, default: 0] += 1 }
+        return counts[key] ?? 0
+    }
+    static func mark(_ ok: Bool, _ detail: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard !finished else { return }
+        finished = true
+        let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("topics-\(runID).txt")
+        let line = (ok ? "PASS " : "FAIL ") + scenario + " | " + detail + "\n"
+        try! line.write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    static func configuration() -> URLSessionConfiguration {
+        let c = URLSessionConfiguration.ephemeral
+        c.protocolClasses = [TopicFixture.self]
+        c.urlCache = nil
+        c.urlCredentialStorage = nil
+        c.httpCookieStorage = nil
+        return c
+    }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        guard let url = request.url, url.host == "offline.invalid", url.scheme == "https",
+              url.path.hasPrefix("/api/"), url.port == nil, url.fragment == nil else {
+            Self.mark(false, "blocked out-of-scope request")
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
+        let path = String(url.path.dropFirst(4))
+        let route = (request.httpMethod ?? "GET") + " " + path
+        let n = Self.hits(route, add: true)
+        let header = request.value(forHTTPHeaderField: "Authorization")
+        let row: Row
+        var status = 200
+        let scenario = Self.scenario
+        if path.hasPrefix("/feed/learn_") && path.hasSuffix("/detail") {
+            guard route == "GET " + Self.topicPath, header == nil,
+                  url.query == "preferred_locale=" + Self.locale,
+                  Self.hits("open-topic") > 0, n == 1 else {
+                Self.mark(false, "unexpected topic request, identity, timing or locale")
+                client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+                return
+            }
+            if scenario == "detailOffline" {
+                client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+                return
+            }
+            if scenario == "removed" || scenario == "denied" {
+                status = scenario == "removed" ? 404 : 401
+                row = ["detail":"not available"]
+            } else if scenario.hasPrefix("edition") {
+                row = ["id":Self.topics[0], "title":"简体原稿", "body":Self.publicBody,
+                       "resources":[["title":"Source","url":"https://offline.invalid/source"]],
+                       "research_status":"reviewed_fallback","preferred_locale":Self.locale]
+            } else { row = Self.article }
+        } else if header != "Bearer " + Self.authorization {
+            Self.mark(false, "unexpected synthetic session")
+            client?.urlProtocol(self, didFailWithError: URLError(.userAuthenticationRequired))
+            return
+        } else if scenario == "offline" {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        } else {
+            switch route {
+            case "GET /feed/personalized":
+                var items = [scenario == "duplicate" ? Self.duplicate : Self.todayCard]
+                if scenario == "editor" || (scenario == "refresh" && n > 1) { items.append(Self.selected) }
+                row = ["generated_at":Self.stamp, "items":items]
+            case "GET /feed/daily-post", "GET /feed/local-activities":
+                row = ["state":"empty"]
+            case "GET /feed/daily-video":
+                row = ["state":"ready", "card":Self.video]
+            case "GET /notifications":
+                row = ["items":[Row]()]
+            case "GET /push/feedback":
+                let dislike: Row = ["kind":"learning_card", "template":"U2", "item_id":Self.topics[0],
+                                    "saved":false, "revision":2, "disliked":true]
+                let saved: Row = ["kind":"learning_card", "item_id":Self.topics[0], "title":"Restored",
+                                  "saved":true, "revision":3, "disliked":false]
+                let records = scenario == "hiddenAndDisliked" ? [dislike] : (scenario == "restore" ? [saved] : [])
+                row = ["items":records, "has_more":false]
+            default:
+                Self.mark(false, "unhandled fixture route " + route)
+                client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+                return
+            }
+        }
+        let http = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                   headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: row))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
