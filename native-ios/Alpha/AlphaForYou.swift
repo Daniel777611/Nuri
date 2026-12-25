@@ -978,7 +978,9 @@ private struct ForYouDetail: View {
     private struct SourceSelection: Identifiable {
         let id = UUID()
         let links: [ForYouArticle.Source]
+        var paragraph = false
     }
+    @State private var selectedFigure: ForYouArticle.Figure?
     @State private var activeSources: SourceSelection?
     @State private var reasons = Set<String>()
     @State private var syncing = false
@@ -1135,9 +1137,12 @@ private struct ForYouDetail: View {
             if !Task.isCancelled { article?.item.endedByServer = true }
         }
         .sheet(item: $activeSources) { selection in
-            sourceSheet(selection.links)
+            sourceSheet(selection.links, paragraph: selection.paragraph)
                 .accessibilityAction(.escape) { activeSources = nil }
                 .modifier(PushSheetSize(height: 399))
+        }
+        .sheet(item: $selectedFigure) { figure in
+            if let article { ReadingGallery(article, selected: figure, language: language) { selectedFigure = nil } }
         }
         .sheet(isPresented: $showingFeedback) {
             reasonSheet.modifier(PushSheetSize(height: 220, expandsToMedium: true))
@@ -1194,7 +1199,7 @@ private struct ForYouDetail: View {
     }
 
     private var covered: Bool {
-        branchActive || activeSources != nil || showGallery || showingPlayer || showingFeedback || choosingAlbum || resourceModalShown
+        branchActive || activeSources != nil || selectedFigure != nil || showGallery || showingPlayer || showingFeedback || choosingAlbum || resourceModalShown
     }
 
     private var canDiscuss: Bool {
@@ -1471,7 +1476,7 @@ private struct ForYouDetail: View {
                     Text(language.copy("Compiled by Nuri · \(count) sources", "Nuri 整理 · 参考 \(count) 篇内容", "Nuri 整理 · 參考 \(count) 篇內容"))
                     NuriIcon(name: "chevron.right", size: 16)
                 }.font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary).frame(minHeight: 32)
-            }.buttonStyle(StableButtonStyle()).accessibilityIdentifier("openSources")
+            }.buttonStyle(StableButtonStyle()).accessibilityIdentifier("push.read.allSources")
         } else {
             guideLabel
         }
@@ -1482,152 +1487,174 @@ private struct ForYouDetail: View {
             .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary).frame(minHeight: 32)
     }
 
-    @ViewBuilder private func citation(_ links: [ForYouArticle.Source]) -> some View {
-        if let first = links.first {
-            Button { presentSources(links) } label: {
-                HStack(spacing: 6) {
-                    readerSourceThumbnail(first, side: 20)
-                    if links.count > 1 { Text("+\(links.count - 1)").font(NuriTheme.font(12)) }
-                }.padding(.horizontal, 8).padding(.vertical, 6).background(ForYouColor.sourcePaper, in: Capsule())
-            }.buttonStyle(StableButtonStyle()).frame(minHeight: 44)
-                .accessibilityLabel(language.copy("View \(links.count) sources", "查看 \(links.count) 篇参考来源", "查看 \(links.count) 篇參考來源"))
-        }
-    }
-
     private func paragraph(_ text: String) -> some View {
         Text(text).font(NuriTheme.font()).lineSpacing(NuriMetrics.readerBodySpacing).fixedSize(horizontal: false, vertical: true)
     }
 
-    private func tips(_ article: ForYouArticle) -> some View {
-        VStack(alignment: .leading, spacing: 20) {
-            sourceIntro(article)
-            if article.sections.isEmpty, let summary = article.item.summary {
-                paragraph(summary)
+    private func readingText(_ block: ForYouArticle.Section) -> some View {
+        let lines = block.body.components(separatedBy: "\n\n").filter { !$0.isEmpty }
+        return VStack(alignment: .leading, spacing: 12) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { i, text in
+                let quote = text.hasPrefix("> ") || text.hasPrefix("“")
+                let heading = text.hasPrefix("## ") || text.hasPrefix("### ") ||
+                    (text.hasPrefix("**") && text.hasSuffix("**") && text.count > 4)
+                let plain = text.hasPrefix("> ") ? String(text.dropFirst(2)) : text
+                let cited = i == lines.count - 1 && !block.links.isEmpty
+                if cited, let first = block.links.first {
+                    let count = block.links.count
+                    ReadingParagraph(text: plain, source: first, count: count,
+                                     marker: "push.read.cite." + (block.blockID ?? "legacy"),
+                                     label: language.copy("View \(count) sources", "查看本段 \(count) 篇来源", "查看本段 \(count) 篇來源"),
+                                     onOpen: { activeSources = SourceSelection(links: block.links, paragraph: true) })
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if quote {
+                    HStack(alignment: .top, spacing: 12) {
+                        Rectangle().fill(NuriTheme.accent.opacity(0.46)).frame(width: 3)
+                        Text(plain).font(NuriTheme.font(19, bold: true, serif: true)).lineSpacing(6)
+                            .foregroundColor(NuriTheme.accent)
+                    }.fixedSize(horizontal: false, vertical: true)
+                } else if heading {
+                    let label = text.hasPrefix("**") ? String(text.dropFirst(2).dropLast(2)) : String(text.dropFirst(text.hasPrefix("### ") ? 4 : 3))
+                    Text(label).font(NuriTheme.font(18, bold: true)).fixedSize(horizontal: false, vertical: true)
+                } else { paragraph(text) }
             }
-            // A card-level cover does not make the image evidence for the first tip.
-            if let cover = article.item.image, !article.sections.contains(where: { $0.images.contains(cover) }) {
-                images([cover], caption: article.item.title, stack: true)
+            if let note = block.citationCaption { Text(note).font(NuriTheme.font(13)).foregroundColor(NuriTheme.secondary) }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func readingImages(_ figures: [ForYouArticle.Figure]) -> some View {
+        ForEach(figures) { figure in
+            VStack(alignment: .leading, spacing: 6) {
+                Button { selectedFigure = figure } label: {
+                    ReadingFigureView(figure: figure, fit: false)
+                        .aspectRatio(figure.cover ? 1.75 : 1.5, contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: 18))
+                        .overlay(alignment: .bottomTrailing) {
+                            Image(systemName: "arrow.up.right.and.arrow.down.left").font(.system(size: 13))
+                                .frame(width: 30, height: 30).background(.white.opacity(0.85), in: Circle())
+                                .padding(10).accessibilityHidden(true)
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(StableButtonStyle()).accessibilityLabel(figure.alt)
+                .accessibilityHint(language.copy("Enlarge image", "放大图片", "放大圖片"))
+                .accessibilityIdentifier("push.read.art." + figure.id)
+                if let caption = figure.caption {
+                    Text(caption).font(NuriTheme.font(13)).foregroundColor(NuriTheme.secondary)
+                }
+            }
+        }
+    }
+
+    private func tips(_ article: ForYouArticle) -> some View {
+        let points = article.sections.filter { $0.role == "step" }
+        return VStack(alignment: .leading, spacing: 16) {
+            sourceIntro(article)
+            if let intro = article.sections.first(where: { $0.role == "intro" }) {
+                readingText(intro)
+                readingImages(intro.figures)
             }
             VStack(spacing: 0) {
-                ForEach(Array(article.sections.enumerated()), id: \.offset) { index, point in
+                ForEach(Array(points.enumerated()), id: \.offset) { index, point in
                     HStack(alignment: .top, spacing: 12) {
-                        Text(String(format: "%02d", index + 1)).font(NuriTheme.font(12, bold: true))
-                            .frame(width: 28, height: 28)
-                            .background(NuriTheme.accent.opacity(0.2), in: Circle())
+                        Text(String(format: "%02d", index + 1)).font(NuriTheme.font(14, bold: true))
+                            .foregroundColor(NuriTheme.accent).frame(width: 28, height: 28)
+                            .background(NuriTheme.accent.opacity(0.13), in: Circle())
                         VStack(alignment: .leading, spacing: 8) {
                             if let title = point.title {
-                                Text(title).font(NuriTheme.font(20, bold: true)).fixedSize(horizontal: false, vertical: true)
+                                Text(title).font(NuriTheme.font(18, bold: true)).fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityAddTraits(.isHeader)
                             }
-                            paragraph(point.body)
-                            citation(point.links)
-                            if !point.images.isEmpty { images(point.images, caption: point.title ?? article.item.title, stack: true) }
-                        }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, index == article.sections.count - 1 ? 0 : 24)
+                            readingText(point)
+                            readingImages(point.figures)
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, index == points.count - 1 ? 0 : 21)
                     }.background(alignment: .topLeading) {
-                        if index < article.sections.count - 1 {
+                        if index < points.count - 1 {
                             Rectangle().fill(NuriTheme.accent.opacity(0.2)).frame(width: 1)
                                 .padding(.top, 36).padding(.bottom, 8).padding(.leading, 14)
                         }
                     }
                 }
             }
-            if !article.sections.isEmpty, let summary = article.item.summary,
-               !article.sections.contains(where: { $0.body == summary }) {
-                paragraph(summary)
-            }
+            if let note = article.sections.last, note.role == "caution" { readingText(note) }
         }.modifier(CardSurface())
     }
 
+    // One disclosure owns every paragraph with this section ID. Untitled
+    // paragraphs from older payloads keep their original order and visibility.
+    private func chapters(_ article: ForYouArticle) -> [[ForYouArticle.Section]] {
+        var groups: [[ForYouArticle.Section]] = []
+        for section in article.sections where section.role != "summary" && section.role != "intro" {
+            if let key = section.sectionID, groups.last?.first?.sectionID == key {
+                groups[groups.count - 1].append(section)
+            } else { groups.append([section]) }
+        }
+        return groups
+    }
+
     @ViewBuilder private func longArticle(_ article: ForYouArticle) -> some View {
-        VStack(alignment: .leading, spacing: 20) {
-            let coverFirst = article.sourceAvailable && article.links.isEmpty &&
-                article.sections.first?.title == nil && article.item.image != nil
-            if !coverFirst { sourceIntro(article) }
-            if coverFirst, let image = article.item.image, article.sections.first?.images.contains(image) != true {
-                images([image], caption: article.item.title)
-            }
-            if let first = article.sections.first, first.title == nil {
-                chapterContent(first)
-            }
-            if !coverFirst, let image = article.item.image, article.sections.first?.images.contains(image) != true {
+        let groups = chapters(article)
+        VStack(alignment: .leading, spacing: 16) {
+            sourceIntro(article)
+            if let intro = article.sections.first(where: { $0.role == "intro" }) {
+                readingImages(intro.figures)
+                readingText(intro)
+            } else if let image = article.item.image, !article.sections.contains(where: { $0.images.contains(image) }) {
                 images([image], caption: article.item.title)
             }
             VStack(spacing: 0) {
-                ForEach(Array(article.sections.enumerated()), id: \.offset) { index, section in
-                    if let title = section.title {
+                ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
+                    if let first = group.first, let title = first.title {
                         Divider().overlay(NuriTheme.accent.opacity(0.2))
-                        chapter(section, title: title, index: index)
-                    } else if index > 0 {
-                        chapterContent(section).padding(.bottom, 16)
+                        chapter(group, title: title, index: index)
+                    } else {
+                        chapterContent(group)
                     }
                 }
-                if article.sections.last?.title != nil { Divider() }
-            }
-            if article.sections.contains(where: { $0.title != nil }) {
-                Text(language.copy("Adapt examples to your child’s age and communication skills.",
-                                   "话术与图解为场景示例，请结合孩子的年龄和表达能力调整。",
-                                   "話術與圖解為情境示例，請結合孩子的年齡和表達能力調整。"))
-                    .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
             }
         }.modifier(CardSurface())
-        if let summary = article.item.summary, !article.sections.contains(where: { $0.body == summary }) {
-            VStack(alignment: .leading, spacing: 16) {
-                Text(language.copy("Summary", "文章小结", "文章小結")).font(NuriTheme.font(24, bold: true, serif: true))
-                let lines = summary.components(separatedBy: "\n\n")
-                ForEach(Array(lines.enumerated()), id: \.offset) { i, line in
-                    HStack(spacing: 8) {
-                        paragraph(line)
-                        if i == lines.count - 1 { citation(article.summarySources) }
-                    }
-                }
+        if let summary = article.sections.last, summary.role == "summary" {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(summary.title ?? language.copy("Summary", "文章小结", "文章小結"))
+                    .font(NuriTheme.font(24, bold: true, serif: true)).foregroundColor(NuriTheme.title)
+                    .accessibilityAddTraits(.isHeader)
+                readingText(summary)
+                readingImages(summary.figures)
             }.modifier(CardSurface())
         }
     }
 
-    private func chapter(_ section: ForYouArticle.Section, title: String, index: Int) -> some View {
+    private func chapter(_ group: [ForYouArticle.Section], title: String, index: Int) -> some View {
         let expanded = !collapsed.contains(index)
-        return VStack(alignment: .leading, spacing: 12) {
+        let key = group.first?.sectionID.map { "push.read.chapter." + $0 } ?? "chapter-\(index)"
+        return VStack(alignment: .leading, spacing: 0) {
             Button {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
                     if expanded { collapsed.insert(index) } else { collapsed.remove(index) }
                 }
             } label: {
-                HStack(spacing: 12) {
-                    Text(title).font(NuriTheme.font(20, bold: true)).multilineTextAlignment(.leading)
+                HStack(spacing: 10) {
+                    Text(title).font(NuriTheme.font(18, bold: true)).multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    NuriIcon(name: expanded ? "minus" : "plus").frame(width: 32, height: 32).background(.white.opacity(0.6), in: Circle())
-                }.padding(.vertical, 8).frame(minHeight: 48)
+                    NuriIcon(name: expanded ? "minus" : "plus", size: 16)
+                        .frame(width: 28, height: 28)
+                        .background((expanded ? NuriTheme.accent : NuriTheme.ink).opacity(expanded ? 0.15 : 0.07), in: Circle())
+                }.padding(.vertical, 8).frame(minHeight: 66)
                     .foregroundColor(NuriTheme.ink).contentShape(Rectangle()).transaction { $0.animation = nil }
-            }.buttonStyle(StableButtonStyle()).accessibilityIdentifier("chapter-\(index)")
+            }.buttonStyle(StableButtonStyle()).accessibilityIdentifier(key)
                 .accessibilityValue(expanded ? language.copy("Expanded", "已展开", "已展開") : language.copy("Collapsed", "已收拢", "已收攏"))
-            if expanded {
-                chapterContent(section).padding(.bottom, 16).transition(.identity)
-                    .accessibilityIdentifier("chapter-body-\(index)")
-            }
+            if expanded { chapterContent(group).transition(.identity) }
         }
     }
 
-    private func chapterContent(_ section: ForYouArticle.Section) -> some View {
-        VStack(alignment: .leading, spacing: section.title == nil ? 20 : 16) {
-            ForEach(Array(section.body.components(separatedBy: "\n\n").enumerated()), id: \.offset) { _, text in
-                if text.hasPrefix("> ") || (text.hasPrefix("“") && text.hasSuffix("”")) {
-                    HStack(alignment: .top, spacing: 10) {
-                        RoundedRectangle(cornerRadius: 1).fill(NuriTheme.accent).frame(width: 2)
-                        paragraph(text.hasPrefix("> ") ? String(text.dropFirst(2)) : text).foregroundColor(NuriTheme.accent)
-                    }.fixedSize(horizontal: false, vertical: true)
-                } else if text.hasPrefix("## ") || text.hasPrefix("### ") || (text.hasPrefix("**") && text.hasSuffix("**") && text.count > 4) {
-                    let label = text.hasPrefix("**") ? String(text.dropFirst(2).dropLast(2)) : String(text.dropFirst(text.hasPrefix("### ") ? 4 : 3))
-                    Text(label).font(NuriTheme.font(18, bold: true)).lineSpacing(NuriMetrics.readerBodySpacing)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else { paragraph(text) }
+    private func chapterContent(_ group: [ForYouArticle.Section]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(Array(group.enumerated()), id: \.offset) { _, section in
+                readingText(section)
+                readingImages(section.figures)
             }
-            if !section.images.isEmpty { images(section.images, caption: section.title ?? item.title, chapter: true) }
-            if !section.links.isEmpty {
-                HStack(spacing: 6) {
-                    if let note = section.citationCaption { paragraph(note).foregroundColor(NuriTheme.secondary) }
-                    citation(section.links)
-                }
-            }
-        }.frame(maxWidth: .infinity, alignment: .leading)
+        }.padding(.bottom, 20)
     }
 
     @ScaledMetric(relativeTo: .body) private var episodeColumnWidth: CGFloat = 144
@@ -2009,8 +2036,9 @@ private struct ForYouDetail: View {
         }.buttonStyle(StableButtonStyle())
     }
 
-    private func sourceSheet(_ links: [ForYouArticle.Source]) -> some View {
-        ReaderSourcesSheet(links: links, reference: item.reference, service: service) { activeSources = nil }
+    private func sourceSheet(_ links: [ForYouArticle.Source], paragraph: Bool) -> some View {
+        ReaderSourcesSheet(links: links, reference: item.reference, service: service,
+                           reading: article?.orderedReading == true, paragraph: paragraph) { activeSources = nil }
     }
 
     @MainActor private func reflect(_ history: ForYouHistory) {
@@ -2764,6 +2792,17 @@ private struct ForYouArticle: Sendable {
         var images: [URL] = []
         var blockID: String?
         var citationCaption: String?
+        var sectionID: String?
+        var role: String?
+        var figures: [Figure] = []
+    }
+    struct Figure: Sendable, Identifiable {
+        let id: String
+        let url: URL
+        let alt: String
+        let caption: String?
+        let crop: CGRect?
+        let cover: Bool
     }
     struct Source: Sendable {
         let title: String?
@@ -2771,6 +2810,10 @@ private struct ForYouArticle: Sendable {
         var publisher: String?
         var thumbnail: URL?
         var kind: String?
+        var label: String?
+        var author: String?
+        var target: URL?
+        var notes: [String] = []
     }
 
     var item: ForYouItem
@@ -2784,7 +2827,8 @@ private struct ForYouArticle: Sendable {
     var originalURL: URL?
     var mediaSeconds: Int?
     var readingMinutes: Int?
-    var summarySources: [Source] = []
+    var orderedReading = false
+    var figures: [Figure] { sections.flatMap(\.figures) }
     var imageCaptions: [URL: String] = [:]
     var resourceImages: [URL] = []
     var durationLabel: String? {
@@ -2792,7 +2836,19 @@ private struct ForYouArticle: Sendable {
         return String(format: "%02d:%02d", seconds / 60, seconds % 60)
     }
     var isReading: Bool { item.reference.kind != .localActivity && item.reference.template != "U7" }
+    // Keep playback, clipboard and estimates in the reader's order, even
+    // when the user has collapsed a chapter. Do not de-duplicate spoken prose.
+    var readingProse: String {
+        let pieces = sections.flatMap { [$0.title, $0.body].compactMap { $0 } }
+        return pieces.filter { !$0.isEmpty && $0 != item.title }
+            .joined(separator: "\n\n")
+            .replacingOccurrences(of: #"\[([^\]]+)\]\(https?://[^\s)]+\)"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)https?://[^\s<>，。！？、）]+"#, with: "", options: .regularExpression)
+    }
     var bodyText: String {
+        if orderedReading {
+            return ([item.title] + sections.flatMap { [$0.title, $0.body].compactMap { $0 } }).joined(separator: "\n\n")
+        }
         var seen = Set<String>()
         return ([item.title, item.summary].compactMap { $0 } + sections.flatMap { [$0.title, $0.body].compactMap { $0 } })
             .filter { !$0.isEmpty && seen.insert($0).inserted }
@@ -2800,7 +2856,7 @@ private struct ForYouArticle: Sendable {
     }
     var narrationText: String? {
         guard isReading, item.summary?.isEmpty == false || !sections.isEmpty else { return nil }
-        let text = bodyText
+        let text = orderedReading ? item.title.replacingOccurrences(of: #"(?i)https?://[^\s<>，。！？、）]+"#, with: "", options: .regularExpression) + "\n\n" + readingProse : bodyText
         return text.utf16.count <= 24_000 ? text : String(text.prefix(12_000))
     }
 }
@@ -3171,71 +3227,229 @@ private struct ForYouService: Sendable {
             feedRequestID: ForYouReference.optionalID(card.feed_request_id))
     }
 
+    // Only collapse aliases of the same document. Keep IDs in query
+    // parameters, including the IDs used by video and social-media sites.
+    private func readingKey(_ url: URL) -> String {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url.absoluteString }
+        parts.host = parts.host?.lowercased()
+        parts.fragment = nil
+        if parts.port == 443 { parts.port = nil }
+        if let query = parts.percentEncodedQuery {
+            let retained = query.split(separator: "&").filter { pair in
+                let name = pair.prefix(while: { $0 != "=" }).lowercased()
+                return !name.hasPrefix("utm_") && !["fbclid", "gclid", "msclkid"].contains(name)
+            }
+            parts.percentEncodedQuery = retained.isEmpty ? nil : retained.joined(separator: "&")
+        }
+        return parts.string ?? url.absoluteString
+    }
+
+    private func readingTarget(_ url: URL, anchor: String) -> URL? {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        if anchor.hasPrefix("#") {
+            parts.fragment = String(anchor.dropFirst())
+        } else if let value = anchor.addingPercentEncoding(withAllowedCharacters: .alphanumerics) {
+            parts.percentEncodedFragment = ":~:text=" + value
+        }
+        return dailyPostURL(parts.string)
+    }
+
+    private func bindReading(_ card: ForYouWireCard, to result: inout ForYouArticle, daily: Bool) -> Bool {
+        typealias Source = ForYouArticle.Source
+        typealias Section = ForYouArticle.Section
+        typealias Block = ForYouWireCard.Block
+        let structured = card.structuredReading
+        let blocks = card.blocks ?? []
+        let sources = card.source_index ?? card.sources ?? []
+        let prior = Dictionary(result.links.map { (readingKey($0.url), $0) }, uniquingKeysWith: { a, _ in a })
+        var index = [String: Source]()
+        var versions = [String: String]()
+        var ambiguous = Set<String>()
+        for row in sources {
+            guard let id = clean(row.sourceId ?? row.source_id) else { continue }
+            guard index[id] == nil else { ambiguous.insert(id); continue }
+            guard row.display_allowed != false, row.displayAllowed != false,
+                  !["retracted", "withdrawn", "removed", "expired", "unavailable", "permission_denied", "pending"].contains(row.status ?? ""),
+                  let url = dailyPostURL(row.canonicalUrl ?? row.canonical_url ?? row.url) else { continue }
+            let old = prior[readingKey(url)]
+            let preview = safeURL(row.thumbnail_url) ?? safeURL(row.image_url) ?? old?.thumbnail
+            index[id] = Source(title: clean(row.title) ?? old?.title ?? clean(row.label), url: url,
+                               publisher: clean(row.publisher) ?? old?.publisher, thumbnail: preview,
+                               kind: row.kind, label: clean(row.label), author: clean(row.author))
+            versions[id] = clean(row.sourceVersion ?? row.source_version)
+        }
+        for id in ambiguous { index[id] = nil }
+        let citations = Dictionary(grouping: card.citations ?? [], by: { $0.key ?? "" })
+        let assets = Dictionary(grouping: card.assets ?? [], by: { $0.key ?? "" })
+        let identified = Dictionary(grouping: blocks, by: { $0.key ?? "" })
+
+        // Modern blocks are the actual article. Legacy blocks are annotations
+        // only: never replace a permission-filtered story with its index.
+        var pieces = result.sections
+        if structured {
+            guard !blocks.isEmpty, !identified.keys.contains(""), identified.count == blocks.count else { return false }
+            pieces = []
+            var chapter: String?
+            var chapters = Set<String>()
+            var hasBody = false
+            for (i, block) in blocks.enumerated() {
+                guard let body = clean(block.text, limit: 24_000), let role = block.kind else { return false }
+                var heading = clean(block.heading ?? block.title, limit: 360)
+                var sectionID: String?
+                switch role {
+                case "intro" where i == 0: break
+                case "step" where daily:
+                    guard heading != nil else { return false }
+                    hasBody = true
+                case "section" where !daily:
+                    sectionID = clean(block.sectionId ?? block.section_id) ?? block.key
+                    guard let key = sectionID else { return false }
+                    if chapter != key {
+                        guard chapters.insert(key).inserted, heading != nil else { return false }
+                        chapter = key
+                    } else { heading = nil }
+                    hasBody = true
+                case "summary" where !daily && i == blocks.count - 1: break
+                default: return false
+                }
+                pieces.append(Section(title: heading, body: body, blockID: block.key, sectionID: sectionID, role: role))
+            }
+            guard hasBody, daily || pieces.last?.role == "summary" else { return false }
+            result.item.summary = pieces.first(where: { $0.role == "intro" })?.body ?? pieces.last(where: { $0.role == "summary" })?.body
+        } else {
+            for i in pieces.indices where pieces[i].role == nil {
+                pieces[i].role = daily ? "step" : (pieces[i].title == nil ? "paragraph" : "section")
+            }
+            if let summary = result.item.summary, !pieces.contains(where: { $0.body == summary }) {
+                let extra = Section(title: nil, body: summary, role: daily ? "intro" : "summary")
+                if daily { pieces.insert(extra, at: 0) } else { pieces.append(extra) }
+            }
+        }
+
+        var whole: [Source] = []
+        var used = Set<String>()
+        var requiredImages = Set<String>()
+        for i in pieces.indices {
+            let row = pieces[i]
+            let matches: [Block]
+            if let key = row.blockID {
+                matches = identified[key] ?? []
+            } else {
+                matches = blocks.filter {
+                    ($0.kind == row.role || ($0.kind == "guide" && !daily) ||
+                        (daily && row.role == "step" && $0.kind == "takeaway")) &&
+                        clean($0.text, limit: 24_000) == row.body
+                }
+            }
+            guard matches.count == 1, let block = matches.first, clean(block.text, limit: 24_000) == row.body else {
+                if structured { return false }
+                continue
+            }
+            pieces[i].blockID = block.key
+            if !structured && pieces[i].title == nil { pieces[i].title = clean(block.heading ?? block.title, limit: 360) }
+            let direct = block.source_ids ?? block.sourceIds ?? []
+            var linked = Set<String>()
+            var sectionLinks = [Source]()
+            var position = [String: Int]()
+            func add(_ id: String, anchor: String? = nil, note: String? = nil) {
+                guard let source = index[id] else { return }
+                linked.insert(id)
+                let key = readingKey(source.url)
+                if used.insert(key).inserted { whole.append(source) }
+                let slot = position[key] ?? sectionLinks.count
+                if slot == sectionLinks.count {
+                    position[key] = slot
+                    sectionLinks.append(source)
+                }
+                if let anchor, sectionLinks[slot].target == nil {
+                    sectionLinks[slot].target = readingTarget(source.url, anchor: anchor)
+                }
+                if let note, !sectionLinks[slot].notes.contains(note) { sectionLinks[slot].notes.append(note) }
+            }
+            for key in block.citationIds ?? block.citation_ids ?? [] {
+                guard !key.isEmpty, let candidates = citations[key], candidates.count == 1, let c = candidates.first,
+                      let id = c.sourceId ?? c.source_id, index[id] != nil,
+                      (c.blockId ?? c.block_id ?? block.key) == block.key,
+                      (c.reviewStatus ?? c.review_status ?? "approved") == "approved",
+                      let version = versions[id], version == (c.sourceVersion ?? c.source_version),
+                      let anchor = clean(c.anchor, limit: 800) else {
+                    if structured { return false }
+                    continue
+                }
+                add(id, anchor: anchor, note: clean(c.note))
+            }
+            // Old Alpha source_ids describe a source-level link, not a
+            // verified anchor. Do not promote them to editorial citations.
+            if !structured { for id in direct { add(id) } }
+            if structured && sectionLinks.isEmpty { return false }
+            pieces[i].links = sectionLinks
+            let required = block.visualRequired ?? block.visual_required ?? false
+            var ids = Set<String>()
+            for key in block.assetIds ?? block.asset_ids ?? [] {
+                guard !key.isEmpty, ids.insert(key).inserted, let candidates = assets[key], candidates.count == 1,
+                      let asset = candidates.first,
+                      let figure = readingFigure(asset, id: key, role: row.role, linked: linked, structured: structured) else {
+                    if required { return false }
+                    continue
+                }
+                if required && !requiredImages.insert(figure.url.absoluteString + String(describing: figure.crop)).inserted { return false }
+                pieces[i].figures.append(figure)
+                pieces[i].images.append(figure.url)
+                result.imageCaptions[figure.url] = figure.alt
+            }
+            if required && pieces[i].figures.isEmpty { return false }
+        }
+        if structured && card.subtype == "visual_steps" && !pieces.contains(where: { $0.role == "step" && !$0.figures.isEmpty }) {
+            return false
+        }
+        if !structured {
+            // For legacy cards the server publishes an article bibliography,
+            // even when only a subset of paragraphs has explicit mappings.
+            // Never attach this bibliography to an unbound paragraph.
+            used.removeAll()
+            let legacy = card.source_index == nil ? result.links : sources.compactMap { index[$0.source_id ?? ""] }
+            whole = legacy.filter { used.insert(readingKey($0.url)).inserted }
+        }
+        result.links = whole
+        result.sections = pieces
+        result.orderedReading = true
+        if structured {
+            result.item.image = pieces.flatMap(\.figures).first(where: { $0.cover && $0.crop == nil })?.url
+        }
+        return true
+    }
+
+    private func readingFigure(_ asset: ForYouWireCard.Asset, id: String, role: String?,
+                               linked: Set<String>, structured: Bool) -> ForYouArticle.Figure? {
+        let cover = asset.role == "cover"
+        let source = asset.sourceId ?? asset.source_id
+        guard asset.is_mock != true, asset.isMock != true, let url = safeURL(asset.url),
+              let alt = clean(asset.alt, limit: 360), let type = asset.role,
+              (asset.status ?? (structured ? "" : "available")) == "available",
+              (asset.reviewStatus ?? asset.review_status ?? (structured ? "" : "approved")) == "approved",
+              (asset.displayAllowed ?? asset.display_allowed ?? !structured),
+              (source.map { linked.contains($0) } ?? (structured && type != "source_image")) else { return nil }
+        switch type {
+        case "cover": guard role == "intro" else { return nil }
+        case "step", "step_image": guard role == "step" else { return nil }
+        case "illustration", "source_image", "diagram", "nuri_diagram": break
+        default: return nil
+        }
+        var crop: CGRect?
+        if let r = asset.xywh {
+            guard r.count == 4, r.allSatisfy({ (0...65_536).contains($0) }), r[2] > 0, r[3] > 0 else { return nil }
+            crop = CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
+        }
+        let caption = [clean(asset.caption, limit: 360), clean(asset.origin, limit: 140)].compactMap { $0 }.joined(separator: " · ")
+        return .init(id: id, url: url, alt: alt, caption: caption.isEmpty ? nil : caption, crop: crop, cover: cover)
+    }
+
     fileprivate func article(_ card: ForYouWireCard, kind: ForYouKind, context: ForYouReference? = nil) -> ForYouArticle? {
         guard var result = decodeArticle(card, kind: kind, context: context) else { return nil }
         // Legacy APIs omit this field. Only an explicit status gates actions.
         if let status = card.source_status { result.sourceAvailable = status == "available" }
         if kind == .dailyPost || (kind == .personalized && (result.item.reference.template ?? "U2") == "U2") {
-            var indexed = [String: ForYouArticle.Source]()
-            let earlier = Dictionary(result.links.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
-            if card.source_index != nil { result.links = [] }
-            var seen = Set(result.links.map(\.url))
-            for source in card.source_index ?? [] {
-                guard let id = source.source_id, let url = dailyPostURL(source.url) else { continue }
-                let prior = earlier[url]
-                let preview = safeURL(source.thumbnail_url) ?? safeURL(source.image_url) ?? prior?.thumbnail
-                let link = ForYouArticle.Source(title: clean(source.title) ?? clean(source.label) ?? prior?.title, url: url,
-                                                publisher: clean(source.publisher) ?? prior?.publisher, thumbnail: preview, kind: source.kind)
-                indexed[id] = link
-                if seen.insert(url).inserted { result.links.append(link) }
-            }
-            let assets = Dictionary((card.assets ?? []).map { ($0.asset_id, $0) }, uniquingKeysWith: { first, _ in first })
-            var captions: [URL: String] = [:]
-            // A block can bind sources directly or through reviewed citation IDs.
-            // Never substitute whole-article sources when no binding exists.
-            func sourceIDs(for block: ForYouWireCard.Block) -> [String] {
-                let citations = (card.citations ?? []).filter {
-                    block.citation_ids?.contains($0.citation_id) == true &&
-                        ($0.block_id == nil || $0.block_id == block.block_id)
-                }
-                return (block.source_ids ?? []) + citations.map(\.source_id)
-            }
-            func boundLinks(_ ids: [String]) -> [ForYouArticle.Source] {
-                var unique = Set<URL>()
-                return ids.compactMap { indexed[$0] }.filter { unique.insert($0.url).inserted }
-            }
-            if kind == .personalized, let summary = result.item.summary {
-                let matches = (card.blocks ?? []).filter {
-                    $0.kind == "summary" && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == summary
-                }
-                if matches.count == 1, let block = matches.first {
-                    result.summarySources = boundLinks(sourceIDs(for: block))
-                }
-            }
-            // Only attach links to a matching, explicitly bound server block.
-            for i in result.sections.indices {
-                let section = result.sections[i]
-                let matches = (card.blocks ?? []).filter { block in
-                    guard clean(block.text, limit: 24000) == section.body else { return false }
-                    if let blockID = section.blockID { return block.block_id == blockID }
-                    // Legacy resource guides have no inline id. Accept only an
-                    // unambiguous guide in the same signed-in detail response.
-                    return block.kind == "guide" && kind == .personalized
-                }
-                guard matches.count == 1, let block = matches.first else { continue }
-                let ids = sourceIDs(for: block)
-                if section.title == nil { result.sections[i].title = clean(block.title, limit: 360) }
-                result.sections[i].links = boundLinks(ids)
-                let linkedImages = (block.asset_ids ?? []).compactMap { assets[$0] }
-                var seenImages = Set<URL>()
-                result.sections[i].images = linkedImages.compactMap { asset in
-                    guard ids.contains(asset.source_id), indexed[asset.source_id] != nil,
-                          let url = safeURL(asset.url), seenImages.insert(url).inserted else { return nil }
-                    if let caption = clean(asset.alt, limit: 360) { captions[url] = caption }
-                    return url
-                }
-            }
-            result.imageCaptions = captions
+            guard bindReading(card, to: &result, daily: kind == .dailyPost) else { return nil }
         }
         // Resource galleries use the verified event/recall's own photos only.
         // Never treat a registration page or an unrelated source as its album.
@@ -3275,6 +3489,12 @@ private struct ForYouService: Sendable {
         }
         result.mediaSeconds = card.original_media?.duration_seconds?.value ?? card.duration_seconds?.value
         result.readingMinutes = card.reading_minutes?.value.flatMap { (1...600).contains($0) ? $0 : nil }
+        if result.orderedReading && (card.structuredReading || result.readingMinutes == nil) {
+            let english = (card.preferred_locale ?? card.locale ?? language.code).hasPrefix("en")
+            let text = result.readingProse
+            let units = english ? text.split(whereSeparator: { $0.isWhitespace }).count : text.count
+            result.readingMinutes = max(1, Int((Double(units) / (english ? 220 : 320)).rounded()))
+        }
 #if !NURI_PUBLIC
         result.item.shelfMinutes = result.readingMinutes
         if result.item.shelfMinutes == nil, result.item.shelfAudio, !result.bodyText.isEmpty {
@@ -3297,7 +3517,7 @@ private struct ForYouService: Sendable {
         }
         result.item.hasNarration = result.narrationText != nil
         if result.sourceAvailable {
-            if result.item.image == nil {
+            if result.item.image == nil && !card.structuredReading {
                 if result.item.reference.template == "U3", let original = result.originalURL {
                     result.item.image = result.links.first { $0.url == original }?.thumbnail
                 } else {
@@ -3314,10 +3534,10 @@ private struct ForYouService: Sendable {
             result.item.image = nil
             result.item.previewPage = nil
             result.links = []
-            result.summarySources = []
             for index in result.sections.indices {
                 result.sections[index].links = []
                 result.sections[index].images = []
+                result.sections[index].figures = []
             }
         }
         return result
@@ -3325,7 +3545,8 @@ private struct ForYouService: Sendable {
 
     private func decodeArticle(_ card: ForYouWireCard, kind: ForYouKind, context: ForYouReference?) -> ForYouArticle? {
         guard let id = ForYouReference.optionalID(card.id),
-              card.isMock != true, card.is_mock != true, card.withdrawn != true,
+              card.isMock != true, card.is_mock != true, card.withdrawn != true, card.retracted != true,
+              !["draft", "needs_sources", "needs_review", "needs_assets", "ready_for_review", "rejected", "pending"].contains(card.status?.lowercased() ?? ""),
               !["expired", "withdrawn", "unavailable", "removed", "retracted", "blocked"].contains(card.status ?? ""),
               !["expired", "withdrawn", "unavailable"].contains(card.resource_status ?? "") else { return nil }
         var ref = context ?? reference(card, kind: kind, id: id)
@@ -3333,6 +3554,19 @@ private struct ForYouService: Sendable {
         if kind == .personalized, card.original_media?.kind == "podcast", card.recall == nil, ref.template != "U7" { ref.template = "U3" }
         let image = safeURL(card.image_url) ?? safeURL(card.thumbnail_url)
         let source = clean(card.source_label) ?? clean(card.publisher)
+        if card.structuredReading {
+            let daily = kind == .dailyPost
+            let template = card.template ?? card.push_template
+            guard daily || kind == .personalized, template == (daily ? "U1" : "U2"),
+                  (daily ? ["visual_steps", "quick_tip"] : ["experience", "synthesis"]).contains(card.subtype ?? ""),
+                  daily || (ref.template == "U2" && card.recall == nil &&
+                            (card.recommendation_id == nil || card.recommendation_id == ref.recommendationID)),
+                  !["urgent_suppressed", "consent_required", "unavailable"].contains(card.resource_status ?? ""),
+                  !["urgent_suppressed", "consent_required", "unavailable"].contains(card.research_status ?? ""),
+                  card.source_status == nil || card.source_status == "available",
+                  let title = clean(card.title, limit: 360) ?? clean(card.headline, limit: 360) else { return nil }
+            return ForYouArticle(item: ForYouItem(reference: ref, title: title, summary: nil, image: nil, source: source))
+        }
         switch kind {
         case .dailyPost:
             guard let title = clean(card.headline, limit: 360),
@@ -3344,7 +3578,10 @@ private struct ForYouService: Sendable {
                 if let ids = card.takeaway_block_ids, ids.indices.contains(i) { piece?.blockID = ids[i] }
                 return piece
             }
-            if let caution = section(card.caution), !takeaways.isEmpty { takeaways.append(caution) }
+            if var caution = section(card.caution), !takeaways.isEmpty {
+                caution.role = "caution"
+                takeaways.append(caution)
+            }
             let fullSections = sections(card.long_form?.sections ?? card.sections)
             guard !links.isEmpty, summary != nil || !takeaways.isEmpty || !fullSections.isEmpty else { return nil }
             let cover: URL?
@@ -3467,7 +3704,7 @@ private struct ForYouService: Sendable {
             }
             details += (card.resources ?? []).prefix(16).compactMap { resource in
                 guard safeURL(resource.url) != nil else { return nil }
-                return section(resource.chinese_guide, title: resource.title)
+                return section(clean(resource.chinese_guide) ?? resource.description, title: resource.title)
             }
         }
         guard !links.isEmpty || !details.isEmpty else { return nil }
@@ -3634,7 +3871,9 @@ private struct ForYouWireSection: Decodable, Sendable {
 
 private struct ForYouWireSource: Decodable, Sendable {
     let kind: String?
-    let source_id: String?
+    let sourceId, source_id, canonicalUrl, canonical_url, sourceVersion, source_version: String?
+    let author, description, status: String?
+    let displayAllowed, display_allowed: Bool?
     let publisher: String?
     let thumbnail_url: String?
     let image_url: String?
@@ -3726,21 +3965,37 @@ private struct ForYouWireCard: Decodable, Sendable {
     let topic_title: String?
     let is_editor_pick: Bool?
     let prepared_content_set_id: String?
+    // Editorial cards use camelCase. Adapt at the wire boundary so the
+    // deployed source_index / snake_case format keeps its original meaning.
+    let subtype: String?
+    var structuredReading: Bool {
+        // Older enrichment can preserve a producer subtype while rebuilding
+        // the blocks. Recognize an explicit legacy layout, never a broken
+        // editorial article with lost evidence or missing mandatory pictures.
+        if let blocks, !blocks.isEmpty, source_index != nil,
+           blocks.allSatisfy({ $0.block_id != nil && $0.blockId == nil && $0.visualRequired == nil &&
+                               $0.visual_required == nil && $0.section_id == nil && $0.sectionId == nil &&
+                               $0.heading == nil && $0.kind != "step" }) {
+            if subtype == "quick_tip" && blocks.contains(where: { $0.kind == "takeaway" }) && takeaway_block_ids != nil { return false }
+            if ["experience", "synthesis"].contains(subtype ?? ""),
+               blocks.first?.kind == "summary", sections?.isEmpty == false { return false }
+        }
+        if ["visual_steps", "quick_tip", "experience", "synthesis"].contains(subtype ?? "") { return true }
+        return blocks?.contains { $0.blockId != nil || $0.section_id != nil || $0.visual_required != nil || $0.kind == "step" } == true &&
+            ["U1", "U2"].contains(template ?? push_template ?? "")
+    }
     struct Block: Decodable, Sendable {
-        let block_id: String
-        let title: String?
-        let kind: String?
+        let block_id, blockId, section_id, sectionId: String?
+        let title, heading, kind: String?
         let text: String
-        let source_ids: [String]?
-        let citation_ids: [String]?
-        let asset_ids: [String]?
+        let source_ids, sourceIds, citation_ids, citationIds, asset_ids, assetIds: [String]?
+        let visualRequired, visual_required: Bool?
+        var key: String? { blockId ?? block_id }
     }
     struct Citation: Decodable, Sendable {
-        let citation_id: String
-        let block_id: String?
-        let source_id: String
-        let url: String?
-        let title: String?
+        let citation_id, citationId, block_id, blockId, source_id, sourceId: String?
+        let source_version, sourceVersion, anchor, note, review_status, reviewStatus: String?
+        var key: String? { citationId ?? citation_id }
     }
     let primary_source_id: String?
     let source_index: [ForYouWireSource]?
@@ -3779,7 +4034,11 @@ private struct ForYouWireCard: Decodable, Sendable {
     let original_media: OriginalMedia?
     let duration_seconds: PushTimeHint?
     struct Asset: Decodable, Sendable {
-        let asset_id, url, source_id, alt: String
+        let asset_id, assetId, url, source_id, sourceId, alt, role, caption, origin: String?
+        let status, review_status, reviewStatus: String?
+        let display_allowed, displayAllowed, is_mock, isMock: Bool?
+        let xywh: [Int]?
+        var key: String? { assetId ?? asset_id }
     }
     let assets: [Asset]?
     let source_status: String?
@@ -5473,27 +5732,345 @@ private func readerSheetTitle(_ language: ForYouLanguage, _ title: String, close
     }
 }
 
+// Reserve one indivisible end-of-paragraph glyph. The real button stays above
+// the reserved space, separate from the selectable text and its VoiceOver node.
+private struct ReadingParagraph: View {
+    let text: String
+    let source: ForYouArticle.Source
+    let count: Int
+    let marker: String
+    let label: String
+    let onOpen: () -> Void
+
+    @Environment(\.sizeCategory) private var sizeCategory
+    @State private var preview: UIImage?
+    @State private var previewURL: URL?
+
+    private var initial: String {
+        let host = source.url.host ?? ""
+        let bare = host.lowercased().hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        for name in [source.publisher, bare, source.title].compactMap({ $0 }) {
+            if let letter = name.first(where: { $0.isLetter || $0.isNumber }) {
+                return String(String(letter).uppercased().prefix(1))
+            }
+        }
+        return "↗"
+    }
+
+    var body: some View {
+        let _ = sizeCategory
+        let font = NuriTheme.platformFont(16)
+        let thumbnail = source.thumbnail
+        let icon = thumbnail == previewURL ? preview : nil
+        Group {
+            if count < 1 {
+                Text(text).font(Font(font)).lineSpacing(NuriMetrics.readerBodySpacing).textSelection(.enabled)
+            } else if #available(iOS 16.0, *) {
+                InlineText(text: text, font: font, image: icon, initial: initial, count: count,
+                           marker: marker, label: label, onOpen: onOpen)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(text).font(Font(font)).lineSpacing(NuriMetrics.readerBodySpacing)
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    Button(action: onOpen) {
+                        HStack(spacing: 6) {
+                            Group {
+                                if let icon { Image(uiImage: icon).resizable().scaledToFill() }
+                                else { Text(initial).font(.system(size: 12, weight: .semibold, design: .serif)) }
+                            }.frame(width: 19, height: 19)
+                                .background(Color(red: 218/255, green: 207/255, blue: 232/255)).clipShape(Circle())
+                            Text("+\(count)").font(.system(size: 12))
+                        }
+                        .foregroundColor(Color(red: 115/255, green: 88/255, blue: 116/255))
+                        .padding(.leading, 5).padding(.trailing, 9).frame(height: 25)
+                        .background(Color(red: 1, green: 250/255, blue: 242/255), in: Capsule())
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityIdentifier(marker).accessibilityLabel(label)
+                }
+            }
+        }
+        .task(id: count > 0 ? thumbnail : nil) {
+            guard count > 0, let thumbnail else { previewURL = nil; preview = nil; return }
+            let result = await PushMediaLoader.shared.image(primary: thumbnail, page: nil, purpose: .citation)
+            guard !Task.isCancelled else { return }
+            preview = result
+            previewURL = thumbnail
+        }
+    }
+
+    @available(iOS 16.0, *)
+    private struct InlineText: UIViewRepresentable {
+        let text: String
+        let font: UIFont
+        let image: UIImage?
+        let initial: String
+        let count: Int
+        let marker: String
+        let label: String
+        let onOpen: () -> Void
+
+        func makeUIView(context: Context) -> ParagraphView { ParagraphView(frame: .zero) }
+
+        func updateUIView(_ view: ParagraphView, context: Context) {
+            view.onOpen = onOpen
+            view.button.accessibilityIdentifier = marker
+            view.button.accessibilityLabel = label
+            view.badge.text = initial
+            view.photo.image = image
+            view.badge.isHidden = image != nil
+            view.setText(text, font: font, count: count)
+        }
+
+        func sizeThatFits(_ proposal: ProposedViewSize, uiView: ParagraphView, context: Context) -> CGSize? {
+            guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
+            return uiView.measure(width)
+        }
+    }
+
+    private final class ParagraphView: UIView {
+        let button = UIButton(type: .custom)
+        let badge = UILabel()
+        let photo = UIImageView()
+        var onOpen: (() -> Void)?
+        private let capsule = UIView()
+        private let number = UILabel()
+        private let bodyView: UITextView
+        private let storage: NSTextStorage
+        private let manager: NSLayoutManager
+        private let container: NSTextContainer
+        private var previousFont: UIFont?
+        private var pillWidth: CGFloat = 0
+        private var attachmentTop: CGFloat = 0
+
+        override init(frame: CGRect) {
+            // An explicit TextKit 1 stack shares the very same glyph positions
+            // for sizing, wrapping, selection and button placement.
+            let storage = NSTextStorage()
+            let manager = NSLayoutManager()
+            let container = NSTextContainer(size: .zero)
+            storage.addLayoutManager(manager)
+            manager.addTextContainer(container)
+            self.storage = storage
+            self.manager = manager
+            self.container = container
+            bodyView = UITextView(frame: .zero, textContainer: container)
+            super.init(frame: frame)
+            container.widthTracksTextView = false
+            container.heightTracksTextView = false
+            container.lineFragmentPadding = 0
+            bodyView.textContainerInset = .zero
+            bodyView.contentInsetAdjustmentBehavior = .never
+            bodyView.backgroundColor = .clear
+            bodyView.isScrollEnabled = false
+            bodyView.isEditable = false
+            bodyView.isSelectable = true
+            bodyView.isAccessibilityElement = true
+            bodyView.accessibilityTraits = .staticText
+            addSubview(bodyView)
+            button.addTarget(self, action: #selector(openSources), for: .touchUpInside)
+            button.isAccessibilityElement = true
+            addSubview(button)
+            accessibilityElements = [bodyView, button]
+
+            capsule.backgroundColor = UIColor(red: 1, green: 250/255, blue: 242/255, alpha: 1)
+            capsule.layer.cornerRadius = 12.5
+            capsule.layer.borderWidth = 1
+            capsule.layer.borderColor = UIColor(red: 144/255, green: 96/255, blue: 116/255, alpha: 0.05).cgColor
+            capsule.isUserInteractionEnabled = false
+            button.addSubview(capsule)
+            badge.font = UIFont(name: "Georgia-Bold", size: 12) ?? .boldSystemFont(ofSize: 12)
+            badge.textAlignment = .center
+            badge.textColor = UIColor(red: 102/255, green: 71/255, blue: 123/255, alpha: 1)
+            badge.backgroundColor = UIColor(red: 218/255, green: 207/255, blue: 232/255, alpha: 1)
+            photo.contentMode = .scaleAspectFill
+            for view in [badge as UIView, photo] {
+                view.frame = CGRect(x: 5, y: 3, width: 19, height: 19)
+                view.clipsToBounds = true
+                view.layer.cornerRadius = 9.5
+                capsule.addSubview(view)
+            }
+            number.font = .systemFont(ofSize: 12)
+            number.textColor = UIColor(red: 115/255, green: 88/255, blue: 116/255, alpha: 1)
+            capsule.addSubview(number)
+        }
+
+        required init?(coder: NSCoder) { return nil }
+
+        @objc private func openSources() { onOpen?() }
+
+        func setText(_ text: String, font: UIFont, count: Int) {
+            let value = "+\(count)"
+            guard bodyView.accessibilityLabel != text || previousFont != font || number.text != value else { return }
+            previousFont = font
+            number.text = value
+            let width = ceil(number.intrinsicContentSize.width)
+            number.frame = CGRect(x: 30, y: 0, width: width, height: 25)
+            pillWidth = 30 + width + 9
+            let gap = NSTextAttachment()
+            gap.image = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1)).image { _ in }
+            gap.bounds = CGRect(x: 0, y: font.descender + (font.lineHeight - 25) / 2,
+                                width: 6 + pillWidth, height: 25)
+            attachmentTop = gap.bounds.maxY
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineSpacing = NuriMetrics.readerBodySpacing
+            paragraph.lineBreakMode = .byWordWrapping
+            let result = NSMutableAttributedString(string: text + "\u{200B}")
+            result.append(NSAttributedString(attachment: gap))
+            result.addAttributes([.font: font, .foregroundColor: UIColor(NuriTheme.ink), .paragraphStyle: paragraph],
+                                 range: NSRange(location: 0, length: result.length))
+            storage.setAttributedString(result)
+            bodyView.accessibilityLabel = text
+            invalidateIntrinsicContentSize()
+            setNeedsLayout()
+        }
+
+        func measure(_ width: CGFloat) -> CGSize {
+            if container.size.width != width {
+                container.size = CGSize(width: width, height: .greatestFiniteMagnitude)
+            }
+            manager.ensureLayout(for: container)
+            return CGSize(width: width, height: ceil(manager.usedRect(for: container).maxY))
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            bodyView.frame = bounds
+            guard bounds.width > 0, storage.length > 0 else { return }
+            _ = measure(bounds.width)
+            let glyph = manager.glyphIndexForCharacter(at: storage.length - 1)
+            guard glyph < manager.numberOfGlyphs else { return }
+            let line = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            let point = manager.location(forGlyphAt: glyph)
+            let x = line.minX + point.x + 6
+            let y = line.minY + point.y - attachmentTop
+            button.frame = CGRect(x: x, y: y - 9.5, width: pillWidth, height: 44)
+            capsule.frame = CGRect(x: 0, y: 9.5, width: pillWidth, height: 25)
+        }
+    }
+}
+
+private struct ReadingFigureView: View {
+    let figure: ForYouArticle.Figure
+    let fit: Bool
+    @State private var image: UIImage?
+    @State private var failed = false
+
+    var body: some View {
+        GeometryReader { size in
+            ZStack {
+                Color.white.opacity(0.45)
+                if let image {
+                    Image(uiImage: image).resizable().aspectRatio(contentMode: fit ? .fit : .fill)
+                } else if failed {
+                    Label(figure.alt, systemImage: "photo")
+                        .font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary).padding(12)
+                } else { ProgressView().tint(NuriTheme.accent) }
+            }.frame(width: size.size.width, height: size.size.height).clipped()
+        }
+        .task(id: figure.id) {
+            image = nil
+            failed = false
+            let loaded = await PushMediaLoader.shared.image(primary: figure.url, page: nil, purpose: figure.crop == nil ? .cover : .sprite)
+            guard !Task.isCancelled else { return }
+            if let rect = figure.crop {
+                if let loaded, let cg = loaded.cgImage {
+                    let pixels = rect.applying(CGAffineTransform(scaleX: loaded.scale, y: loaded.scale))
+                    let bounds = CGRect(x: 0, y: 0, width: cg.width, height: cg.height)
+                    if bounds.insetBy(dx: -0.5, dy: -0.5).contains(pixels),
+                       let crop = cg.cropping(to: pixels.intersection(bounds)) { image = UIImage(cgImage: crop) }
+                }
+            } else { image = loaded }
+            failed = image == nil
+        }
+    }
+}
+
+private struct ReadingGallery: View {
+    let article: ForYouArticle
+    let language: ForYouLanguage
+    let close: () -> Void
+    @State private var index: Int
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(_ article: ForYouArticle, selected: ForYouArticle.Figure, language: ForYouLanguage, close: @escaping () -> Void) {
+        self.article = article
+        self.language = language
+        self.close = close
+        _index = State(initialValue: article.figures.firstIndex { $0.id == selected.id } ?? 0)
+    }
+
+    var body: some View {
+        let figures = article.figures
+        if figures.indices.contains(index) {
+            let figure = figures[index]
+            let chapter = article.sections.first(where: { $0.figures.contains(where: { $0.id == figure.id }) })
+            VStack(spacing: 12) {
+                readerSheetTitle(language, chapter?.title ?? article.item.title, close: close)
+                ScrollView(showsIndicators: false) {
+                    TabView(selection: $index) {
+                        ForEach(figures.indices, id: \.self) { i in
+                            ReadingFigureView(figure: figures[i], fit: true)
+                                .clipShape(RoundedRectangle(cornerRadius: 18)).tag(i)
+                                .accessibilityLabel(figures[i].alt)
+                        }
+                    }.tabViewStyle(.page(indexDisplayMode: .never))
+                        .aspectRatio(1.5, contentMode: .fit).accessibilityIdentifier("gallery")
+                    Text([figure.alt, figure.caption].compactMap { $0 }.joined(separator: "\n"))
+                        .font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary)
+                        .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if figures.count > 1 {
+                    HStack {
+                        Button(language.copy("Previous", "上一张", "上一張")) { move(-1, count: figures.count) }
+                        Spacer()
+                        Text("\(index + 1) / \(figures.count)").monospacedDigit().accessibilityIdentifier("imageCounter")
+                        Spacer()
+                        Button(language.copy("Next", "下一张", "下一張")) { move(1, count: figures.count) }
+                    }.font(NuriTheme.font(15)).frame(minHeight: 44).foregroundColor(NuriTheme.accent)
+                }
+            }
+            .padding(.horizontal, 22).padding(.top, 18)
+            .background(ForYouColor.sourcePaper.ignoresSafeArea()).foregroundColor(NuriTheme.ink)
+            .accessibilityAction(.escape, close)
+            .modifier(PushSheetSize(height: 480))
+        }
+    }
+
+    private func move(_ step: Int, count: Int) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { index = (index + step + count) % count }
+    }
+}
+
 private struct ReaderSourcesSheet: View {
     let links: [ForYouArticle.Source]
     let reference: ForYouReference
     let service: ForYouService
+    var reading = false
+    var paragraph = false
     let close: () -> Void
     @Environment(\.openURL) private var openURL
     private var language: ForYouLanguage { service.language }
 
     var body: some View {
         VStack(spacing: 8) {
-            readerSheetTitle(language, language.copy("Sources", "参考来源", "參考來源") + " · \(links.count)") {
+            let title = paragraph
+                ? language.copy("Paragraph sources", "本段参考来源", "本段參考來源")
+                : language.copy("All sources", "全部参考来源", "全部參考來源")
+            readerSheetTitle(language, reading ? title : language.copy("Sources", "参考来源", "參考來源") + " · \(links.count)") {
                 close()
             }
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 8) {
-                    ForEach(links, id: \.url) { link in
+                    ForEach(Array(links.enumerated()), id: \.offset) { index, link in
+                        if reading { Divider() }
                         Button {
-                            openURL(link.url)
+                            openURL(paragraph ? (link.target ?? link.url) : link.url)
                             Task { await service.record(reference, event: "external_resource_click") }
                         } label: {
                             HStack(alignment: .top, spacing: 12) {
+                                if reading { readingRecord(link) }
+                                else {
                                 readerSourceThumbnail(link, side: 68)
                                 VStack(alignment: .leading, spacing: 8) {
                                     Text(link.title ?? link.url.host ?? language.copy("View source", "查看原文", "查看原文"))
@@ -5504,13 +6081,15 @@ private struct ReaderSourcesSheet: View {
                                 }
                                 .multilineTextAlignment(.leading)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                Image(systemName: "chevron.right").font(.system(size: 16))
+                                }
+                                Image(systemName: reading ? "arrow.up.right" : "chevron.right").font(.system(size: 16))
                                     .foregroundStyle(ForYouColor.action)
                             }
                             .padding(.vertical, 12)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(StableButtonStyle())
+                        .accessibilityIdentifier("push.read.source." + String(index))
                     }
                 }
             }
@@ -5520,6 +6099,28 @@ private struct ReaderSourcesSheet: View {
         .foregroundStyle(ForYouColor.ink).tint(ForYouColor.action)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("push-source-sheet")
+    }
+
+    private func readingRecord(_ link: ForYouArticle.Source) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                if let thumb = link.thumbnail {
+                    PushArtwork(primary: thumb, page: nil, purpose: .citation).frame(width: 20, height: 20).clipShape(Circle())
+                } else {
+                    Text(String((link.publisher ?? link.url.host ?? "↗").prefix(1)).uppercased())
+                        .font(NuriTheme.font(12, bold: true)).foregroundColor(NuriTheme.accent)
+                        .frame(width: 20, height: 20).background(NuriTheme.accent.opacity(0.15), in: Circle())
+                }
+                Text(link.label ?? link.title ?? link.url.host ?? language.copy("View source", "查看原文", "查看原文"))
+                    .font(NuriTheme.font(16, bold: true))
+            }
+            Text([link.publisher ?? link.url.host, link.author].compactMap { $0 }.joined(separator: " · "))
+                .font(NuriTheme.font(13)).foregroundColor(NuriTheme.secondary)
+            if let title = link.title, link.label != nil && link.label != title { Text(title).font(NuriTheme.font(15)) }
+            if paragraph {
+                ForEach(link.notes, id: \.self) { Text($0).font(NuriTheme.font(13)).foregroundColor(NuriTheme.secondary) }
+            }
+        }.multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -5555,7 +6156,7 @@ import ImageIO
 import UIKit
 import Darwin
 
-enum PushMediaPurpose: String, Sendable { case citation, cover, event }
+enum PushMediaPurpose: String, Sendable { case citation, cover, event, sprite }
 
 /// Display-only previews. Callers supply an approved asset or the exact, available
 /// public source. Never use a private API session, cookies, authentication or an
@@ -5654,6 +6255,12 @@ actor PushMediaLoader {
             kCGImageSourceShouldCacheImmediately: true
         ]
         guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        // xywh is expressed in the original raster. Keep this ratio on the
+        // sprite only, so the same cached bitmap can back several distinct steps.
+        if purpose == .sprite {
+            let ratio = CGFloat(max(cg.width, cg.height)) / CGFloat(max(w, h))
+            return UIImage(cgImage: cg, scale: ratio, orientation: .up)
+        }
         return UIImage(cgImage: cg)
     }
 }

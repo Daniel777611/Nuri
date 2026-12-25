@@ -1,0 +1,19 @@
+private extension AlphaWorkspace {
+    @MainActor
+    func runHomeFixture() async {
+        typealias F = RouteFixture
+        guard !F.touch else { return }
+        for _ in 0..<210 {
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            guard tab == .home, aiAllowed, user.id == F.owner, session.user?.id == user.id, let post else { continue }
+            guard post.id == F.id, post.title == F.name, post.isLearningCard == F.u2,
+                  F.hits(F.detailPath) == 0, F.hits("open", add: true) == 1 else {
+                F.mark(false, "wrong home preview or early detail read")
+                return
+            }
+            openPush(.recommendation(post))
+            return
+        }
+        F.mark(false, "home preview timeout status=\(postStatus)")
+    }
+}

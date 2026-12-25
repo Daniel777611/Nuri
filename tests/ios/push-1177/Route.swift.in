@@ -1,0 +1,15 @@
+private extension ForYouPage {
+    @MainActor
+    func runRouteFixture() async {
+        typealias F = RouteFixture
+        guard !F.touch else { return }
+        for _ in 0..<220 {
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            guard let route = selected else { continue }
+            if route.item.reference.itemID != F.id || filter != .articles || route.listen {
+                F.mark(false, "wrong reader selected on push page")
+            }
+            return
+        }
+    }
+}
