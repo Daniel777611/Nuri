@@ -1443,6 +1443,10 @@ def translate_summary_fields(fields: dict, locale: str) -> dict:
 
 
 async def ensure_locale(user_id: str, row: dict, locale: Optional[str], *, translate: bool = False) -> dict:
+    if "reader_ref" in (row.get("card") or {}):
+        if locale and locale != row["card"].get("locale"):
+            raise PostLocaleUnavailable("No reviewed translation of this edition")
+        return row
     if locale not in locales.SUPPORTED_PREFERRED_LOCALES or locale == ((row.get("card") or {}).get("locale") or "zh-CN"):
         return row
     store = DailyPostStore(runtime.get_supabase())
@@ -1530,6 +1534,12 @@ def public_card(row: dict, *, audience: str, nickname: str, locale: Optional[str
 def _is_unique_violation(exc: Exception) -> bool:
     text = str(exc).lower()
     return "23505" in text or "duplicate" in text or "unique" in text
+
+
+async def _reader_card(row, *, audience, nickname, locale):
+    from backend.feed import reader_delivery
+    card = public_card(row, audience=audience, nickname=nickname, locale=locale)
+    return await reader_delivery.render("daily_post", card) if "reader_ref" in card else card
 
 
 class DailyPostStore:
@@ -1672,7 +1682,7 @@ async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[
         audience = "mom" if profile.get("parent_role") == "mom" else "parent"
         with _log_slow_stage("ready_locale"):
             row = await ensure_locale(user_id, row, locale, translate=True)
-        return {**base, "state": "ready", "card": public_card(row, audience=audience, nickname=nickname, locale=locale)}
+        return {**base, "state": "ready", "card": await _reader_card(row, audience=audience, nickname=nickname, locale=locale)}
 
     if row and not pulled:
         wait = _retry_after(row, now)
@@ -1733,7 +1743,7 @@ async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[
     row = {"id": row_id, "day": day.isoformat(), "card": card}
     with _log_slow_stage("generated_locale"):
         row = await ensure_locale(user_id, row, locale, translate=True)
-    return {**base, "state": "ready", "card": public_card(row, audience=audience, nickname=nickname, locale=locale)}
+    return {**base, "state": "ready", "card": await _reader_card(row, audience=audience, nickname=nickname, locale=locale)}
 
 
 async def get_card(user_id: str, row_id: str, locale: Optional[str] = None, *, translate: bool = False) -> Optional[dict]:
@@ -1761,10 +1771,11 @@ async def get_card(user_id: str, row_id: str, locale: Optional[str] = None, *, t
     audience = "mom" if profile.get("parent_role") == "mom" else "parent"
     nickname = str(profile.get("nickname") or "").strip()
     row = await ensure_locale(user_id, row, locale, translate=translate)
-    return public_card(row, audience=audience, nickname=nickname, locale=locale)
+    return await _reader_card(row, audience=audience, nickname=nickname, locale=locale)
 
 
 async def _generate(user_id, children, profile, day, store, now) -> tuple[Optional[dict], Optional[Plan]]:
+    from backend.feed import reader_delivery
     from backend.feed import signals as feed_signals
 
     # The budget check, privacy-gated chat read and prior-card lookup share
@@ -1788,10 +1799,15 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
         # plan is only worth starting while that wait is still reasonable.
         if index and time.monotonic() - started > GENERATION_BUDGET_S:
             break
-        if daily_summary.FORMAT == "summary" or catalog is not None:
+        if reader_delivery.enabled() or daily_summary.FORMAT == "summary" or catalog is not None:
             # Many sources, one card, shared by every family with these search
             # words (feed/daily_summary.py); same two searches when not pooled.
             try:
+                if reader_delivery.enabled():
+                    card = await reader_delivery.daily_candidate(catalog or [], plan, locale, exclude, standing, now)
+                    if card:
+                        return card, plan
+                    continue
                 if catalog is not None:
                     summary = await daily_summary.reviewed_summary(catalog, plan, locale, exclude, standing, now)
                 else:

@@ -313,6 +313,10 @@ async def current(uid, row, kind, day, now):
     """Never overwrite an old ID. Withhold its proactive placement if it became stale."""
     from backend.feed import daily_post as dp, signals
     from backend.nuri_core import reviewed_content
+    from backend.feed import reader_delivery
+
+    if kind == "daily_post" and reader_delivery.enabled() and not (row.get("card") or {}).get("reader_ref"):
+        return False  # legacy history stays readable; do not re-offer it as a new reviewed edition
 
     decision = (row.get("query") or {}).get("decision") or {}
     if (decision.get("policy") != VERSION or not decision.get("selected")
@@ -358,6 +362,19 @@ def review_ref(row):
 
 
 async def review_current(decision, plan, card, now):
+    if "reader_ref" in card:
+        from backend.feed import reader_delivery
+        if not reader_delivery.enabled():
+            return False
+        row = await reader_delivery.lookup(ref=card["reader_ref"])
+        try:
+            dto = reader_delivery.projection(row, card["reader_ref"]["content_id"], "U1", card.get("locale"))
+        except (ValueError, KeyError, TypeError):
+            return False
+        if tuple(decision.get("review") or ()) != (review_ref(row),):
+            return False
+        if not eligible_text(plan, "\n".join(b["text"] for b in dto["blocks"])):
+            return False
     rows = await catalog()
     if not rows:
         return False

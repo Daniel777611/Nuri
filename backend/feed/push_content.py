@@ -93,6 +93,13 @@ def enrich(kind: str, original: dict) -> dict:
     Existing summary point numbers refer to sources[].n, never filtered list
     offsets. Source-level associations are not claims of reviewed excerpts.
     """
+    from backend.feed.reader_delivery import ProjectedCard
+    if isinstance(original, ProjectedCard):
+        return original
+    if "reader_ref" in original:
+        # A bound edition must be re-opened through its current approved view.
+        # Never silently downgrade a withdrawn edition to its cached headline.
+        raise HTTPException(409, "PUSH_CONTENT_UNAVAILABLE")
     card = dict(original)
     template = {"daily_post": "U1", "daily_video": "U4", "local_activity": "U6",
                 "learning_card": "U2"}[kind]

@@ -71,7 +71,7 @@ from backend import (
 from backend.feed import checkin as feed_checkin
 from backend.feed import daily_post as feed_daily_post
 from backend.feed import daily_video as feed_daily_video
-from backend.feed import activity_translation, push_content, push_feedback
+from backend.feed import activity_translation, push_content, push_feedback, reader_delivery
 from backend.feed import delivery as feed_delivery
 from backend.feed import local_activity_service as local_activities
 from backend.feed import signals as feed_signals
@@ -2217,7 +2217,11 @@ async def get_personalized_feed(
         else:
             item["resource_readiness"] = "retryable"
         item["prepared_content_set_id"] = None
-    await feed_delivery.attach_recommendation_snapshots(uid, items, context)
+    if shelf and reader_delivery.enabled():
+        months = core_family_store.age_in_months(children[0].get("birth_date")) if len(children) == 1 else None
+        await feed_delivery.attach_recommendation_snapshots(uid, items, context, reader_shelf=True, reader_months=months)
+    else:
+        await feed_delivery.attach_recommendation_snapshots(uid, items, context)
     if shelf:
         items = alpha_shelf.final_cards(items, children)
         if items:
@@ -3000,15 +3004,6 @@ async def _resolve_card_detail(
             card["summary"] = article.get("description") or card.get("summary")
             card["publisher"] = article.get("publisher") or card.get("publisher")
             card["headline_source"] = "prepared_article"
-            if record_delivery and uid:
-                await feed_delivery.record_resource_delivery(
-                    uid=uid,
-                    card_id=card_id,
-                    recommendation_id=recommendation_id,
-                    content_category=selected_content_category,
-                    preferred_locale=preferred_locale,
-                    resources=prepared_pair,
-                )
         elif research_eligible and card.get("resource_pair_complete"):
             # The reviewed pair is a safe, locale- and stage-gated baseline.
             # Serve it immediately while live research remains an optional
@@ -3047,9 +3042,14 @@ async def _resolve_card_detail(
                 "ready" if card.get("resource_pair_complete") else "retryable"
             )
             card["prepared_content_set_id"] = None
+        if snapshot and "reader_ref" in snapshot:
+            # The existing owner, category, prepared-set and child/context
+            # checks above must all succeed before opening a pinned edition.
+            card["reader_ref"] = snapshot["reader_ref"]
+            card["preferred_locale"] = preferred_locale
+            card = await reader_delivery.render("learning_card", card)
         if (
             record_delivery and uid
-            and not prepared_pair
             and card.get("resource_readiness") == "ready"
             and card.get("resources")
         ):
@@ -3071,6 +3071,8 @@ async def _resolve_card_detail(
             card["resources"], preferred_locale
         )
         feed_delivery.decorate_delivery_card(card, card["resources"])
+        if isinstance(card, reader_delivery.ProjectedCard):
+            card["delivery_title"] = card["title"]
         return card
 
     gen_cards = await stores.get_gen_cards()

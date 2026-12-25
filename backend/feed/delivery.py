@@ -1277,6 +1277,9 @@ async def attach_recommendation_snapshots(
     uid: str,
     cards: list[dict],
     context: dict,
+    *,
+    reader_shelf: bool = False,
+    reader_months: Optional[int] = None,
 ) -> list[dict]:
     """Persist one bounded snapshot per conversation-matched card.
 
@@ -1286,7 +1289,9 @@ async def attach_recommendation_snapshots(
     and cutoff fields remain on every card as a safe compatibility fallback.
     """
 
+    from backend.feed import reader_delivery
     pairs: list[tuple[dict, dict]] = []
+    reader_labels = {}
     for card in cards:
         if not card.get("is_conversation_match"):
             continue
@@ -1300,12 +1305,55 @@ async def attach_recommendation_snapshots(
                 snapshot["recommendation_id"],
             )
         except HTTPException:
+            if reader_shelf:
+                continue  # A failed read is not a new, unbound recommendation.
             previous = None
         if previous:
             snapshot = carry_prepared_resource_state(previous, snapshot)
+        prior_ref = (previous or {}).get("reader_ref")
+        if prior_ref is not None:
+            # Preserve the old immutable pin, even when the feature is off.
+            # Reopening an old link can never bypass withdrawal via legacy mode.
+            snapshot["reader_ref"] = prior_ref
+        if reader_shelf:
+            has_prepared_set = prepared_snapshot_set_meets_source_contract([snapshot])
+            pair = (prepared_resource_pair(snapshot) if has_prepared_set else card.get("resources")) or []
+            articles = [r for r in pair if r.get("kind") == "article" and r.get("url")]
+            if len(articles) != 1:
+                continue
+            found = await reader_delivery.shelf_edition(articles[0]["url"], snapshot["preferred_locale"],
+                                                         reader_months, prior_ref, topic=card.get("topic"))
+            if not found:
+                continue
+            ref, dto = found
+            # Do not overwrite an older client's unpinned snapshot, or return
+            # a card backed only by this process's cache after an insert conflict.
+            # The original rec_id already includes the owner, context and lane.
+            material = json.dumps([snapshot["recommendation_id"], ref, dto["content_version"]], sort_keys=True)
+            digest = hashlib.sha256(material.encode()).hexdigest()[:24]
+            snapshot["recommendation_id"] = "rec_" + digest
+            if has_prepared_set:
+                # Dynamic resources use the existing expiring set contract.
+                try:
+                    snapshot = snapshot_with_prepared_resource_pair(snapshot, pair, content_set_id="pcs_" + digest)
+                except ValueError:
+                    continue
+                if not prepared_snapshot_set_meets_source_contract([snapshot]):
+                    continue
+            else:
+                # A curated library pair is not a prepared research set. Keep
+                # its native no-set-ID contract and recheck its URL on open.
+                snapshot = snapshot_with_resource_readiness(snapshot, "preparing")
+            snapshot["reader_ref"] = ref
+            reader_labels[snapshot["recommendation_id"]] = {
+                "push_template": dto["push_template"], "subtype": dto["subtype"], "title": dto["title"],
+                "content_version": dto["content_version"], "summary": dto["blocks"][0]["text"],
+            }
         pairs.append((card, snapshot))
 
     if not pairs:
+        if reader_shelf:
+            cards.clear()
         return cards
 
     persisted = await stores.persist_snapshots(
@@ -1318,7 +1366,12 @@ async def attach_recommendation_snapshots(
             card["recommendation_id"] = snapshot["recommendation_id"]
             card["recommendation_context_status"] = "persisted"
             _apply_prepared_snapshot_to_feed_card(card, snapshot)
+            if reader_shelf:
+                card.update(reader_labels[snapshot["recommendation_id"]])
+                card["display_title"] = card["delivery_title"] = card["title"]
         else:
             card.pop("recommendation_id", None)
             card["recommendation_context_status"] = "legacy_fallback"
+    if reader_shelf:
+        cards[:] = [card for card, _ in pairs if persisted]
     return cards
