@@ -37,7 +37,7 @@ import anyio
 
 from backend import llm_usage, locales, runtime
 from backend.feed import daily_post as dp
-from backend.feed import push_policy, search_budget, search_pool
+from backend.feed import push_policy, search_budget, search_pool, video_availability
 from backend.feed import standing as standing_guard
 from backend.nuri_core import family_store
 
@@ -67,7 +67,12 @@ def enabled() -> bool:
     raw = os.getenv("DAILY_VIDEO_ENABLED")
     if raw is not None and raw.strip().lower() in {"0", "false", "no", "off"}:
         return False
-    return bool(runtime.oai) and bool(os.getenv("TAVILY_API_KEY"))
+    if not runtime.oai:
+        return False
+    if os.getenv("TAVILY_API_KEY"):
+        return True
+    from backend.nuri_core import reviewed_content
+    return push_policy.enabled() and reviewed_content.enabled()
 
 
 class VideoStore(dp.DailyPostStore):
@@ -91,6 +96,38 @@ def video_id_of(url: str) -> Optional[str]:
     else:
         return None
     return vid if _VIDEO_ID.match(vid) else None
+
+
+async def card_available(card: dict) -> bool:
+    """Recheck an old card without sending account or household data outward."""
+    if not isinstance(card, dict):
+        return False
+    vid = video_id_of(card.get("source_url"))
+    return bool(vid and vid == card.get("video_id") and await video_availability.available(vid))
+
+
+async def row_available(row: dict) -> bool:
+    """Revalidate a stored video and, if reviewed, its current editorial row."""
+    card = (row or {}).get("card") or {}
+    if not await card_available(card):
+        return False
+    decision = ((row or {}).get("query") or {}).get("decision") or {}
+    refs = tuple(decision.get("review") or ())
+    private_ref = card.get("_review_ref")
+    if not refs and not private_ref and card.get("_source_kind") != "reviewed":
+        return True
+    if card.get("_source_kind") == "reviewed" and not private_ref and not refs:
+        return False
+    try:
+        catalog = await push_policy.catalog()
+        return bool(catalog) and any(
+            row.get("content_type") == "U4"
+            and row.get("canonical_url") == card.get("source_url")
+            and push_policy.review_ref(row) in (refs or (private_ref,))
+            for row in catalog
+        )
+    except Exception:
+        return False
 
 
 def watch_url(video_id: str) -> str:
@@ -559,7 +596,7 @@ def public_card(row: dict, *, nickname: str, locale: Optional[str] = None) -> di
     is stored (see ensure_locale), otherwise in the language it was written in."""
     source = row.get("card") or {}
     shown = localized(source, locale)
-    card = {k: v for k, v in shown.items() if k not in ("description", "i18n")}
+    card = {k: v for k, v in shown.items() if k not in ("description", "i18n") and not k.startswith("_")}
     card.update({
         "id": row["id"],
         "card_id": f"{CARD_ID_PREFIX}{row['id']}",
@@ -830,6 +867,10 @@ async def get_daily_video(
         return {**base, "state": "unavailable"}
 
     if row and row.get("status") == "ready" and row.get("card"):
+        if not await row_available(row):
+            # Keep this row's identity for history; never silently replace a
+            # possibly opened or queued card with a different video under it.
+            return {**base, "state": "empty", "retry_after_s": dp.EMPTY_RETRY_S}
         if push_policy.enabled():
             try:
                 if not await push_policy.current(user_id, row, "daily_video", day, now):
@@ -888,6 +929,9 @@ async def get_daily_video(
     if not card:
         await finish(status="empty", basis=plan.basis if plan else None, queries=queries)
         return {**base, "state": "empty", "retry_after_s": dp.EMPTY_RETRY_S}
+    if not await row_available({"card": card, "query": queries}):
+        await finish(status="empty", basis=plan.basis, queries=queries)
+        return {**base, "state": "empty", "retry_after_s": dp.EMPTY_RETRY_S}
     saved = await finish(status="ready", card=card, basis=plan.basis, queries=queries)
     if not saved and push_policy.enabled():
         return {**base, "state": "unavailable"}
@@ -908,57 +952,71 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
     plans = await dp.plans_for_today(user_id, children, profile, day, now, context=context, locale=locale,
                                      standing=standing, budget_left=budget_left)
 
-    catalog = await push_policy.catalog() if plans else None
+    mode = push_policy.catalog_mode()
+    catalog = await push_policy.catalog() if plans and mode in {"reviewed", "dual"} else None
     started = time.monotonic()
     refused: Optional[Exception] = None
     for index, plan in enumerate(plans):
         if index and time.monotonic() - started > dp.GENERATION_BUDGET_S:
             break
-        try:
-            if catalog is not None:
-                plan.source = "reviewed"
-                refs = {}
-                candidates = []
-                for item in push_policy.reviewed(catalog, plan, locale, now, {"U4"}):
-                    vid = video_id_of(item["canonical_url"])
-                    if not vid or vid in refs or watch_url(vid) in exclude:
-                        continue
-                    refs[vid] = push_policy.review_ref(item)
-                    candidates.append(Candidate(vid, item["title_zh"], item.get("summary_zh") or "", locale))
-            else:
-                candidates = await find_candidates(plan, locale, exclude)
-        except search_budget.SearchBudgetSpent as exc:
-            refused = exc
-            continue
-        if plan.decision:
-            candidates = [c for c in candidates if push_policy.eligible_text(plan, c.title + "\n" + c.description)]
-        if not candidates:
-            continue
-        pick = await anyio.to_thread.run_sync(lambda: pick_video(
-            candidates, concern=plan.concern, child_age_context=dp.plan_age_context(plan, child_age_context), locale=locale,
-            standing=standing, query=f"{plan.query_zh} {plan.query_en}",
-        ))
-        if pick:
-            card = build_card(pick, plan, locale=locale)
-            if catalog is not None:
-                plan.review = (refs[card["video_id"]],)
-            if SCORE_MODE != "llm" and video_lang_of(card["display_title"]) != ("en" if locale == "en" else "zh"):
-                # The rules only tidy the title; one in another language is
-                # put into the parent's (the model used to do it while scoring).
+        sources = []
+        if catalog is not None:
+            refs = {}
+            approved = []
+            for item in push_policy.reviewed(catalog, plan, locale, now, {"U4"}):
+                vid = video_id_of(item["canonical_url"])
+                if not vid or vid in refs or watch_url(vid) in exclude:
+                    continue
+                refs[vid] = push_policy.review_ref(item)
+                approved.append(Candidate(vid, item["title_zh"], item.get("summary_zh") or "", locale))
+            sources.append(("reviewed", approved, refs))
+        if mode in {"search", "dual"}:
+            # Search is independent of the private editorial catalog. A hit
+            # never writes to that catalog or inherits its approval label.
+            sources.append(("online", None, {}))
+        for origin, candidates, refs in sources:
+            if candidates is None:
                 try:
-                    translated = await anyio.to_thread.run_sync(
-                        lambda: translate_fields({"display_title": card["display_title"]}, locale)
+                    candidates = await find_candidates(plan, locale, exclude)
+                except search_budget.SearchBudgetSpent as exc:
+                    refused = exc
+                    continue
+            if plan.decision:
+                candidates = [c for c in candidates if push_policy.eligible_text(plan, c.title + "\n" + c.description)]
+            for _ in range(min(len(candidates), 4)):
+                pick = await anyio.to_thread.run_sync(lambda: pick_video(
+                    candidates, concern=plan.concern,
+                    child_age_context=dp.plan_age_context(plan, child_age_context), locale=locale,
+                    standing=standing, query=f"{plan.query_zh} {plan.query_en}",
+                ))
+                if not pick:
+                    break
+                candidate = pick["candidate"]
+                candidates = [c for c in candidates if c.video_id != candidate.video_id]
+                if not await video_availability.available(candidate.video_id):
+                    continue
+                card = build_card(pick, plan, locale=locale)
+                if SCORE_MODE != "llm" and video_lang_of(card["display_title"]) != ("en" if locale == "en" else "zh"):
+                    try:
+                        translated = await anyio.to_thread.run_sync(
+                            lambda: translate_fields({"display_title": card["display_title"]}, locale)
+                        )
+                        card["display_title"] = translated.get("display_title") or card["display_title"]
+                    except Exception as exc:
+                        print(f"[warn] daily video title translation failed: {type(exc).__name__}")
+                try:
+                    card["key_points"] = await anyio.to_thread.run_sync(
+                        lambda: write_key_points(card, plan.concern, locale)
                     )
-                    card["display_title"] = translated.get("display_title") or card["display_title"]
                 except Exception as exc:
-                    print(f"[warn] daily video title translation failed: {type(exc).__name__}")
-            try:
-                card["key_points"] = await anyio.to_thread.run_sync(
-                    lambda: write_key_points(card, plan.concern, locale)
-                )
-            except Exception as exc:  # the card is still worth showing without them
-                print(f"[warn] daily video key points failed: {type(exc).__name__}")
-            if not plan.decision or push_policy.eligible_text(plan, push_policy.card_text(card)):
+                    print(f"[warn] daily video key points failed: {type(exc).__name__}")
+                if plan.decision and not push_policy.eligible_text(plan, push_policy.card_text(card)):
+                    continue
+                plan.source = origin
+                plan.review = (refs[card["video_id"]],) if origin == "reviewed" else ()
+                card["_source_kind"] = origin
+                if plan.review:
+                    card["_review_ref"] = plan.review[0]
                 return card, plan
     if refused:
         raise refused
@@ -981,7 +1039,7 @@ async def _load_row(user_id: str, row_id: str) -> Optional[dict]:
 async def get_card(user_id: str, row_id: str, locale: Optional[str] = None) -> Optional[dict]:
     """One of this parent's videos by id, whatever day it was made for."""
     row = await _load_row(user_id, row_id)
-    if not row:
+    if not row or not await row_available(row):
         return None
     try:
         profile = await family_store.load_parent_profile(user_id)
@@ -996,7 +1054,7 @@ async def get_summary(user_id: str, row_id: str, locale: Optional[str] = None) -
     """The video's summary, written the first time it is asked for, in the
     card's own language; in another `locale` it is then translated and kept."""
     row = await _load_row(user_id, row_id)
-    if not row:
+    if not row or not await row_available(row):
         return None
     card = dict(row["card"])
     if not card.get("summary"):
@@ -1031,7 +1089,7 @@ async def marker_fields(user_id: str, card_id: str) -> Optional[dict]:
     if not card_id.startswith(CARD_ID_PREFIX):
         return None
     row = await _load_row(user_id, card_id[len(CARD_ID_PREFIX):])
-    if not row:
+    if not row or not await row_available(row):
         return None
     card = row["card"]
     result = {"title": card.get("display_title") or card.get("title") or "", "context": chat_context(card)}

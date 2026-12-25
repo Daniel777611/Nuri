@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -33,6 +34,19 @@ SLEEP_CONTENT = re.compile(r"夜醒|睡眠|入睡|夜奶|小睡|午睡|哄睡|�
 
 def enabled() -> bool:
     return runtime.alpha_features_available()
+
+
+def catalog_mode() -> str:
+    """Opting into reviewed-only must never turn into a web fallback."""
+    from backend.nuri_core import reviewed_content
+    if not enabled():
+        return "search"
+    if not reviewed_content.enabled():
+        return "search" if os.getenv("NURI_REVIEWED_CONTENT_ENABLED") != "1" else "unavailable"
+    from backend.feed import reader_delivery
+    if reader_delivery.enabled():
+        return "reviewed"
+    return "dual" if os.getenv("NURI_PUSH_CATALOG") == "dual" else "reviewed"
 
 
 def fits(text: str, months: int | None) -> bool:
@@ -315,13 +329,22 @@ async def current(uid, row, kind, day, now):
     from backend.nuri_core import reviewed_content
     from backend.feed import reader_delivery
 
+    if kind == "daily_post" and "_edition" in (row.get("card") or {}):
+        from backend.feed import editorial_art
+        edition = row["card"]["_edition"]
+        if (not edition.get("art") or not all(editorial_art.decode(a) for a in edition["art"])
+                or any(dp.is_blocked(s["url"]) for s in row["card"].get("sources", []))):
+            return False
     if kind == "daily_post" and reader_delivery.enabled() and not (row.get("card") or {}).get("reader_ref"):
         return False  # legacy history stays readable; do not re-offer it as a new reviewed edition
 
     decision = (row.get("query") or {}).get("decision") or {}
+    mode = catalog_mode()
     if (decision.get("policy") != VERSION or not decision.get("selected")
             or str(row.get("day")) != day.isoformat() or not row.get("card")
-            or reviewed_content.enabled() != bool(decision.get("review"))):
+            or mode == "unavailable"
+            or (mode != "dual" and reviewed_content.enabled() != bool(decision.get("review")))
+            or (decision.get("source") == "mixed" and mode != "dual")):
         return False
     profile, children = await family_store.load_profile(uid, include_child_ids=True)
     ctx = await signals.load_recent_main_chat(uid)
@@ -341,6 +364,8 @@ async def current(uid, row, kind, day, now):
 
 async def catalog():
     from backend.nuri_core import reviewed_content
+    if catalog_mode() == "unavailable":
+        return []
     if not (enabled() and reviewed_content.enabled()):
         return None
     return await anyio.to_thread.run_sync(reviewed_content.fetch_available)
@@ -458,6 +483,8 @@ async def queued_allowed(sb, uid, data, event, day, now):
             continue
         row = await anyio.to_thread.run_sync(lambda: store(sb).load_by_id(uid, rid))
         if not row or row.get("status") != "ready" or dp.is_blocked(row.get("source_url") or ""):
+            return False
+        if kind == "daily_video" and not await dv.card_available(row.get("card") or {}):
             return False
         return await current(uid, row, kind, day, now)
     return data.get("kind") not in {care.KIND_DAILY_POST, care.KIND_DAILY_VIDEO}

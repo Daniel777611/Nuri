@@ -1979,6 +1979,22 @@ async def get_daily_post_by_id(row_id: str, locale: Optional[Literal["en", "zh-C
     return {"state": "ready", "day": card.get("day"), "card": card}
 
 
+@api.get("/feed/daily-post/{row_id}/assets/{asset_id}")
+async def daily_post_asset(row_id: str, asset_id: str, uid: str = Depends(_req_uid)):
+    """Only the signed-in owner can read an image from their exact delivery."""
+    from backend.feed import editorial, editorial_art
+    if runtime.alpha_features_available():
+        store = feed_daily_post.DailyPostStore(runtime.get_supabase())
+        row = await anyio.to_thread.run_sync(lambda: store.load_by_id(uid, row_id))
+        if (row and row.get("status") == "ready" and (row.get("card") or {}).get("_edition")
+                and await editorial.history_available(row)):
+            for asset in ((row.get("card") or {}).get("_edition") or {}).get("art", []):
+                if asset.get("asset_id") == asset_id and (data := editorial_art.decode(asset)):
+                    return Response(data, media_type="image/jpeg", headers={
+                        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+    raise HTTPException(404, "Image not found")
+
+
 class DailyPostEventIn(BaseModel):
     event: Literal["open", "source_click", "chat", "summary_view"]
 
@@ -7836,6 +7852,9 @@ class VoicePreviewRequest(BaseModel):
 class PushNarrationRequest(VoicePreviewRequest):
     text: str = Field(min_length=1, max_length=push_narration.MAX_TEXT_CHARS)
     part: int = Field(ge=0, lt=push_narration.MAX_PARTS)
+    daily_post_id: Optional[str] = Field(default=None, min_length=1, max_length=96)
+    content_version: Optional[str] = Field(default=None, min_length=1, max_length=96)
+    narration_mode: Literal["article", "podcast"] = "article"
 
 
 _VOICE_PREVIEW_TEXT = {
@@ -7871,6 +7890,16 @@ async def preview_voice(body: VoicePreviewRequest, uid: str = Depends(_req_uid))
 @api.post("/push/narration")
 async def read_push_narration(body: PushNarrationRequest, uid: str = Depends(_req_uid)):
     _require_voice_consent(body.ai_consent_version)
+    if body.daily_post_id or body.content_version or body.narration_mode == "podcast":
+        if not body.daily_post_id or not body.content_version:
+            raise HTTPException(422, "Narration requires an edition")
+        card = await feed_daily_post.get_card(uid, body.daily_post_id)
+        if not card:
+            raise HTTPException(404, "Narration is unavailable")
+        field = "podcast_script" if body.narration_mode == "podcast" else "read_aloud_text"
+        if (card.get("content_version") != body.content_version or card.get("locale") != body.locale
+                or card.get(field) != body.text):
+            raise HTTPException(409, "Narration has changed")
     parts = reply_speech.reply_parts(body.text)
     if not parts or len(parts) > push_narration.MAX_PARTS:
         raise HTTPException(422, "Narration text is empty or too long")
@@ -8553,7 +8582,9 @@ async def health(request: Request):
             report["push_policy"] = push_policy.VERSION
             report["push_cadence"] = push_service.five_daily.VERSION
             report["push_slots"] = push_service.five_daily.COUNT
-            report["push_catalog"] = "reviewed" if reviewed_content.enabled() else "search"
+            from backend.feed import editorial
+            report["push_catalog"] = push_policy.catalog_mode()
+            report["push_editorial"] = "dual-reader-v1" if editorial.enabled() else "off"
         report["alpha_feature_usage"] = runtime.alpha_features_available()
     return report
 

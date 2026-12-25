@@ -1443,7 +1443,7 @@ def translate_summary_fields(fields: dict, locale: str) -> dict:
 
 
 async def ensure_locale(user_id: str, row: dict, locale: Optional[str], *, translate: bool = False) -> dict:
-    if "reader_ref" in (row.get("card") or {}):
+    if any(k in (row.get("card") or {}) for k in ("reader_ref", "_edition")):
         if locale and locale != row["card"].get("locale"):
             raise PostLocaleUnavailable("No reviewed translation of this edition")
         return row
@@ -1517,6 +1517,7 @@ def local_day(tz_name: Optional[str], now: datetime) -> tuple[date, str]:
 
 def public_card(row: dict, *, audience: str, nickname: str, locale: Optional[str] = None) -> dict:
     card = localized_card(row.get("card") or {}, locale)
+    edition = card.pop("_edition", None)
     card.pop("i18n", None)
     for key in ("thumbnail_url", "image_url"):
         if key in card:
@@ -1528,6 +1529,9 @@ def public_card(row: dict, *, audience: str, nickname: str, locale: Optional[str
         "audience": audience,
         "nickname": nickname,
     })
+    if edition:
+        from backend.feed import editorial
+        return editorial.render(card, edition)
     return card
 
 
@@ -1764,6 +1768,10 @@ async def get_card(user_id: str, row_id: str, locale: Optional[str] = None, *, t
         return None
     if is_blocked(row.get("source_url") or row["card"].get("source_url") or ""):
         return None
+    if "_edition" in row["card"]:
+        from backend.feed import editorial
+        if not await editorial.history_available(row):
+            return None
     try:
         profile = await family_store.load_parent_profile(user_id)
     except Exception:
@@ -1791,7 +1799,21 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
     plans = await plans_for_today(user_id, children, profile, day, now, context=context, locale=locale,
                                   standing=standing, budget_left=budget_left)
 
+    from backend.feed import editorial
     catalog = await push_policy.catalog() if plans else None
+    if (plans and editorial.enabled() and runtime.aoai and not reader_delivery.enabled()
+            and context.get("external_research_allowed") and context.get("state") != "privacy_off"):
+        shortlist = [p for p in plans if p.shared_search and p.decision and p.decision.get("personal")]
+        if shortlist:
+            ranked = await editorial.prioritize(shortlist)
+            # A single editorial attempt per claimed day; never trigger one
+            # image batch per fallback topic. Keep the old reader envelope.
+            choice = ranked[0]
+            kind = "U2" if choice.style != "brief" and day.toordinal() % 2 == 0 else "U1"
+            async with asyncio.timeout(85):
+                card = await editorial.compile_card(choice, catalog, locale, exclude, standing, now,
+                                                    allow_web=True, template=kind)
+            return card, choice
     started = time.monotonic()
     refused: Optional[Exception] = None
     for index, plan in enumerate(plans):

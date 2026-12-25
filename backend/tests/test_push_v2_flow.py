@@ -87,6 +87,8 @@ def home(monkeypatch):
     monkeypatch.setattr(dp, "recommendation_standing", AsyncMock(return_value=[]))
     monkeypatch.setattr(dp, "has_search_budget", AsyncMock(return_value=True))
     monkeypatch.setattr(dv, "find_candidates", find)
+    # The synthetic IDs in this policy fixture never leave the test process.
+    monkeypatch.setattr(dv.video_availability, "available", AsyncMock(return_value=True))
     monkeypatch.setattr(dv, "pick_video", pick)
     monkeypatch.setattr(dv, "write_key_points", lambda *_: "")
     monkeypatch.setattr(dv, "SCORE_MODE", "llm")
@@ -177,6 +179,17 @@ def test_topic_restart_preserves_other_optouts(home):
     home.chat("孩子夜醒", "别再推睡眠", "不要推荐学步", "恢复推送睡眠内容")
     topics = {p.need_id for p in home.plans()}
     assert "sleep" in topics and "walking" not in topics
+
+
+def test_removed_video_blocked_between_selection_and_dispatch(home, monkeypatch):
+    home.chat("最近经常夜醒")
+    card, plan = home.generate()
+    assert card and plan
+    row = dict(id="removed", user_id=UID, day=DAY.isoformat(), status="ready", card=card,
+               query=policy.receipt(plan, card))
+    home.db[dv.TABLE].append(row)
+    monkeypatch.setattr(dv.video_availability, "available", AsyncMock(return_value=False))
+    assert not asyncio.run(policy.queued_allowed(home.sb, UID, {"daily_video_id": "removed"}, {}, DAY, NOW))
 
 
 def test_cached_and_queued_rechecked_after_change(home):

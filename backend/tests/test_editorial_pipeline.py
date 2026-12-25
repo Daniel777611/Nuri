@@ -1,0 +1,158 @@
+"""Synthetic HTTP, scope, evidence and failure checks for Alpha editions."""
+import asyncio
+import io
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from backend import main, runtime
+from backend.feed import daily_post as dp, daily_summary as ds, editorial as ed
+from backend.feed import editorial_art as art, editorial_writer as writer, push_policy as policy, push_content
+from backend.nuri_core import reviewed_content
+
+NOW = datetime(2026, 12, 25, tzinfo=timezone.utc)
+
+
+def image(color):
+    buf = io.BytesIO()
+    Image.new("RGB", (768, 512), color).save(buf, "JPEG")
+    return art._encode(buf.getvalue(), "step")
+
+
+@pytest.fixture
+def editorial(monkeypatch):
+    plan = dp.Plan("profile", "Language", query_en="language play",
+                   age_months=14, need_id="language", shared_search=True, decision={"personal": True})
+    def source(n):
+        return ds.Source(f"https://pub{n}.example.org/guide", "web", f"Publisher {n}",
+                         f"Language play {n}", "Read a story together and pause for a response. " * 3, "en")
+    web = AsyncMock(return_value=[source(1), source(2)])
+    monkeypatch.setattr(runtime, "alpha_features_available", lambda: True)
+    monkeypatch.setattr(ds, "find_sources", web)
+    monkeypatch.setattr(ed, "_choose", AsyncMock(return_value=[0, 1]))
+    monkeypatch.setattr(art, "illustrate", AsyncMock(side_effect=[image("blue"), image("yellow")]))
+    draft = dict(title="Talking together", summary="Try shared reading.", podcast_script="Pause and listen.",
+                 blocks=[dict(block_id=f"step{n}", kind="step", text=f"Read and pause {n}",
+                              source_indices=[n], image_required=True) for n in (0, 1)])
+    monkeypatch.setattr(writer, "write_edition", AsyncMock(return_value=draft))
+    def compile(rows=None):
+        return asyncio.run(ed.compile_card(plan, rows, "en", set(), [], NOW, allow_web=True, template="U1"))
+    return SimpleNamespace(**locals())
+
+
+def test_links_and_images_follow_source_not_array_position(editorial):
+    card = editorial.compile()
+    assert editorial.plan.source == "search"
+    row = {"id": "abc", "day": NOW.date(), "card": card}
+    def read():
+        return dp.public_card(row, audience="parent", nickname="")
+    first = read()
+    card["_edition"]["art"].reverse()
+    assert first == read() == push_content.enrich("daily_post", first)
+    assert "_edition" not in first and "data" not in first["assets"][0]
+    assert len(first["citations"]) == 2 and first["assets"][0]["requires_auth"]
+    assert first["assets"][1]["asset_id"] == first["blocks"][1]["asset_ids"][0]
+    assert first["blocks"][0]["source_ids"] == [first["source_index"][0]["source_id"]]
+    assert first["blocks"][1]["citation_ids"] == [first["citations"][1]["citation_id"]]
+    card["_edition"]["podcast_script"] = "New narration."
+    assert read()["content_version"] != first["content_version"]
+    card["_edition"]["art"].pop()
+    with pytest.raises(HTTPException):
+        read()
+
+
+def test_http_asset_owner_and_no_public_blobs(editorial, monkeypatch):
+    row = dict(status="ready", id="article", day=NOW.date(), card=editorial.compile())
+    monkeypatch.setattr(runtime, "get_supabase", lambda: object())
+    monkeypatch.setattr(dp.DailyPostStore, "load_by_id",
+                        lambda self, uid, rid: row if uid == "first" and rid == "article" else None)
+    monkeypatch.setattr(dp.family_store, "load_parent_profile", AsyncMock(return_value={}))
+    app = main.app
+    client = TestClient(app)
+    old = dict(app.dependency_overrides)
+    try:
+        app.dependency_overrides[main._req_uid] = lambda: "first"
+        x = client.get("/api/feed/daily-post/article")
+        assert x.status_code == 200
+        card = x.json()["card"]
+        path = ed.urlsplit(card["assets"][0]["url"]).path
+        r = client.get(path)
+        assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg"
+        assert "no-store" in r.headers["cache-control"]
+        assert Image.open(io.BytesIO(r.content)).size == (678, 452)
+        assert client.get(path + "x").status_code == 404
+        app.dependency_overrides[main._req_uid] = lambda: "second"
+        assert client.get(path).status_code == 404
+        assert client.get("/api/feed/daily-post/article").status_code == 404
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(old)
+
+
+def test_dual_is_read_only_and_preserves_strict(editorial, monkeypatch):
+    e = editorial
+    item = dict(canonical_url=e.source(1).url, title_zh="Shared guide", summary_zh=e.source(1).text,
+                content_id="book", review_id=41, version_no=3)
+    monkeypatch.setattr(reviewed_content, "enabled", lambda: True)
+    monkeypatch.setattr(ed.reader_delivery, "enabled", lambda: False)
+    monkeypatch.setattr(policy, "reviewed", lambda *args: [item])
+    monkeypatch.delenv("NURI_PUSH_CATALOG", raising=False)
+    assert e.compile([item]) is None and not e.web.called
+    monkeypatch.setenv("NURI_PUSH_CATALOG", "dual")
+    result = e.compile([item])
+    assert e.plan.source == "mixed" and e.plan.review == (policy.review_ref(item),)
+    assert [s["origin"] for s in result["sources"]] == ["curated", "web"]
+
+
+def test_no_image_no_delivery(editorial, monkeypatch):
+    monkeypatch.setattr(art, "illustrate", AsyncMock(return_value=None))
+    assert editorial.compile() is None
+
+
+def test_no_unrelated_content_with_empty_pool(editorial, monkeypatch):
+    monkeypatch.setattr(ed, "_choose", AsyncMock(return_value=[]))
+    assert editorial.compile() is None and not writer.write_edition.called
+
+
+def test_unconfigured_reviewed_is_not_search(editorial, monkeypatch):
+    monkeypatch.setattr(reviewed_content, "enabled", lambda: False)
+    monkeypatch.setenv("NURI_REVIEWED_CONTENT_ENABLED", "1")
+    assert policy.catalog_mode() == "unavailable"
+    assert asyncio.run(policy.catalog()) == []
+
+
+def test_wrong_version_or_script_never_reaches_voice_provider(editorial, monkeypatch):
+    card = dp.public_card(dict(id="post", day=NOW.date(), card=editorial.compile()), audience="parent", nickname="")
+    read = AsyncMock(return_value=card)
+    monkeypatch.setattr(dp, "get_card", read)
+    render = AsyncMock(return_value=b"wav")
+    monkeypatch.setattr(main, "_render_voice_piece", render)
+    args = dict(locale="en", ai_consent_version=main.community.NURI_AI_CONSENT_VERSION,
+                part=0, daily_post_id="post", text=card["podcast_script"], narration_mode="podcast",
+                content_version=card["content_version"])
+    for wrong in ({"content_version": "old"}, {"text": "unrelated"}, {"locale": "zh-CN"}):
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(main.read_push_narration(main.PushNarrationRequest(**(args | wrong)), "owner"))
+        assert error.value.status_code == 409
+    assert not render.called
+    assert asyncio.run(main.read_push_narration(main.PushNarrationRequest(**args), "owner")).body == b"wav"
+    read.assert_awaited_with("owner", "post")
+
+
+def test_simulator_fixture_only():
+    from backend.scripts.preview_editorial import preview_app
+    client = TestClient(preview_app())
+    for key, count in (("u1", 2), ("u2", 3)):
+        card = client.get("/api/feed/daily-post/demo-" + key).json()["card"]
+        assert card["preview"] and not card["publishable"]
+        assert len(card["source_index"]) == count
+        assert len(card["assets"]) == 4
+        for asset in card["assets"]:
+            assert client.get(asset["url"]).status_code == 404
+            assert client.get(asset["url"], headers={"X-Fixture": "owner"}).status_code == 200
+    assert card["blocks"][-1]["kind"] == "summary" and len(card["blocks"][-1]["citation_ids"]) == 3
