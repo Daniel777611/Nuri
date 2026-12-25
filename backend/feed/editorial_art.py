@@ -78,6 +78,8 @@ async def attach(blocks: list[dict], template: str) -> list[dict] | None:
     for block in blocks:
         kind = block["kind"]
         if kind in {"intro", "summary", "caution"}:
+            if block.get("image_required"):
+                return None
             continue
         if template == "U1" and kind in {"step", "tip"}:
             slots.append((block, "step"))

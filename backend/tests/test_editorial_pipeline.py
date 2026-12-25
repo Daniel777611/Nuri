@@ -18,6 +18,21 @@ from backend.nuri_core import reviewed_content
 NOW = datetime(2026, 12, 25, tzinfo=timezone.utc)
 
 
+def test_admin_pool_mounted_on_real_app_without_any_database_access(monkeypatch):
+    monkeypatch.setenv("VERCEL_GIT_COMMIT_REF", "Testing-Backend-Alpha")
+    monkeypatch.setattr(runtime, "alpha_features_available", lambda: True)
+    monkeypatch.setattr(runtime, "get_supabase", lambda: pytest.fail("unexpected database call"))
+    monkeypatch.setattr(main, "ADMIN_KEY", "fixture-key")
+    client = TestClient(main.app)
+    url = "/admin/content-pool"
+    assert client.get(url).status_code == 403
+    client.headers["x-admin-key"] = "fixture-key"
+    assert client.get(url).json()["mode"] == "preview_only"
+    assert client.post(url).status_code == client.post(url + "/review").status_code == 409
+    monkeypatch.setenv("VERCEL_GIT_COMMIT_REF", "main")
+    assert client.get(url).status_code == 404
+
+
 def image(color):
     buf = io.BytesIO()
     Image.new("RGB", (768, 512), color).save(buf, "JPEG")
@@ -112,6 +127,58 @@ def test_dual_is_read_only_and_preserves_strict(editorial, monkeypatch):
 def test_no_image_no_delivery(editorial, monkeypatch):
     monkeypatch.setattr(art, "illustrate", AsyncMock(return_value=None))
     assert editorial.compile() is None
+
+
+@pytest.mark.parametrize("need,style,expected", [
+    ("play", "", "U1"), ("meals", "quick", "U1"), ("first_words", "", "U2"),
+    ("daycare", "", "U2"), ("family_roles", "", "U2"), ("dad_bonding", "brief", "U1"),
+])
+def test_reader_template_matches_need(need, style, expected):
+    assert ed.reader_template(SimpleNamespace(need_id=need, style=style)) == expected
+
+
+def test_preview_summary_resolves_all_sources_even_when_source_versions_match():
+    from backend.scripts.preview_editorial import preview_app
+
+    card = TestClient(preview_app()).get("/api/feed/daily-post/demo-u2").json()["card"]
+    references = {r["citation_id"]: r for r in card["citations"]}
+    assert len(references) == len(card["citations"])
+    summary = card["blocks"][-1]
+    assert summary["kind"] == "summary"
+    resolved = [references[key] for key in summary["citation_ids"]]
+    assert len(resolved) == 3 and [r["source_id"] for r in resolved] == summary["source_ids"]
+    assert {r["url"] for r in resolved} == {s["url"] for s in card["source_index"]}
+
+
+def test_duplicate_art_cannot_shadow_another_asset(editorial):
+    card = editorial.compile()
+    images = card["_edition"]["art"]
+    images.append(dict(images[0]))
+    with pytest.raises(HTTPException) as err:
+        dp.public_card(dict(id="dup", day=NOW.date(), card=card), audience="parent", nickname="")
+    assert err.value.status_code == 409
+
+
+def test_unfulfillable_slot_stops_before_image_generation(editorial):
+    editorial.draft["blocks"].append(dict(block_id="bad", kind="caution", image_required=True,
+                                           text="Check this first", source_indices=[0]))
+    assert editorial.compile() is None
+    art.illustrate.assert_not_awaited()
+
+
+def test_chapter_headings_spoken_once(editorial, monkeypatch):
+    e = editorial
+    chapter = dict(kind="section", chapter_id="language", chapter_title="Language", source_indices=[0])
+    e.draft["blocks"] = [
+        dict(chapter, block_id="one", text="Read together."),
+        dict(chapter, block_id="two", text="Pause and listen."),
+        dict(block_id="end", kind="summary", text="Try this daily.", source_indices=[1]),
+    ]
+    card = asyncio.run(ed.compile_card(e.plan, None, "en", set(), [], NOW, allow_web=True, template="U2"))
+    result = dp.public_card(dict(id="u2", day=NOW.date(), card=card), audience="parent", nickname="")
+    assert result["read_aloud_text"].splitlines() == [
+        "Talking together", "Language", "Read together.", "Pause and listen.", "Try this daily."]
+    assert result["subtype"] == "synthesis" and len(result["assets"]) == 1
 
 
 def test_no_unrelated_content_with_empty_pool(editorial, monkeypatch):

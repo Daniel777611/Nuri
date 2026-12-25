@@ -44,6 +44,15 @@ async def _choose(role, model, task, candidates, limit):
         return []
 
 
+def reader_template(plan):
+    """Format follows the selected need, never the date or a child's identifier."""
+    if plan.style in {"brief", "quick", "menu"} or plan.need_id in {
+        "play", "dad_bonding", "babyproofing", "tummy_time", "potty", "travel", "solids",
+    }:
+        return "U1"
+    return "U2"
+
+
 async def prioritize(plans):
     if len(plans) < 2:
         return plans
@@ -164,6 +173,8 @@ def render(card, edition):
              "source_version": s["source_version"], "origin": s["origin"]} for s in card["sources"]]
     assets, blocks, citations = [], [], []
     by_block = {a["block_id"]: a for a in edition["art"]}
+    if len(by_block) != len(edition["art"]) or len({a["asset_id"] for a in by_block.values()}) != len(by_block):
+        raise HTTPException(409, "PUSH_CONTENT_UNAVAILABLE")
     label = "AI illustration" if card["locale"] == "en" else "AI 示意图"
     for block in edition["blocks"]:
         art = by_block.get(block["block_id"])
@@ -181,7 +192,7 @@ def render(card, edition):
         citation_ids = []
         for idx in block["source_indices"]:
             src = srcs[idx]
-            ref = "cit_" + digest(src["source_version"], block["block_id"])
+            ref = "cit_" + digest(src["source_id"], src["source_version"], block["block_id"])
             citations.append({**src, "citation_id": ref, "anchor": src["url"], "scope": "source",
                               "block_id": block["block_id"]})
             citation_ids.append(ref)
@@ -194,12 +205,20 @@ def render(card, edition):
 
     if not assets or len(assets) != len(by_block):
         raise HTTPException(409, "PUSH_CONTENT_UNAVAILABLE")
+    spoken = [edition["title"]]
+    previous = None
+    for block in blocks:
+        if block["heading"] and block["section_id"] != previous:
+            spoken.append(block["heading"])
+        spoken.append(block["text"])
+        previous = block["section_id"]
     result.update(content_id=cid, content_version="ver_" + digest(cid, blocks, srcs, assets,
                   edition["title"], edition["summary"], edition["podcast_script"]),
                   title=edition["title"], summary=edition["summary"], push_template=edition["template"],
-                  subtype="visual_steps" if edition["template"] == "U1" else "synthesis",
+                  subtype=("synthesis" if edition["template"] == "U2" else
+                           "visual_steps" if any(b["kind"] == "step" for b in blocks) else "quick_tip"),
                   blocks=blocks, assets=assets, source_index=srcs, source_status="available",
                   citations=citations, cover_asset_id=assets[0]["asset_id"], cover_aspect="7:4",
                   podcast_script=edition["podcast_script"],
-                  read_aloud_text="\n".join([edition["title"], *(b["text"] for b in blocks)]))
+                  read_aloud_text="\n".join(spoken))
     return result

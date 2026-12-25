@@ -60,7 +60,7 @@ from backend.nuri_core import family_store as core_family_store
 from backend.nuri_core import audio_input as core_audio_input
 from backend.nuri_core import image_input as core_image_input
 from backend import apple_auth, google_auth, push_branches
-from backend import alpha_chat_media, alpha_nearby_events, alpha_realtime, alpha_usage, community, push_narration, reply_speech
+from backend import admin_content_pool, alpha_chat_media, alpha_nearby_events, alpha_realtime, alpha_usage, community, push_narration, reply_speech
 from backend import product_recommendations
 from backend.product_comparison import ProductLookup, is_product_request, lookup_product_comparison, product_lookup_reply
 from backend.display_name import CHINESE_NAME_TOO_LONG, exceeds_chinese_name_limit, generated_display_name
@@ -8546,6 +8546,7 @@ async def discover_nearby_events(body: alpha_nearby_events.NearbyEventsRequest, 
 
 
 app.include_router(api)
+app.include_router(admin_content_pool.make_router(_require_admin))
 app.include_router(family_plans.build_router(
     _req_uid, _require_chat_storage, _load_owned_session, _load_finished_ai_reply,
     owner_key=_GENERATION_OWNER_KEY,

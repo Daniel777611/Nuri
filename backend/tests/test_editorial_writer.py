@@ -158,6 +158,23 @@ def test_u2_requires_chapters_and_a_separate_summary(fake):
     assert _write(content_type="U2") is None
 
 
+def test_u2_cannot_reopen_a_chapter_or_change_its_title(fake):
+    client, _usage = fake
+    section = dict(_block("first", "section"), chapter_id="a", chapter_title="第一章")
+    next_section = dict(section, block_id="second", chapter_id="b", chapter_title="第二章")
+    end = _block("end", "summary", text="先看清证据适用范围。")
+    for invalid in [
+        [next_section, dict(section, block_id="third")],
+        [dict(section, block_id="other", chapter_title="变更标题")],
+        [_block("extra", "summary")],
+        [_block("intro", "intro")],
+    ]:
+        client.data = _draft([section, *invalid, end])
+        assert _write(content_type="U2") is None
+    client.data = _draft([section, dict(section, block_id="more"), next_section, end])
+    assert _write(content_type="U2") is not None
+
+
 @pytest.mark.parametrize("content_type,kind", [("U3", "guide"), ("U4", "guide"), ("U6", "activity")])
 def test_media_and_activity_keep_their_own_kind(fake, content_type, kind):
     client, _usage = fake

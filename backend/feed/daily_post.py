@@ -1809,7 +1809,7 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
             # A single editorial attempt per claimed day; never trigger one
             # image batch per fallback topic. Keep the old reader envelope.
             choice = ranked[0]
-            kind = "U2" if choice.style != "brief" and day.toordinal() % 2 == 0 else "U1"
+            kind = editorial.reader_template(choice)
             async with asyncio.timeout(85):
                 card = await editorial.compile_card(choice, catalog, locale, exclude, standing, now,
                                                     allow_web=True, template=kind)

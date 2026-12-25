@@ -66,8 +66,8 @@ The podcast_script is original spoken narration of this draft only, not a transc
 Return exactly the JSON schema. chapter_id and chapter_title are null outside U2 sections; image_required means a reviewed illustration is needed later, never assert one exists."""
 
 TYPE_RULE = {
-    "U1": "short actionable answer; only use step when the source gives an actual action",
-    "U2": "explain source-limited context; first-person experiences remain attributed and never generalized",
+    "U1": "1-4 illustrated actions or tips; only use step for a sourced action. No images on intro or caution.",
+    "U2": "1-4 contiguous chapters, one image on each first section. No images on intro or final summary. Attribute first-person experiences; never generalize.",
     "U3": "describe why an original podcast may help; never reconstruct its transcript",
     "U4": "describe an original video from available text; never claim unseen frames",
     "U6": "state only sourced event details; eligibility, dates and venue require separate downstream verification",
@@ -134,7 +134,8 @@ def _validate(data: object, sources: list[dict], content_type: str, locale: str)
     if locale != "en" and not re.search(r"[\u3400-\u9fff]", title + summary):
         return None
     output, used, ids, chapters = [], set(), set(), set()
-    for block in blocks:
+    headings = {}
+    for position, block in enumerate(blocks):
         if not isinstance(block, dict):
             return None
         bid, text, kind = block.get("block_id"), _text(block.get("text"), 1200), block.get("kind")
@@ -166,8 +167,15 @@ def _validate(data: object, sources: list[dict], content_type: str, locale: str)
             if (not isinstance(chapter_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", chapter_id)
                     or not _text(chapter_title, 100)):
                 return None
+            if chapter_id in chapters and (output[-1].get("chapter_id") != chapter_id
+                                           or headings[chapter_id] != chapter_title.strip()):
+                return None
+            headings[chapter_id] = chapter_title.strip()
             chapters.add(chapter_id)
         elif chapter_id is not None or chapter_title is not None:
+            return None
+        elif content_type == "U2" and ((kind == "summary" and position != len(blocks) - 1)
+                                       or (kind == "intro" and chapters)):
             return None
         ids.add(bid)
         used.update(indices)
