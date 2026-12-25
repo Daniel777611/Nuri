@@ -351,39 +351,6 @@ struct AlphaEventTranslations {
 }
 #endif
 
-// Figma P01. Only the push tab uses this dock. Navigation still belongs to AlphaWorkspace.
-struct PushHomeDock: View {
-    let language: ForYouLanguage
-    let select: (Int) -> Void
-
-    var body: some View {
-        let icons = ["Home", "Chat", "Bell", "Community"]
-        let labels = [language.copy("Home", "首页", "首頁"), language.copy("Chat", "对话", "對話"),
-                      language.pageTitle, language.copy("Community", "社区", "社區")]
-        let keys = ["home", "chat", "push", "community"]
-        HStack(spacing: 0) {
-            ForEach(icons.indices, id: \.self) { index in
-                if index > 0 { Spacer(minLength: 0) }
-                Button { select(index) } label: {
-                    Image("PushP01" + icons[index]).resizable().frame(width: 26, height: 26)
-                        .frame(maxWidth: 72).frame(height: 46).contentShape(Rectangle())
-                        .background(index == 2 ? Color.white.opacity(0.66) : .clear, in: Capsule())
-                }
-                .buttonStyle(.plain).accessibilityLabel(labels[index])
-                .accessibilityAddTraits(index == 2 ? .isSelected : [])
-                .accessibilityIdentifier("nuri-tab-" + keys[index])
-            }
-        }
-        .padding(.horizontal, 12).frame(maxWidth: 346).frame(height: 56)
-        .background(.ultraThinMaterial, in: Capsule())
-        .background(Color(red: 1, green: 254/255, blue: 252/255).opacity(0.78), in: Capsule())
-        .shadow(color: ForYouColor.plum.opacity(0.10), radius: 7, y: 5)
-        .padding(.horizontal, 28)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("nuri-tab-bar")
-    }
-}
-
 private enum PushFilter: String, CaseIterable {
     case all, articles, podcasts, videos, events
 
@@ -2361,7 +2328,7 @@ private struct ForYouCover: View {
     }
 }
 
-private enum ForYouColor {
+enum ForYouColor {
     static let action = Color(red: 115 / 255, green: 92 / 255, blue: 132 / 255)
     static let sourcePaper = Color(red: 1, green: 250 / 255, blue: 242 / 255)
     static let ink = Color(red: 74 / 255, green: 69 / 255, blue: 77 / 255)

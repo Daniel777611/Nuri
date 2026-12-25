@@ -1,0 +1,53 @@
+private extension ForYouDetail {
+    @MainActor
+    func runDetailFixture() async {
+        typealias F = RouteFixture
+        guard !F.touch else { return }
+        guard F.expectsReader, F.hits("open") == 1, F.hits("reader", add: true) == 1,
+              item.reference.itemID == F.expectedID, !openListening,
+              item.reference.kind == (F.isVideo ? .dailyVideo : (F.scenario == "personal" ? .personalized : .dailyPost))
+        else {
+            F.mark(false, "unexpected or repeated reader \(item.reference.itemID)")
+            return
+        }
+        for _ in 0..<250 {
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            guard !loading else { continue }
+            guard F.hits("detail-after-open") == 1 else {
+                F.mark(false, "wrong number of detail requests \(F.hits("detail-after-open"))")
+                return
+            }
+            if F.scenario == "failedDetail" {
+                guard displayedArticle == nil, error != nil, !recordedOpen else {
+                    F.mark(false, "failed route substituted content or recorded a read")
+                    return
+                }
+            } else {
+                guard let article = displayedArticle, recordedOpen, article.isReading,
+                      article.item.reference.itemID == F.expectedID,
+                      article.item.reference.kind == item.reference.kind,
+                      article.item.title == (F.isVideo ? F.videoTitle : F.title(F.expectedID)) else {
+                    F.mark(false, "reader content mismatch \(displayedArticle?.item.reference.itemID ?? "-")")
+                    return
+                }
+                if F.scenario == "personal" {
+                    guard F.hits("personal-context") == 1, item.reference.recommendationID == F.recommendationID,
+                          item.reference.sessionID == F.sessionID else {
+                        F.mark(false, "missing recommendation and session context")
+                        return
+                    }
+                }
+                if F.scenario == "reader" {
+                    F.mark(true, "reader=\(article.item.reference.itemID) title=\(article.item.title)")
+                    return
+                }
+            }
+            // Keep the real full-screen presentation stable before tapping Back.
+            do { try await Task.sleep(nanoseconds: 550_000_000) } catch { return }
+            _ = F.hits("closed", add: true)
+            exitReader()
+            return
+        }
+        F.mark(false, "reader timeout")
+    }
+}

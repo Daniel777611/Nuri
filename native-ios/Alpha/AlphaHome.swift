@@ -603,21 +603,13 @@ private struct AlphaWorkspace: View {
             return allCases
 #endif
         }
-        var isSocial: Bool {
-#if NURI_PUBLIC
-            return false
-#else
-            return self == .community
-#endif
-        }
-
         var icon: String {
             switch self {
-            case .home: return "AlphaHomeTabHome"
-            case .chat: return "AlphaHomeTabChat"
-            case .updates: return "AlphaHomeTabPush"
+            case .home: return "PushP01Home"
+            case .chat: return "PushP01Chat"
+            case .updates: return "PushP01Bell"
 #if !NURI_PUBLIC
-            case .community: return "AlphaHomeTabCommunity"
+            case .community: return "PushP01Community"
 #endif
             }
         }
@@ -652,7 +644,7 @@ private struct AlphaWorkspace: View {
 
     private let ink = Color(red: 74 / 255, green: 69 / 255, blue: 77 / 255)
     private let muted = Color(red: 112 / 255, green: 106 / 255, blue: 116 / 255)
-    private let coral = Color(red: 235 / 255, green: 129 / 255, blue: 131 / 255)
+    private let selectedTabColor = Color(red: 236 / 255, green: 121 / 255, blue: 133 / 255)
     private let profilePurple = Color(red: 115 / 255, green: 92 / 255, blue: 132 / 255)
 
     var body: some View {
@@ -660,16 +652,12 @@ private struct AlphaWorkspace: View {
             NavigationView {
                 workspacePage
                     .safeAreaInset(edge: .bottom, spacing: 0) {
-#if NURI_PUBLIC
-                        if tab != .chat { navigation(bottomInset: geometry.safeAreaInsets.bottom) }
-#else
-                        if tab == .updates {
-                            PushHomeDock(language: ForYouLanguage(languageCode)) { index in
-                                let destination = Tab.visible[index]
-                                if destination == .chat { openChat() } else { tab = destination }
-                            }.padding(.bottom, max(20, geometry.safeAreaInsets.bottom - 14))
-                        } else if tab != .chat { navigation(bottomInset: geometry.safeAreaInsets.bottom) }
-#endif
+                        if tab != .chat {
+                            navigation
+                                // Keep the carousel and Community pager clear of the shared dock.
+                                .padding(.top, tab == .updates ? 0 : 18)
+                                .padding(.bottom, max(20, geometry.safeAreaInsets.bottom - 14))
+                        }
                     }
                     .ignoresSafeArea(.container, edges: tab == .chat ? [] : .bottom)
             }
@@ -1035,39 +1023,34 @@ private struct AlphaWorkspace: View {
         return copy("想聊的时候，Nuri 都在", "想聊的時候，Nuri 都在", "Nuri is here when you want to talk")
     }
 
-    private func navigation(bottomInset: CGFloat) -> some View {
+    // P01 dock. The SVGs include the Push selection colors, so tint every
+    // icon from the active tab rather than retaining the bell's original pink.
+    private var navigation: some View {
         HStack(spacing: 0) {
             ForEach(Tab.visible, id: \.self) { item in
+                if item != Tab.visible.first { Spacer(minLength: 0) }
+                let selected = tab == item
                 Button {
                     if item == .chat { openChat() } else { tab = item }
                 } label: {
-                    Image(item.icon)
-                        .renderingMode(.template)
-                        .resizable().scaledToFit()
-                        .foregroundStyle(tab == item ? coral : ink)
-                        .frame(width: 32, height: 32)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .background(tab == item ? Color.white.opacity(0.4) : .clear, in: Capsule())
+                    Image(item.icon).renderingMode(.template).resizable()
+                        .frame(width: 26, height: 26)
+                        .foregroundStyle(selected ? selectedTabColor : ink)
+                        .frame(maxWidth: 72).frame(height: 46).contentShape(Rectangle())
+                        .background(selected ? Color.white.opacity(0.66) : .clear, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(tabLabel(item))
-                .accessibilityAddTraits(tab == item ? .isSelected : [])
+                .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier(item.accessibilityID)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background {
-            Capsule().fill(.ultraThinMaterial)
-            Capsule().fill(.white.opacity(tab.isSocial ? 0.4 : 0.5))
-        }
-        .shadow(color: .black.opacity(tab.isSocial ? 0.12 : 0.125),
-                radius: tab.isSocial ? 8 : 10, y: tab.isSocial ? 0 : 4)
-        .frame(maxWidth: 328)
-        .padding(.horizontal, 24)
-        .padding(.top, 18)
-        .padding(.bottom, max(21, bottomInset - 13))
+        .padding(.horizontal, 12).frame(maxWidth: 346).frame(height: 56)
+        .background(.ultraThinMaterial, in: Capsule())
+        .background(Color(red: 1, green: 254/255, blue: 252/255).opacity(0.78), in: Capsule())
+        .shadow(color: ForYouColor.plum.opacity(0.10), radius: 7, y: 5)
+        .padding(.horizontal, 28)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nuri-tab-bar")
     }
 
