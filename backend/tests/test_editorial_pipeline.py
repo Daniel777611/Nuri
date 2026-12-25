@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from backend import main, runtime
+from backend.feed import daily_video as dv
 from backend.feed import daily_post as dp, daily_summary as ds, editorial as ed
 from backend.feed import editorial_art as art, editorial_writer as writer, push_policy as policy, push_content
 from backend.nuri_core import reviewed_content
@@ -164,6 +165,28 @@ def test_unfulfillable_slot_stops_before_image_generation(editorial):
                                            text="Check this first", source_indices=[0]))
     assert editorial.compile() is None
     art.illustrate.assert_not_awaited()
+
+
+def test_video_guide_metadata_only_and_same_edition_on_home_and_detail(editorial, monkeypatch):
+    plan = editorial.plan
+    plan.concern = "private family text"
+    video = "abcdef01234"
+    card = dict(id="v", video_id=video, title="Reading together", source_url=dv.watch_url(video),
+                description="Read together and pause to listen. " * 3, locale="en")
+    editorial.draft.update(summary="Share a story.", blocks=[dict(kind="guide", text="Read and pause.")])
+    assert asyncio.run(dv._write_guide(card, plan, "en"))
+    assert "private family text" not in repr(writer.write_edition.call_args)
+    assert writer.write_edition.await_count == 1
+    monkeypatch.setattr(dv, "get_daily_video", AsyncMock(return_value={"state": "ready", "card": card}))
+    monkeypatch.setattr(dv, "get_card", AsyncMock(return_value=card))
+    home = asyncio.run(main.get_daily_video(uid="fixture"))["card"]
+    detail = asyncio.run(main.get_daily_video_by_id("v", uid="fixture"))["card"]
+    assert detail == home and home["push_template"] == "U4"
+    assert [b["kind"] for b in home["blocks"]] == ["guide", "summary"]
+    assert {c["scope"] for c in home["citations"]} == {"description"}
+    assert home["thumbnail_url"] == dv.thumbnail_url(video)
+    assert len({c["citation_id"] for c in home["citations"]}) == 2
+    assert push_content.enrich("daily_video", dict(card, summary="Different."))["content_version"] != home["content_version"]
 
 
 def test_chapter_headings_spoken_once(editorial, monkeypatch):

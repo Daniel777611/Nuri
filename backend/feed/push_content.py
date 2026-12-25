@@ -194,10 +194,21 @@ def enrich(kind: str, original: dict) -> dict:
                 block("guide", row.get("chinese_guide") or row.get("description"), [sid])
     elif template == "U4":
         if card.get("video_id") and daily_video.video_id_of(card.get("source_url")) == card["video_id"]:
-            primary = source({"url": card["source_url"], "title": card.get("title")})
+            primary = source({"url": card["source_url"], "title": card.get("title"),
+                              "source_version": card.get("guide_source_version")})
         if primary:
             card["guide_scope"] = "description"
             block("guide", card.get("key_points") or card.get("summary"), [primary])
+            if sources[primary]["source_version"]:
+                if not card.get("key_points") or not card.get("summary"):
+                    raise HTTPException(409, "PUSH_CONTENT_UNAVAILABLE")
+                block("summary", card["summary"], [primary])
+                for part in blocks:
+                    key = "cit_" + digest(primary, sources[primary]["source_version"], part["block_id"])
+                    part["citation_ids"].append(key)
+                    citations.append({**sources[primary], "citation_id": key, "anchor": card["source_url"],
+                                      "block_id": part["block_id"], "scope": "description"})
+                card["thumbnail_url"] = daily_video.thumbnail_url(card["video_id"])
     elif template == "U6":
         card["location"] = _location(card)
         if card.get("event_source_verified") is True:

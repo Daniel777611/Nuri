@@ -63,8 +63,10 @@ def test_only_testing_alpha_even_if_flags_set(client, monkeypatch):
     ("youtube", "item", ITEM["url"], "www.youtube.com/watch?v=Abc_123-XYZ"),
     ("youtube", "creator", PROFILE["url"], "www.youtube.com/@fixture"),
     ("instagram", "item", "https://instagram.com/reel/Abc123/?igsh=demo", "www.instagram.com/reel/Abc123"),
+    ("instagram", "item", "https://instagram.com/p/Abc123/a-play-idea?hl=en", "www.instagram.com/p/Abc123"),
     ("instagram", "creator", "https://instagram.com/studio.demo/", "www.instagram.com/studio.demo"),
     ("facebook", "item", "https://m.facebook.com/studio/posts/12345?fbclid=demo", "www.facebook.com/studio/posts/12345"),
+    ("facebook", "item", "https://facebook.com/studio/posts/demo-slug/12345", "www.facebook.com/studio/posts/demo-slug/12345"),
     ("facebook", "item", "https://facebook.com/story.php?id=120&story_fbid=324", "www.facebook.com/story.php?story_fbid=324&id=120"),
     ("facebook", "creator", "https://www.facebook.com/profile.php?id=1234", "www.facebook.com/profile.php?id=1234"),
     ("xiaohongshu", "item", "https://www.xiaohongshu.com/discovery/item/" + "a"*24, "www.xiaohongshu.com/explore/" + "a"*24),
@@ -90,6 +92,8 @@ def test_scope_and_canonicalization(client, platform, scope, url, canonical):
     {"url": "https://youtu.be/Abc_123-XYZ?access_token=private"}, {"url": "https://localhost/foo"},
     {"url": "https://instagram.com/explore/", "scope": "creator", "platform": "instagram"},
     {"url": "https://facebook.com/groups/x", "scope": "creator", "platform": "facebook"},
+    {"url": "https://facebook.com/groups/demo/posts/1", "scope": "creator", "platform": "facebook"},
+    {"url": "https://instagram.com/p/Abc123/extra/path", "platform": "instagram"},
     {"url": "https://xhslink.com/abc", "platform": "xiaohongshu"},
     {"title": "   "}, {"topic": ""}, {"stage": ""}, {"age_max_months": 3},
     {"age_min_months": True}, {"age_min_months": -1}, {"age_max_months": None},
@@ -121,3 +125,11 @@ def test_human_proposal_never_grants_eligibility(client, candidate, proposal):
 ])
 def test_review_cannot_expand_scope_or_skip_evidence(client, changes):
     assert client.post(ROOT + "/review-preview", json={**REVIEW, **changes}).status_code == 422
+
+
+def test_blocked_links_and_malformed_json_fail_closed(client, monkeypatch):
+    monkeypatch.setattr(pool.daily_post, "is_blocked", lambda url: "Abc_123-XYZ" in url)
+    assert preview(client).status_code == 422
+    assert client.post(ROOT + "/review-preview", json=REVIEW).status_code == 422
+    malformed = client.post(ROOT + "/preview", content='{"private":', headers={"content-type": "application/json"})
+    assert malformed.status_code == 422 and "private" not in malformed.text

@@ -124,13 +124,16 @@ def _item(platform: str, host: str, path: str, query: dict) -> str | None:
         if match:
             return "https://www.xiaohongshu.com/explore/" + match[1].lower()
     elif platform == "instagram":
-        match = re.fullmatch(r"/(?:[a-zA-Z0-9_.]+/)?(p|reel|reels|tv)/([a-zA-Z0-9_-]{5,})", path)
+        match = re.fullmatch(r"/(?:[a-zA-Z0-9_.]+/)?(p|reel|reels|tv)/([a-zA-Z0-9_-]{5,})(?:/[\w-]+)?", path)
         if match:
-            return f"https://www.instagram.com/{match[1]}/{match[2]}"
+            return daily_post.canonical_post_url(f"https://www.instagram.com/{match[1]}/{match[2]}")
     elif platform == "facebook":
         base = "https://www.facebook.com" + path
-        if re.fullmatch(r"/(?:groups/[\w.-]+/(?:posts|permalink)/[0-9]+|[\w.-]+/(?:posts|videos)/[a-zA-Z0-9_-]+|reel/[0-9]+)", path):
-            return base
+        if re.fullmatch(
+            r"/(?:groups/[\w.-]+/(?:posts|permalink)/[0-9]+|reel/[0-9]+|"
+            r"[\w.-]+/(?:posts|videos)/(?:[a-zA-Z0-9_-]+|[\w-]+/[0-9]+))", path
+        ):
+            return daily_post.canonical_post_url(base)
         if path in ("/story.php", "/permalink.php") and all(
             re.fullmatch(r"[0-9]+", query.get(key, "")) for key in ("story_fbid", "id")
         ):

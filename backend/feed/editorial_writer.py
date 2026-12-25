@@ -69,7 +69,7 @@ TYPE_RULE = {
     "U1": "1-4 illustrated actions or tips; only use step for a sourced action. No images on intro or caution.",
     "U2": "1-4 contiguous chapters, one image on each first section. No images on intro or final summary. Attribute first-person experiences; never generalize.",
     "U3": "describe why an original podcast may help; never reconstruct its transcript",
-    "U4": "describe an original video from available text; never claim unseen frames",
+    "U4": "one short guide block and a fuller summary based on the public description alone. Never claim to have watched the video, invent scenes or reconstruct a transcript.",
     "U6": "state only sourced event details; eligibility, dates and venue require separate downstream verification",
 }
 

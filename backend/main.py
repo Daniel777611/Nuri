@@ -2020,7 +2020,11 @@ async def get_daily_video(
     backend/feed/daily_video.py."""
     # `locale` is the app's current language; the card's text is translated
     # into it on first view and kept (daily_video.ensure_locale).
-    return await feed_daily_video.get_daily_video(uid, tz, locale=locale)
+    result = await feed_daily_video.get_daily_video(uid, tz, locale=locale)
+    if (runtime.alpha_features_available() and result.get("state") == "ready"
+            and (result.get("card") or {}).get("guide_source_version")):
+        return {**result, "card": push_content.enrich("daily_video", result["card"])}
+    return result
 
 
 @api.get("/feed/daily-video/{row_id}")

@@ -159,7 +159,9 @@ function Intake(props: Props) {
       change={url => edit({ url })} max={2048} />
     <Text style={s.hint}>{creator
       ? "整位博主只扩大可选作品范围。不会自动采集，每篇作品仍需单独核验和审核。"
-      : "请粘贴公开作品的完整网址。仅检查链接格式，不会访问来源。"}</Text>
+      : draft.platform === "youtube"
+        ? "支持 YouTube 的 watch 和 youtu.be 视频链接，不含播放列表或 Shorts。仅检查格式，不访问视频。"
+        : "请粘贴公开作品的完整网址。仅检查链接格式，不会访问来源。"}</Text>
     <Field label={creator ? "博主名称" : "作品题目"} value={draft.title} change={title => edit({ title })} max={180} />
     <Field label="主题" hint="例如亲子阅读" value={draft.topic} change={topic => edit({ topic })} max={80} />
     <Field label="适用阶段" hint="例如幼儿期、学龄前" value={draft.stage} change={stage => edit({ stage })} max={80} />

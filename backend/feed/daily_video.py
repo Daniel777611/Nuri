@@ -940,6 +940,23 @@ async def get_daily_video(
     return {**base, "state": "ready", "card": public_card(row, nickname=nickname, locale=locale)}
 
 
+async def _write_guide(card, plan, locale):
+    """Only public video metadata goes to the writer. Never infer a transcript."""
+    from backend.feed import editorial_writer, push_content
+
+    source = {"url": card["source_url"], "title": card["title"], "text": card["description"]}
+    draft = await editorial_writer.write_edition(
+        sources=[source], content_type="U4", locale=locale, topic=source["title"][:120])
+    if not draft:
+        return False
+    guide = "\n".join(b["text"] for b in draft["blocks"] if b["kind"] == "guide")
+    if not guide or not push_policy.eligible_text(plan, guide + "\n" + draft["summary"]):
+        return False
+    card.update(summary=draft["summary"], key_points=guide, guide_scope="description",
+                guide_source_version=push_content.digest(source), author_kind="nuri")
+    return True
+
+
 async def _generate(user_id, children, profile, day, store, now) -> tuple[Optional[dict], Optional[dp.Plan]]:
     from backend.feed import signals as feed_signals
 
@@ -952,6 +969,9 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
     plans = await dp.plans_for_today(user_id, children, profile, day, now, context=context, locale=locale,
                                      standing=standing, budget_left=budget_left)
 
+    from backend.feed import editorial
+    use_writer = (editorial.enabled() and runtime.aoai and context.get("external_research_allowed")
+                  and context.get("state") != "privacy_off")
     mode = push_policy.catalog_mode()
     catalog = await push_policy.catalog() if plans and mode in {"reviewed", "dual"} else None
     started = time.monotonic()
@@ -1004,12 +1024,19 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
                         card["display_title"] = translated.get("display_title") or card["display_title"]
                     except Exception as exc:
                         print(f"[warn] daily video title translation failed: {type(exc).__name__}")
-                try:
-                    card["key_points"] = await anyio.to_thread.run_sync(
-                        lambda: write_key_points(card, plan.concern, locale)
-                    )
-                except Exception as exc:
-                    print(f"[warn] daily video key points failed: {type(exc).__name__}")
+                if use_writer and plan.shared_search and plan.decision and plan.decision.get("personal"):
+                    if (len((candidate.description or "").strip()) < 60
+                            or len(candidate.title.strip()) < 4):
+                        continue
+                    if not await _write_guide(card, plan, locale):
+                        return None, plan
+                else:
+                    try:
+                        card["key_points"] = await anyio.to_thread.run_sync(
+                            lambda: write_key_points(card, plan.concern, locale)
+                        )
+                    except Exception as exc:
+                        print(f"[warn] daily video key points failed: {type(exc).__name__}")
                 if plan.decision and not push_policy.eligible_text(plan, push_policy.card_text(card)):
                     continue
                 plan.source = origin
