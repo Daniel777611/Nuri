@@ -23,6 +23,54 @@ def enabled():
     return runtime.alpha_features_available() and os.getenv("NURI_PUSH_EDITORIAL", "1") == "1"
 
 
+def valid_edition(edition, sources):
+    """The generated route must never accept a preview, pending review or withdrawn source."""
+    if (not isinstance(edition, dict) or not isinstance(sources, list) or not sources or edition.get("preview")
+            or edition.get("publishable") is False or edition.get("issues")
+            or edition.get("review_flags") or edition.get("reviewFlags")
+            or edition.get("publication_status") or edition.get("publication")
+            or edition.get("status") or edition.get("withdrawn")):
+        return False
+    for s in sources:
+        if (not isinstance(s, dict) or not s.get("source_version") or not s.get("title")
+                or s.get("origin") not in {"curated", "web"} or not editorial_writer._public_url(s.get("url"))
+                or s.get("status", "available") != "available" or s.get("display_allowed", True) is not True):
+            return False
+    if len({s["url"] for s in sources}) != len(sources):
+        return False
+    blocks = edition.get("blocks")
+    if not isinstance(blocks, list) or not blocks:
+        return False
+    for pos, block in enumerate(blocks):
+        if (not isinstance(block, dict) or not isinstance(block.get("kind"), str)
+                or not isinstance(block.get("text"), str) or not block["text"].strip()):
+            return False
+        indices = block.get("source_indices")
+        if (not isinstance(indices, list) or not indices
+                or any(type(i) is not int or not 0 <= i < len(sources) for i in indices)
+                or len(indices) != len(set(indices))):
+            return False
+        if ((block.get("kind") == "intro" and pos)
+                or (block.get("kind") in {"caution", "summary"} and pos != len(blocks) - 1)):
+            return False
+    if "subtype" in edition:
+        template = edition.get("template")
+        subtype = edition["subtype"]
+        kinds = {b.get("kind") for b in blocks}
+        if (not isinstance(template, str) or not isinstance(subtype, str)
+                or subtype not in editorial_writer.SUBTYPES.get(template, ())
+                or not kinds <= editorial_writer.KINDS[template]):
+            return False
+        if template == "U1":
+            steps = [b for b in blocks if b["kind"] == "step"]
+            if subtype == "visual_steps":
+                return bool(steps) and all(b.get("heading") and b.get("image_required") for b in steps)
+            return not steps and "tip" in kinds
+        if "section" not in kinds or blocks[-1]["kind"] != "summary":
+            return False
+    return True
+
+
 async def _choose(role, model, task, candidates, limit):
     """The model may select eligible indices; it can never expand scope."""
     if not candidates or not runtime.aoai:
@@ -68,7 +116,7 @@ async def prioritize(plans):
     return [plans[winner]] + plans[:winner] + plans[winner + 1:]
 
 
-async def collect(plan, rows, locale, exclude, now, *, allow_web):
+async def collect(plan, rows, locale, exclude, now, *, allow_web, minimum=2):
     reviewed, refs = [], {}
     if rows:
         for row in push_policy.reviewed(rows, plan, locale, now, {"U1", "U2"}):
@@ -78,9 +126,9 @@ async def collect(plan, rows, locale, exclude, now, *, allow_web):
                                           row["summary_zh"], locale))
                 refs[url] = push_policy.review_ref(row)
     web = []
-    if allow_web and (rows is None or push_policy.catalog_mode() == "dual"):
+    if (allow_web or plan.shared_search) and (rows is None or push_policy.catalog_mode() == "dual"):
         try:
-            web = await ds.find_sources(plan, locale, exclude)
+            web = await ds.find_sources(plan, locale, exclude, cache_only=not allow_web)
         except dp.search_budget.SearchBudgetSpent:
             if not reviewed:
                 raise
@@ -98,7 +146,7 @@ async def collect(plan, rows, locale, exclude, now, *, allow_web):
                 continue
             seen.add(key)
             sources.append(src)
-    if len(sources) < 2:
+    if len(sources) < minimum:
         return [], {}
     options = [{"topic": ds.topic_of(plan, locale), "host": urlsplit(s.url).hostname,
                 "title": s.title, "excerpt": s.text[:450]} for s in sources[:12]]
@@ -109,8 +157,11 @@ async def collect(plan, rows, locale, exclude, now, *, allow_web):
 
 
 async def compile_card(plan, rows, locale, exclude, standing, now, *, allow_web, template):
-    sources, refs = await collect(plan, rows, locale, exclude, now, allow_web=allow_web)
-    if len(sources) < 2:
+    sources, refs = await collect(plan, rows, locale, exclude, now, allow_web=allow_web,
+                                  minimum=1 if template == "U2" else 2)
+    # A single independently attributable account can support an experience,
+    # never a cross-source synthesis. Do not add an unrelated second work.
+    if not sources or (len(sources) < 2 and template != "U2"):
         return None
     edition = await editorial_writer.write_edition(
         sources=[{"url": s.url, "title": s.title, "text": s.text} for s in sources],
@@ -119,13 +170,13 @@ async def compile_card(plan, rows, locale, exclude, standing, now, *, allow_web,
         return None
     blocks = edition["blocks"]
     used = sorted({i for b in blocks for i in b["source_indices"]})
-    if len(used) < 2:
+    if len(used) < 2 and (template != "U2" or edition.get("subtype") != "experience"):
         return None
     selected = [sources[i] for i in used]
     for b in blocks:
         b["source_indices"] = [used.index(i) for i in b["source_indices"]]
     body = "\n".join([edition["title"], edition["summary"], edition["podcast_script"],
-                      *(b["text"] for b in blocks)])
+                      *(text for b in blocks for text in (b.get("heading"), b.get("chapter_title"), b["text"]) if text)])
     if not push_policy.eligible_text(plan, body):
         return None
     if standing and await anyio.to_thread.run_sync(
@@ -139,15 +190,18 @@ async def compile_card(plan, rows, locale, exclude, standing, now, *, allow_web,
                "takeaway_sources": [[i + 1 for i in p["source_indices"]] for p in points],
                "caution": "\n".join(b["text"] for b in blocks if b["kind"] == "caution")}
     card = ds.build_card(summary, plan, locale=locale)
-    assets = await editorial_art.attach(blocks, template)
-    if not assets:
-        return None
-    plan.review = tuple(refs[s.url] for s in selected if s.url in refs)
-    plan.source = "reviewed" if len(plan.review) == len(selected) else "mixed" if plan.review else "search"
-    card.update(author_kind="nuri", _edition={**edition, "template": template, "art": assets})
     for i, source in enumerate(card["sources"]):
         source["origin"] = "curated" if selected[i].url in refs else "web"
         source["source_version"] = digest(selected[i].url, selected[i].text)
+    edition = {**edition, "template": template}
+    if not valid_edition(edition, card["sources"]):
+        return None
+    edition["art"] = await editorial_art.attach(blocks, template)
+    if editorial_art.checked(edition) is None:
+        return None
+    plan.review = tuple(refs[s.url] for s in selected if s.url in refs)
+    plan.source = "reviewed" if len(plan.review) == len(selected) else "mixed" if plan.review else "search"
+    card.update(author_kind="nuri", _edition=edition)
     return card
 
 
@@ -155,7 +209,7 @@ async def history_available(row):
     if not runtime.alpha_features_available():
         return False
     sources = row["card"].get("sources", [])
-    if not sources or any(dp.is_blocked(s["url"]) for s in sources):
+    if not valid_edition(row["card"].get("_edition"), sources) or any(dp.is_blocked(s["url"]) for s in sources):
         return False
     selected = {s["url"] for s in sources if s.get("origin") == "curated"}
     if not selected:
@@ -167,26 +221,28 @@ async def history_available(row):
 
 def render(card, edition):
     """Project an owner-loaded, stored edition. Never expose private blobs in JSON."""
+    if not valid_edition(edition, card.get("sources")):
+        raise HTTPException(409, "PUSH_CONTENT_UNAVAILABLE")
     result = reader_delivery.ProjectedCard(card)
     cid = content_id("daily_post", card["id"])
     srcs = [{"source_id": "src_" + digest(s["url"]), "url": s["url"], "title": s["title"],
              "source_version": s["source_version"], "origin": s["origin"]} for s in card["sources"]]
     assets, blocks, citations = [], [], []
-    by_block = {a["block_id"]: a for a in edition["art"]}
-    if len(by_block) != len(edition["art"]) or len({a["asset_id"] for a in by_block.values()}) != len(by_block):
+    by_block = editorial_art.checked(edition)
+    if by_block is None:
         raise HTTPException(409, "PUSH_CONTENT_UNAVAILABLE")
+    template = edition["template"]
+    subtype = edition.get("subtype") or ("synthesis" if template == "U2" else
+        "visual_steps" if any(b["kind"] == "step" for b in edition["blocks"]) else "quick_tip")
+    legacy = "subtype" not in edition
     label = "AI illustration" if card["locale"] == "en" else "AI 示意图"
     for block in edition["blocks"]:
         art = by_block.get(block["block_id"])
-        if block.get("image_required") and not art:
-            raise HTTPException(409, "PUSH_CONTENT_UNAVAILABLE")
         if art:
-            if not editorial_art.decode(art):
-                raise HTTPException(409, "PUSH_CONTENT_UNAVAILABLE")
             path = f"/api/feed/daily-post/{card['id']}/assets/{art['asset_id']}"
-            assets.append({k: v for k, v in art.items() if k != "data"} | {
+            assets.append({k: art[k] for k in ("asset_id", "width", "height", "block_id", "role")} | {
                 "url": "https://nuri-git-testing-backend-alpha-ordashtech.vercel.app" + path,
-                "requires_auth": True, "origin": "ai_generated", "caption": label, "alt": block["text"],
+                "requires_auth": True, "origin": "ai_generated", "caption": label, "alt": block["text"][:360],
                 "display_allowed": True, "generated": True,
                 "license": "nuri_generated", "source_id": None})
         citation_ids = []
@@ -196,29 +252,35 @@ def render(card, edition):
             citations.append({**src, "citation_id": ref, "anchor": src["url"], "scope": "source",
                               "block_id": block["block_id"]})
             citation_ids.append(ref)
+        section = block.get("chapter_id")
+        title = block.get("chapter_title")
+        if not legacy and section and blocks and blocks[-1]["section_id"] == section:
+            title = None
         blocks.append({"block_id": block["block_id"], "kind": block["kind"], "text": block["text"],
-                       "heading": block.get("chapter_title") or "",
-                       "section_id": block.get("chapter_id"), "section_title": block.get("chapter_title"),
-                       "visual_required": bool(art), "citation_ids": citation_ids,
+                       "heading": block.get("heading") or title or "",
+                       "section_id": section, "section_title": title,
+                       "visual_required": bool(art) if legacy else bool(block.get("image_required")),
+                       "citation_ids": citation_ids,
                        "source_ids": [srcs[i]["source_id"] for i in block["source_indices"]],
                        "asset_ids": [art["asset_id"]] if art else []})
 
-    if not assets or len(assets) != len(by_block):
-        raise HTTPException(409, "PUSH_CONTENT_UNAVAILABLE")
     spoken = [edition["title"]]
     previous = None
     for block in blocks:
-        if block["heading"] and block["section_id"] != previous:
+        if block["heading"] and (not block["section_id"] or block["section_id"] != previous):
             spoken.append(block["heading"])
         spoken.append(block["text"])
         previous = block["section_id"]
-    result.update(content_id=cid, content_version="ver_" + digest(cid, blocks, srcs, assets,
-                  edition["title"], edition["summary"], edition["podcast_script"]),
-                  title=edition["title"], summary=edition["summary"], push_template=edition["template"],
-                  subtype=("synthesis" if edition["template"] == "U2" else
-                           "visual_steps" if any(b["kind"] == "step" for b in blocks) else "quick_tip"),
+    cover = next((a["asset_id"] for a in assets if a["role"] in {"intro_illustration", "step_illustration"}), None)
+    # Preserve the stored edition identity for existing links and narration.
+    version = [cid, blocks, srcs, assets, edition["title"], edition["summary"], edition["podcast_script"]]
+    if not legacy:
+        version.extend([subtype, cover])
+    result.update(content_id=cid, content_version="ver_" + digest(*version),
+                  title=edition["title"], summary=edition["summary"], push_template=template,
+                  subtype=subtype,
                   blocks=blocks, assets=assets, source_index=srcs, source_status="available",
-                  citations=citations, cover_asset_id=assets[0]["asset_id"], cover_aspect="7:4",
+                  citations=citations, cover_asset_id=cover, cover_aspect="7:4" if cover else None,
                   podcast_script=edition["podcast_script"],
                   read_aloud_text="\n".join(spoken))
     return result

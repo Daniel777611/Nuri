@@ -91,7 +91,8 @@ async def render(kind, card):
     cid = content_id(kind, card["id"], card.get("recommendation_id"), card.get("content_category"))
     locale = card.get("preferred_locale") or card.get("locale")
     try:
-        edition = projection(row, cid, {"daily_post": "U1", "learning_card": "U2"}[kind], locale)
+        template = card.get("push_template", "U1") if kind == "daily_post" else "U2"
+        edition = projection(row, cid, template, locale)
         if kind == "learning_card" and not any(
                 r.get("kind") == "article" and r.get("url") == row["canonical_url"]
                 for r in card.get("resources") or []):
@@ -110,14 +111,15 @@ async def render(kind, card):
 async def daily_candidate(rows, plan, locale, exclude, standing, now):
     from backend.feed import daily_post, daily_summary, push_policy
 
-    for candidate in push_policy.reviewed(rows, plan, locale, now, {"U1"}):
+    for candidate in push_policy.reviewed(rows, plan, locale, now, {"U1", "U2"}):
+        template = candidate["content_type"]
         url = candidate["canonical_url"]
         if url in exclude or daily_post.is_blocked(url):
             continue
         ref = _ref(candidate)
         row = await lookup(ref=ref)
         try:
-            dto = projection(row, candidate["content_id"], "U1", locale)
+            dto = projection(row, candidate["content_id"], template, locale)
         except ValueError:
             continue
         blocks = dto["blocks"]
@@ -130,10 +132,11 @@ async def daily_candidate(rows, plan, locale, exclude, standing, now):
         plan.source, plan.review = "reviewed", (push_policy.review_ref(row),)
         # Legacy envelope for existing list/notification consumers. The actual
         # reader is re-resolved from the current view when opened.
-        return {"reader_ref": ref, "format": "summary", "locale": locale, "source_url": url,
+        return {"reader_ref": ref, "push_template": template,
+                "format": "summary", "locale": locale, "source_url": url,
                 "source_label": candidate.get("publisher_name") or "", "headline": dto["title"],
                 "question": dto["title"], "situation": blocks[0]["text"], "takeaways": [
-                    b["text"] for b in blocks if b["kind"] == "step"], "caution": "",
+                    b["text"] for b in blocks if b["kind"] in {"tip", "step", "section"}], "caution": "",
                 "basis": plan.basis, "concern": plan.concern, "why_this": daily_summary.why_this(plan, locale)}
     return None
 

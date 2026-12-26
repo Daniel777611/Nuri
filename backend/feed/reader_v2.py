@@ -158,6 +158,7 @@ def project_reader(bundle: dict, *, content_id: str, preview: bool = False) -> d
     step_asset_owner: dict[str, str] = {}
     seen_sections: set[str] = set()
     last_section: str | None = None
+    section_title: str | None = None
     summary_seen = False
     speech: list[str] = [title]
 
@@ -246,6 +247,8 @@ def project_reader(bundle: dict, *, content_id: str, preview: bool = False) -> d
             })
             ordered_assets.append(asset_id)
         required = _get(raw, "visual_required", "visualRequired", default=False) is True
+        if required and not ordered_assets:
+            raise ReaderValidationError(f"block {block_id} needs an approved image")
         if kind == "step" and required:
             step_images = [aid for aid in ordered_assets if asset_index[aid]["role"] in _STEP_IMAGES]
             if not step_images:
@@ -267,6 +270,11 @@ def project_reader(bundle: dict, *, content_id: str, preview: bool = False) -> d
                     if section_id in seen_sections or not heading:
                         raise ReaderValidationError("U2 section group needs one stable headed anchor")
                     seen_sections.add(section_id)
+                    section_title = heading
+                elif heading:
+                    if heading != section_title:
+                        raise ReaderValidationError("conflicting headings for one section")
+                    heading = ""
                 last_section = section_id
             elif kind == "summary":
                 summary_seen = True

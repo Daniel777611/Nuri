@@ -27,21 +27,25 @@ KINDS = {
     "U4": {"intro", "guide", "summary"},  # video guide, not a video transcript
     "U6": {"intro", "activity", "caution"},
 }
+SUBTYPES = {"U1": {"quick_tip", "visual_steps"}, "U2": {"synthesis", "experience"}}
 SCHEMA = {
     "type": "object", "additionalProperties": False,
-    "required": ["title", "summary", "blocks", "podcast_script"],
+    "required": ["title", "summary", "blocks", "podcast_script", "subtype"],
     "properties": {
         "title": {"type": "string"}, "summary": {"type": "string"},
+        "subtype": {"type": ["string", "null"]},
         "podcast_script": {"type": "string"},
         "blocks": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
-            "required": ["block_id", "kind", "text", "source_indices", "image_required",
-                         "chapter_id", "chapter_title", "evidence_quotes"],
+            "required": ["block_id", "kind", "heading", "text", "source_indices",
+                         "image_required", "image_requested", "chapter_id", "chapter_title", "evidence_quotes"],
             "properties": {
                 "block_id": {"type": "string"}, "kind": {"type": "string"},
+                "heading": {"type": ["string", "null"]},
                 "text": {"type": "string"},
                 "source_indices": {"type": "array", "items": {"type": "integer"}},
                 "image_required": {"type": "boolean"},
+                "image_requested": {"type": "boolean"},
                 "chapter_id": {"type": ["string", "null"]},
                 "chapter_title": {"type": ["string", "null"]},
                 "evidence_quotes": {"type": "array", "items": {
@@ -61,13 +65,13 @@ Write in {language}. Content type {content_type}: {type_rule}
 Use only directly supported facts. Do not invent a parent experience, diagnosis, dose, age range, location, event time, recall notice, URL, media content or outcome.
 Every substantive block must cite zero-based source_indices and provide one exact evidence quote from each cited source. A quote is a private validation receipt, not display copy; do not copy long passages into display text or podcast_script.
 If the sources cannot support a useful, safe, complete piece, return empty title, summary, blocks and script. Do not pad or ask for more source calls.
-U1 is a complete short action reader, U2 is a complete explanation/experience with sections and a separate summary, U3 guides an existing podcast, U4 guides an existing video, U6 describes a sourced event. U5 is playback of an existing content ID and has no separate draft.
+U1 subtype quick_tip is a useful short answer without mandatory illustrations; subtype visual_steps has titled action steps and EVERY step requires its own reviewed illustration later. U2 subtype synthesis compares evidence and conditions; subtype experience attributes actual sourced people and limits, never invents an interview or first-person episode. U2 can have text-only chapters. Its first section has chapter_id and chapter_title; later paragraphs in the same chapter repeat chapter_id and set chapter_title to null. End with a separately sourced summary. U3 guides an existing podcast, U4 guides an existing video, U6 describes a sourced event. U5 is playback of an existing content ID and has no separate draft.
 The podcast_script is original spoken narration of this draft only, not a transcript of external media. Keep it brief; omit buttons, citations and links.
-Return exactly the JSON schema. chapter_id and chapter_title are null outside U2 sections; image_required means a reviewed illustration is needed later, never assert one exists."""
+Return exactly the JSON schema. heading is only for a U1 step; chapter_id and chapter_title are null outside U2 sections. image_required is a hard step illustration requirement, never a claim an image exists. image_requested is an OPTIONAL editorial image request and may only be true on the first intro block; never use it to satisfy image_required. Never assert a source image is licensed or available."""
 
 TYPE_RULE = {
-    "U1": "1-4 illustrated actions or tips; only use step for a sourced action. No images on intro or caution.",
-    "U2": "1-4 contiguous chapters, one image on each first section. No images on intro or final summary. Attribute first-person experiences; never generalize.",
+    "U1": "Choose quick_tip for a source-backed short tip without required pictures, or visual_steps for ordered actions where each titled step needs its own picture. Optional intro cover is not a step picture.",
+    "U2": "Choose synthesis for evidence comparison or experience for sourced personal narratives. Use contiguous titled chapters, with untitled continuation paragraphs and an independent summary. Chapters may have no images; a first intro may request an optional cover.",
     "U3": "describe why an original podcast may help; never reconstruct its transcript",
     "U4": "one short guide block and a fuller summary based on the public description alone. Never claim to have watched the video, invent scenes or reconstruct a transcript.",
     "U6": "state only sourced event details; eligibility, dates and venue require separate downstream verification",
@@ -122,13 +126,32 @@ def _numbers_supported(copy: str, evidence: str) -> bool:
 
 
 def _validate(data: object, sources: list[dict], content_type: str, locale: str) -> dict | None:
-    if not isinstance(data, dict):
+    # A provider can ignore response_format. Never silently discard a status,
+    # review decision or publication claim outside the editorial draft schema.
+    if not isinstance(data, dict) or not data.keys() <= SCHEMA["properties"].keys():
         return None
     title, summary = _text(data.get("title"), 120), _text(data.get("summary"), 480)
     script = _text(data.get("podcast_script"), 2400)
     blocks = data.get("blocks")
-    if not title or not summary or not script or not isinstance(blocks, list) or not 1 <= len(blocks) <= 12:
+    if not title or not summary or not script or not isinstance(blocks, list) or not 1 <= len(blocks) <= 20:
         return None
+    supplied_subtype = data.get("subtype")
+    has_subtype = "subtype" in data
+    if has_subtype and supplied_subtype is not None and not isinstance(supplied_subtype, str):
+        return None
+    if content_type in SUBTYPES:
+        # Old drafts had neither subtype nor headings. Infer the layout only
+        # for that legacy shape; new model drafts must declare their subtype.
+        subtype = supplied_subtype if has_subtype else (
+            ("visual_steps" if any(isinstance(b, dict) and b.get("kind") == "step" for b in blocks) else "quick_tip")
+            if content_type == "U1" else "synthesis"
+        )
+        if subtype not in SUBTYPES[content_type]:
+            return None
+    elif supplied_subtype is not None:
+        return None
+    else:
+        subtype = None
     if locale == "en" and not re.search(r"[A-Za-z]", title + summary):
         return None
     if locale != "en" and not re.search(r"[\u3400-\u9fff]", title + summary):
@@ -136,7 +159,8 @@ def _validate(data: object, sources: list[dict], content_type: str, locale: str)
     output, used, ids, chapters = [], set(), set(), set()
     headings = {}
     for position, block in enumerate(blocks):
-        if not isinstance(block, dict):
+        if (not isinstance(block, dict)
+                or not block.keys() <= SCHEMA["properties"]["blocks"]["items"]["properties"].keys()):
             return None
         bid, text, kind = block.get("block_id"), _text(block.get("text"), 1200), block.get("kind")
         indices, quotes = block.get("source_indices"), block.get("evidence_quotes")
@@ -150,7 +174,8 @@ def _validate(data: object, sources: list[dict], content_type: str, locale: str)
             return None
         cited = set()
         for evidence in quotes:
-            if not isinstance(evidence, dict):
+            if (not isinstance(evidence, dict)
+                    or not evidence.keys() <= SCHEMA["properties"]["blocks"]["items"]["properties"]["evidence_quotes"]["items"]["properties"].keys()):
                 return None
             index, quote = evidence.get("source_index"), evidence.get("quote")
             if (type(index) is not int or index not in indices or index in cited
@@ -163,15 +188,43 @@ def _validate(data: object, sources: list[dict], content_type: str, locale: str)
         if not _numbers_supported(text, " ".join(sources[i]["text"] for i in indices)):
             return None
         chapter_id, chapter_title = block.get("chapter_id"), block.get("chapter_title")
+        heading = block.get("heading")
+        image_requested = block.get("image_requested", False)
+        if (content_type in {"U1", "U2"}
+                and ((kind == "intro" and position != 0)
+                     or (kind == "caution" and position != len(blocks) - 1))):
+            return None
+        if (type(image_requested) is not bool or (image_requested and (position != 0 or kind != "intro"))
+                or (block["image_required"] and image_requested)):
+            return None
+        if content_type == "U1" and kind == "step":
+            if subtype != "visual_steps" or not block["image_required"]:
+                return None
+            if heading is None and not has_subtype:
+                # Legacy drafts did not have a heading field. Use the first
+                # clause of their own sourced step, never invent a new claim.
+                heading = re.split(r"[，,。.!?？；;:]", text, maxsplit=1)[0]
+            heading = _text(heading, 100)
+            if not heading:
+                return None
+        elif heading not in (None, ""):
+            return None
+        if block["image_required"] and (content_type != "U1" or kind != "step"):
+            return None
         if content_type == "U2" and kind == "section":
-            if (not isinstance(chapter_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", chapter_id)
-                    or not _text(chapter_title, 100)):
+            if not isinstance(chapter_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", chapter_id):
                 return None
-            if chapter_id in chapters and (output[-1].get("chapter_id") != chapter_id
-                                           or headings[chapter_id] != chapter_title.strip()):
-                return None
-            headings[chapter_id] = chapter_title.strip()
-            chapters.add(chapter_id)
+            if chapter_id in chapters:
+                if (output[-1].get("chapter_id") != chapter_id
+                        or chapter_title not in (None, "", headings[chapter_id])):
+                    return None
+                chapter_title = None
+            else:
+                chapter_title = _text(chapter_title, 100)
+                if not chapter_title:
+                    return None
+                headings[chapter_id] = chapter_title
+                chapters.add(chapter_id)
         elif chapter_id is not None or chapter_title is not None:
             return None
         elif content_type == "U2" and ((kind == "summary" and position != len(blocks) - 1)
@@ -180,18 +233,23 @@ def _validate(data: object, sources: list[dict], content_type: str, locale: str)
         ids.add(bid)
         used.update(indices)
         item = {"block_id": bid, "kind": kind, "text": text,
-                "source_indices": indices[:], "image_required": block["image_required"]}
+                "source_indices": indices[:], "image_required": block["image_required"],
+                "image_requested": image_requested}
+        if heading and content_type == "U1" and kind == "step":
+            item["heading"] = heading
         if kind == "section":
-            item.update(chapter_id=chapter_id, chapter_title=chapter_title.strip())
+            item.update(chapter_id=chapter_id, chapter_title=chapter_title)
         output.append(item)
     if not _numbers_supported(" ".join((title, summary, script)), " ".join(sources[i]["text"] for i in used)):
         return None
-    if (content_type == "U1" and not any(row["kind"] in {"step", "tip"} for row in output)
+    if (content_type == "U1" and subtype == "visual_steps" and not any(row["kind"] == "step" for row in output)
+            or content_type == "U1" and subtype == "quick_tip" and not any(row["kind"] == "tip" for row in output)
             or content_type == "U2" and (not chapters or output[-1]["kind"] != "summary")
             or content_type == "U6" and not any(row["kind"] == "activity" for row in output)
             or len(sources) > 1 and len(used) < 2):
         return None
-    return {"title": title, "summary": summary, "blocks": output, "podcast_script": script}
+    return {"title": title, "summary": summary, "subtype": subtype,
+            "blocks": output, "podcast_script": script}
 
 
 async def write_edition(*, sources: list[dict], locale: str, content_type: str, topic: str) -> dict | None:

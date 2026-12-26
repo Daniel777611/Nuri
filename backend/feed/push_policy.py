@@ -85,9 +85,12 @@ def related(topics):
 def card_text(card):
     fields = ("title", "display_title", "description", "key_points", "post_topic",
               "headline", "question", "situation", "excerpt", "summary")
+    edition = card.get("_edition") or {}
     return "\n".join(str(v) for v in [
         *(card.get(k) for k in fields), *(card.get("takeaways") or []),
         *(s.get("title") for s in card.get("sources") or [] if isinstance(s, dict)),
+        edition.get("podcast_script"),
+        *(b.get(k) for b in edition.get("blocks", []) for k in ("heading", "chapter_title", "text")),
     ] if v)
 
 
@@ -330,9 +333,10 @@ async def current(uid, row, kind, day, now):
     from backend.feed import reader_delivery
 
     if kind == "daily_post" and "_edition" in (row.get("card") or {}):
-        from backend.feed import editorial_art
+        from backend.feed import editorial, editorial_art
         edition = row["card"]["_edition"]
-        if (not edition.get("art") or not all(editorial_art.decode(a) for a in edition["art"])
+        if (not editorial.valid_edition(edition, row["card"].get("sources"))
+                or editorial_art.checked(edition) is None
                 or any(dp.is_blocked(s["url"]) for s in row["card"].get("sources", []))):
             return False
     if kind == "daily_post" and reader_delivery.enabled() and not (row.get("card") or {}).get("reader_ref"):
@@ -393,7 +397,8 @@ async def review_current(decision, plan, card, now):
             return False
         row = await reader_delivery.lookup(ref=card["reader_ref"])
         try:
-            dto = reader_delivery.projection(row, card["reader_ref"]["content_id"], "U1", card.get("locale"))
+            dto = reader_delivery.projection(row, card["reader_ref"]["content_id"],
+                                             card.get("push_template", "U1"), card.get("locale"))
         except (ValueError, KeyError, TypeError):
             return False
         if tuple(decision.get("review") or ()) != (review_ref(row),):

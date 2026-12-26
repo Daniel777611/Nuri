@@ -139,7 +139,7 @@ async def _quietly(fn, what: str):
 
 async def search(
     kind: str, query: str, lang: str, fetch: Callable[[], Awaitable[list]],
-    *, now: Optional[datetime] = None, shared: bool = True,
+    *, now: Optional[datetime] = None, shared: bool = True, cache_only: bool = False,
 ) -> list:
     """Results for these words: from the pool while fresh, else one budgeted
     provider request whose results then go into the pool.
@@ -159,6 +159,8 @@ async def search(
         await _quietly(lambda: _bump(sb, kind, lang, key, int(row.get("uses") or 0)), "count")
         return from_json(row.get("results"))
 
+    if cache_only:
+        return []
     try:
         await search_budget.spend(kind)
         _count_one()

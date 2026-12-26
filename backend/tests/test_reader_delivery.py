@@ -100,6 +100,28 @@ def test_unbound_draft_not_in_strict_shelf(monkeypatch):
     assert cards == [] and not persist.await_count
 
 
+def test_daily_longform_rechecks_publication(monkeypatch):
+    edition = row(_u2())
+    plan = dp.Plan("profile", "test", age_months=14, need_id="language")
+    monkeypatch.setattr(rd, "enabled", lambda: True)
+    monkeypatch.setattr(rd, "lookup", AsyncMock(return_value=edition))
+    monkeypatch.setattr(push_policy, "reviewed", lambda rows, plan, locale, now, types:
+                        [edition] if "U2" in types else [])
+    monkeypatch.setattr(push_policy, "catalog", AsyncMock(return_value=[edition]))
+    now = datetime.now(timezone.utc)
+    card = asyncio.run(rd.daily_candidate([edition], plan, "zh-CN", set(), [], now))
+    assert card["push_template"] == "U2"
+    dto = asyncio.run(rd.render("daily_post", dict(card, id="r1")))
+    assert dto["subtype"] == "experience" and len(dto["blocks"]) == 14
+    decision = {"review": list(plan.review)}
+    assert asyncio.run(push_policy.review_current(decision, plan, card, now))
+    edition["bundle"]["publication"]["editorial_review"] = "pending"
+    assert not asyncio.run(push_policy.review_current(decision, plan, card, now))
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(rd.render("daily_post", dict(card, id="r1")))
+    assert error.value.status_code == 409
+
+
 def test_pinned_shelf_click_cold_cache_owner_and_review(monkeypatch):
     from backend import memstore, stores
     from backend.tests.test_recommendation_snapshots import _SettingsSupabase

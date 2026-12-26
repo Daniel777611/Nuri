@@ -1992,7 +1992,8 @@ async def daily_post_asset(row_id: str, asset_id: str, uid: str = Depends(_req_u
         row = await anyio.to_thread.run_sync(lambda: store.load_by_id(uid, row_id))
         if (row and row.get("status") == "ready" and (row.get("card") or {}).get("_edition")
                 and await editorial.history_available(row)):
-            for asset in ((row.get("card") or {}).get("_edition") or {}).get("art", []):
+            bindings = editorial_art.checked(row["card"]["_edition"])
+            for asset in (bindings or {}).values():
                 if asset.get("asset_id") == asset_id and (data := editorial_art.decode(asset)):
                     return Response(data, media_type="image/jpeg", headers={
                         "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
@@ -8741,7 +8742,7 @@ async def health(request: Request):
             report["push_slots"] = push_service.five_daily.COUNT
             from backend.feed import editorial
             report["push_catalog"] = push_policy.catalog_mode()
-            report["push_editorial"] = "dual-reader-v1" if editorial.enabled() else "off"
+            report["push_editorial"] = "dual-reader-v2" if editorial.enabled() else "off"
         report["alpha_feature_usage"] = runtime.alpha_features_available()
     return report
 

@@ -1806,19 +1806,22 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
     catalog = await push_policy.catalog() if plans else None
     xt.emit("内容来源选择", "ok", mode=push_policy.catalog_mode(),
             reviewed_available=bool(catalog), reader=bool(reader_delivery.enabled()))
-    if (plans and editorial.enabled() and runtime.aoai and not reader_delivery.enabled()
-            and context.get("external_research_allowed") and context.get("state") != "privacy_off"):
-        shortlist = [p for p in plans if p.shared_search and p.decision and p.decision.get("personal")]
-        if shortlist:
-            ranked = await editorial.prioritize(shortlist)
-            # A single editorial attempt per claimed day; never trigger one
-            # image batch per fallback topic. Keep the old reader envelope.
-            choice = ranked[0]
-            kind = editorial.reader_template(choice)
-            async with asyncio.timeout(85):
-                card = await editorial.compile_card(choice, catalog, locale, exclude, standing, now,
-                                                    allow_web=True, template=kind)
-            return card, choice
+    if plans and editorial.enabled() and not reader_delivery.enabled():
+        # Only the policy's public, fixed-vocabulary topics may enter the writer.
+        # With research off, use approved sources / fresh shared cache only.
+        shortlist = [p for p in plans if p.shared_search and p.decision]
+        if not shortlist or not runtime.aoai or context.get("state") == "unavailable":
+            xt.emit("图文编排", "skip", reason="source_unavailable")
+            return None, plans[0]
+        personal = (context.get("external_research_allowed") is True
+                    and context.get("state") != "privacy_off" and all(p.decision.get("personal") for p in shortlist))
+        choice = (await editorial.prioritize(shortlist))[0] if personal else shortlist[0]
+        kind = editorial.reader_template(choice)
+        async with asyncio.timeout(85):
+            card = await editorial.compile_card(choice, catalog, locale, exclude, standing, now,
+                                                allow_web=bool(personal and budget_left), template=kind)
+        xt.emit("图文编排", "ok" if card else "skip", count=len((card or {}).get("_edition", {}).get("blocks", [])))
+        return card, choice
     started = time.monotonic()
     refused: Optional[Exception] = None
     for index, plan in enumerate(plans):

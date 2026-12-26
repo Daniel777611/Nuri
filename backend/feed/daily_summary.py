@@ -165,10 +165,11 @@ def to_sources(results, *, query: str, exclude_urls: set[str] = frozenset()) -> 
 
 # ── Searching ────────────────────────────────────────────────────────────────
 
-async def _search(scope: str, query: str, lang: str, domains: Sequence[str], *, shared: bool) -> list:
+async def _search(scope: str, query: str, lang: str, domains: Sequence[str], *, shared: bool,
+                  cache_only: bool = False) -> list:
     """One budgeted search through the shared pool. The scope is part of the
     pool key: "[xhs] 18个月 挑食" and "[web] 18个月 挑食" are different results."""
-    if not query or not os.getenv("TAVILY_API_KEY"):
+    if not query or (not cache_only and not os.getenv("TAVILY_API_KEY")):
         return []
     from backend.search_tavily import TavilySearchProvider
     from backend.websearch import SearchRequest
@@ -176,23 +177,24 @@ async def _search(scope: str, query: str, lang: str, domains: Sequence[str], *, 
     lang = "zh" if lang == "zh" else "en"
     return await search_pool.search("post", f"[{scope}] {query}", lang, lambda: TavilySearchProvider().fetch(
         SearchRequest(query=query, lang=lang, include_domains=tuple(domains), max_results=SEARCH_RESULTS)
-    ), shared=shared)
+    ), shared=shared, cache_only=cache_only)
 
 
-def searches_for(plan: dp.Plan, locale: str) -> list:
+def searches_for(plan: dp.Plan, locale: str, *, cache_only: bool = False) -> list:
     """Two per plan, as the one-post card had: Xiaohongshu and the open web in
     Chinese; parent posts on Meta and the open web in English."""
+    options = {"shared": plan.shared_search, "cache_only": cache_only}
     if locale != "en" and plan.query_zh:
-        return [_search("xhs", plan.query_zh, "zh", XHS_DOMAINS, shared=plan.shared_search),
-                _search("web", plan.query_zh, "zh", (), shared=plan.shared_search)]
+        return [_search("xhs", plan.query_zh, "zh", XHS_DOMAINS, **options),
+                _search("web", plan.query_zh, "zh", (), **options)]
     if plan.query_en:
-        return [_search("meta", plan.query_en, "en", dp.META_DOMAINS, shared=plan.shared_search),
-                _search("web", plan.query_en, "en", (), shared=plan.shared_search)]
+        return [_search("meta", plan.query_en, "en", dp.META_DOMAINS, **options),
+                _search("web", plan.query_en, "en", (), **options)]
     return []
 
 
-async def find_sources(plan: dp.Plan, locale: str, exclude_urls: set[str]) -> list[Source]:
-    batches = await dp.run_searches(searches_for(plan, locale))
+async def find_sources(plan: dp.Plan, locale: str, exclude_urls: set[str], *, cache_only: bool = False) -> list[Source]:
+    batches = await dp.run_searches(searches_for(plan, locale, cache_only=cache_only))
     merged = []
     for i in range(max((len(b) for b in batches), default=0)):
         merged.extend(b[i] for b in batches if i < len(b))

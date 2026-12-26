@@ -84,14 +84,20 @@ def test_one_configured_async_model_call_with_grounded_multisource_output(fake):
     original = deepcopy(SOURCES)
     result = _write()
     assert result == {"title": "清洗和试温的两步", "summary": "两份来源分别支持清洗与放凉。",
+                      "subtype": "visual_steps",
                       "blocks": [{"block_id": "step-1", "kind": "step",
+                                  "heading": "先清洗食材",
                                   "text": "先清洗食材，再确认已煮软。",
-                                  "source_indices": [0, 1], "image_required": True}],
+                                  "source_indices": [0, 1], "image_required": True,
+                                  "image_requested": False}],
                       "podcast_script": "先清洗食材，煮软后放凉，再给孩子少量尝试。"}
     assert SOURCES == original and len(client.calls) == 1
     call = client.calls[0]
     assert call["model"] == "gpt-5.5" and call["store"] is False
     assert call["response_format"]["json_schema"]["strict"] is True
+    schema = call["response_format"]["json_schema"]["schema"]
+    assert "subtype" in schema["required"]
+    assert {"heading", "image_requested", "chapter_title"} <= set(schema["properties"]["blocks"]["items"]["required"])
     assert client.options["max_retries"] == 0
     assert json.loads(call["messages"][1]["content"])["sources"] == SOURCES
     assert usage[0][0][:2] == ("feed.editorial_writer", "gpt-5.5")
@@ -173,6 +179,117 @@ def test_u2_cannot_reopen_a_chapter_or_change_its_title(fake):
         assert _write(content_type="U2") is None
     client.data = _draft([section, dict(section, block_id="more"), next_section, end])
     assert _write(content_type="U2") is not None
+
+
+def test_u1_quick_tip_needs_no_image_but_visual_steps_need_titled_hard_images(fake):
+    client, _usage = fake
+    tip = _block("tip", "tip", text="先观察食材软硬，再决定是否继续。")
+    client.data = dict(_draft([tip]), subtype="quick_tip")
+    result = _write()
+    assert result["subtype"] == "quick_tip"
+    assert result["blocks"][0]["image_required"] is False
+    intro = dict(_block("intro", "intro"), heading=None, image_requested=True)
+    step = dict(_block("step", "step"), heading="检查软硬", image_requested=False)
+    client.data = dict(_draft([intro, step]), subtype="visual_steps")
+    result = _write()
+    assert result["blocks"][0]["image_requested"] is True
+    assert result["blocks"][1]["heading"] == "检查软硬"
+    assert result["blocks"][1]["image_required"] is True
+    for invalid in [dict(step, heading=None), dict(step, image_required=False),
+                    dict(step, image_requested=True)]:
+        client.data = dict(_draft([intro, invalid]), subtype="visual_steps")
+        assert _write() is None
+    client.data = dict(_draft([step]), subtype="quick_tip")
+    assert _write() is None
+    client.data["subtype"] = ""
+    assert _write() is None
+
+
+def test_u2_four_chapters_fourteen_blocks_and_optional_first_intro_cover(fake):
+    client, _usage = fake
+    intro = dict(_block("intro", "intro"), image_requested=True)
+    sections = []
+    for chapter, count in enumerate((3, 3, 4, 2), start=1):
+        for paragraph in range(count):
+            sections.append(dict(_block(f"s{chapter}-{paragraph}", "section"),
+                                 chapter_id=f"s{chapter}",
+                                 chapter_title=f"第{chapter}章" if paragraph == 0 else None))
+    end = _block("end", "summary", text="先依据材料选一种可试的回应。")
+    client.data = dict(_draft([intro, *sections, end]), subtype="experience")
+    result = _write(content_type="U2")
+    assert result and result["subtype"] == "experience" and len(result["blocks"]) == 14
+    assert result["blocks"][0]["image_requested"] is True
+    assert [b["chapter_title"] for b in result["blocks"] if b["kind"] == "section"] == [
+        "第1章", None, None, "第2章", None, None, "第3章", None, None, None, "第4章", None,
+    ]
+    assert result["blocks"][-1]["kind"] == "summary"
+    client.data["subtype"] = "synthesis"
+    client.data["blocks"][0]["image_requested"] = False
+    assert _write(content_type="U2") is not None
+    client.data["blocks"][1]["image_requested"] = True
+    assert _write(content_type="U2") is None
+    client.data["blocks"][1]["image_requested"] = False
+    client.data["blocks"][2]["evidence_quotes"][0]["quote"] = "invented first person account"
+    assert _write(content_type="U2") is None
+
+
+def test_u2_repeated_legacy_chapter_title_is_displayed_once(fake):
+    client, _usage = fake
+    first = dict(_block("first", "section"), chapter_id="chapter-1", chapter_title="缘起")
+    second = dict(_block("second", "section"), chapter_id="chapter-1", chapter_title="缘起")
+    client.data = _draft([first, second, _block("end", "summary")])
+    result = _write(content_type="U2")
+    assert result["blocks"][0]["chapter_title"] == "缘起"
+    assert result["blocks"][1]["chapter_title"] is None
+
+
+@pytest.mark.parametrize("extra", [
+    {"status": "approved"},
+    {"reviewFlags": []},
+    {"publication": {"status": "published"}},
+    {"preview": True},
+    {"withdrawn": False},
+])
+def test_unrecognized_approval_or_publication_fields_are_rejected(fake, extra):
+    client, _usage = fake
+    client.data = {**_draft(), **extra}
+    assert _write() is None
+
+
+def test_unrecognized_nested_review_fields_are_rejected(fake):
+    client, _usage = fake
+    data = _draft()
+    data["blocks"][0]["publication"] = "approved"
+    client.data = data
+    assert _write() is None
+    data = _draft()
+    data["blocks"][0]["evidence_quotes"][0]["reviewFlags"] = ["passed"]
+    client.data = data
+    assert _write() is None
+
+
+def test_u1_intro_only_first_and_caution_only_last(fake):
+    client, _usage = fake
+    intro = _block("intro", "intro")
+    step = _block("step", "step")
+    caution = _block("caution", "caution")
+    client.data = _draft([intro, step, caution])
+    assert _write() is not None
+    for blocks in ([step, intro], [intro, intro, step], [caution, step],
+                   [intro, caution, step]):
+        client.data = _draft(blocks)
+        assert _write() is None
+
+
+def test_u2_intro_only_first_even_before_first_chapter(fake):
+    client, _usage = fake
+    intro = _block("intro", "intro")
+    section = dict(_block("section", "section"), chapter_id="chapter-1", chapter_title="开头")
+    end = _block("end", "summary")
+    client.data = _draft([intro, section, end])
+    assert _write(content_type="U2") is not None
+    client.data = _draft([intro, dict(intro, block_id="intro-2"), section, end])
+    assert _write(content_type="U2") is None
 
 
 @pytest.mark.parametrize("content_type,kind", [("U3", "guide"), ("U4", "guide"), ("U6", "activity")])

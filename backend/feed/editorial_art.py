@@ -15,7 +15,7 @@ from PIL import Image, ImageOps
 from backend import runtime, llm_usage
 
 # Frame sizes in the Nuri push UX file, not source-media dimensions.
-FRAMES = {"step": (339, 226), "chapter": (338, 251), "podcast": (128, 128),
+FRAMES = {"intro": (338, 251), "step": (339, 226), "chapter": (338, 251), "podcast": (128, 128),
           "video": (338, 250), "activity": (338, 259), "product": (106, 106)}
 IMAGE_LIMIT = 160_000
 MAX_IMAGES = 4
@@ -49,7 +49,7 @@ def decode(asset: dict) -> bytes | None:
 
 async def illustrate(text: str, slot: str) -> dict | None:
     # Do not manufacture an "original" cover, product identity, photo or evidence.
-    if slot not in {"step", "chapter", "activity"} or not text.strip() or not runtime.aoai:
+    if slot not in {"intro", "step", "chapter", "activity"} or not text.strip() or not runtime.aoai:
         return None
     model = os.getenv("NURI_PUSH_ILLUSTRATOR", "gpt-image-1-mini")
     before = time.monotonic()
@@ -72,30 +72,74 @@ async def illustrate(text: str, slot: str) -> dict | None:
     return result
 
 
+def slot_for(template: str, block: dict, position: int) -> str | None:
+    if position == 0 and block["kind"] == "intro":
+        return "intro"
+    if template == "U1" and block["kind"] in {"step", "tip"}:
+        return "step"
+    if template == "U2" and block["kind"] in {"paragraph", "section"}:
+        return "chapter"
+    return None
+
+
+def checked(edition: dict) -> dict | None:
+    """Use one binding rule for generation, same-day reuse, delivery and private reads."""
+    if not isinstance(edition, dict):
+        return None
+    blocks, assets = edition.get("blocks"), edition.get("art")
+    if not isinstance(blocks, list) or not blocks or not isinstance(assets, list) or len(assets) > MAX_IMAGES:
+        return None
+    template = edition.get("template")
+    by_block, seen = {}, set()
+    for a in assets:
+        if (not isinstance(a, dict) or not isinstance(a.get("block_id"), str)
+                or a["block_id"] in by_block or not decode(a) or a["asset_id"] in seen
+                or a.get("display_allowed", True) is not True
+                or a.get("status", "available") != "available"
+                or ("review_status" in a and a["review_status"] != "approved")
+                or not all(type(a.get(k)) is int and a[k] > 0 for k in ("width", "height"))):
+            return None
+        by_block[a["block_id"]] = a
+        seen.add(a["asset_id"])
+    ids = set()
+    for pos, b in enumerate(blocks):
+        if (not isinstance(b, dict) or not isinstance(b.get("block_id"), str)
+                or not b["block_id"] or b["block_id"] in ids or not b.get("kind")):
+            return None
+        ids.add(b["block_id"])
+        art = by_block.get(b["block_id"])
+        if art:
+            slot = slot_for(template, b, pos)
+            if not slot or art.get("role") != slot + "_illustration":
+                return None
+        elif b.get("image_required") or b["kind"] == "step":
+            return None
+    return by_block if ids.issuperset(by_block) else None
+
+
 async def attach(blocks: list[dict], template: str) -> list[dict] | None:
-    slots = []
-    chapter_seen = set()
-    for block in blocks:
-        kind = block["kind"]
-        if kind in {"intro", "summary", "caution"}:
-            if block.get("image_required"):
+    """None rejects a draft; [] is a valid, intentionally text-only edition."""
+    required, optional = [], []
+    for pos, block in enumerate(blocks):
+        slot = slot_for(template, block, pos)
+        if block.get("image_required") or block["kind"] == "step":
+            if not slot:
+                return None
+            required.append((block, slot))
+        elif slot and (block.get("image_requested") or (
+                "image_required" not in block and slot == "chapter"
+                and (not pos or blocks[pos - 1].get("chapter_id") != block.get("chapter_id")))):
+            optional.append((block, slot))
+    if len(required) > MAX_IMAGES:
+        return None
+    slots = (required + optional)[:MAX_IMAGES]
+    images = await asyncio.gather(*(illustrate(b["text"], slot) for b, slot in slots))
+    assets, seen = [], set()
+    for i, ((block, slot), asset) in enumerate(zip(slots, images)):
+        if not asset or not decode(asset) or asset["asset_id"] in seen:
+            if i < len(required):
                 return None
             continue
-        if template == "U1" and kind in {"step", "tip"}:
-            slots.append((block, "step"))
-        elif template == "U2" and kind in {"paragraph", "section"}:
-            chapter = block.get("chapter_id")
-            if chapter not in chapter_seen or block.get("image_required"):
-                slots.append((block, "chapter"))
-                chapter_seen.add(chapter)
-        elif block.get("image_required"):
-            return None
-    if not 1 <= len(slots) <= MAX_IMAGES:
-        return None
-    results = await asyncio.gather(*(illustrate(b["text"], slot) for b, slot in slots))
-    if any(not row for row in results) or len({row["asset_id"] for row in results}) != len(results):
-        return None
-    for (block, slot), asset in zip(slots, results):
-        block["image_required"] = True
-        asset.update(role=slot + "_illustration", block_id=block["block_id"])
-    return results
+        seen.add(asset["asset_id"])
+        assets.append({**asset, "role": slot + "_illustration", "block_id": block["block_id"]})
+    return assets
