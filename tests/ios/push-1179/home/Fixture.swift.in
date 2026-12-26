@@ -1,0 +1,244 @@
+import Foundation
+import UIKit
+import SwiftUI
+
+#if !targetEnvironment(simulator)
+#error("Route fixtures are simulator-only.")
+#endif
+
+@main
+struct AlphaApp: App {
+    init() {
+        precondition(Bundle.main.bundleIdentifier == "com.ordashtech.nuri.qa.route1179")
+        URLProtocol.registerClass(RouteFixture.self)
+        UserDefaults.standard.set(true,
+                                  forKey: Alpha0Style.consentKey(RouteFixture.owner))
+    }
+    var body: some Scene {
+        WindowGroup {
+            AlphaHome().environment(\.openURL, OpenURLAction { _ in .discarded })
+        }
+    }
+}
+
+final class RouteFixture: URLProtocol {
+    typealias Row = [String: Any]
+    private static func argument(_ key: String) -> String {
+        let args = ProcessInfo.processInfo.arguments
+        guard let index = args.firstIndex(of: key), args.indices.contains(index + 1) else {
+            preconditionFailure("Missing simulator launch argument")
+        }
+        let value = args[index + 1]
+        precondition(value.range(of: "^[a-zA-Z0-9_-]{1,72}$", options: .regularExpression) != nil)
+        return value
+    }
+
+    static let scenario = argument("-RouteScenario")
+    static let touch = ["touch", "touchVideo", "touchNearby"].contains(scenario)
+    static let runID = argument("-RouteRun")
+    static let owner = "offline-" + runID
+    static let authorization = "qa-" + runID
+    static let account: Row = ["id": owner, "email": "demo@offline.invalid", "nickname": "示例家长",
+                               "language": "zh-CN", "onboarding_completed": true]
+    static let todayID = "article-today"
+    static let priorID = "article-yesterday"
+    static let goHome = Notification.Name("route-qa-go-home")
+    static let isVideo = ["videoBack", "yesterdayVideo", "afterWithdrawal"].contains(scenario)
+    static let videoID = scenario == "yesterdayVideo" ? "video-yesterday" : "video-today"
+    static let expectedID = isVideo ? videoID : (scenario == "yesterdayArticle" ? priorID
+        : (scenario == "personal" ? personalID : todayID))
+    static let expectsReader = !["nearby", "ordinaryTab"].contains(scenario)
+    static let expectedPath = isVideo ? "/feed/daily-video/" + videoID : (scenario == "personal"
+        ? "/feed/article-personal/detail" : "/feed/daily-post/" + expectedID)
+    static let topics = ["learn_picky_eating", "learn_sleep_routine", "learn_big_feelings"]
+    static let nextID = "article-next"
+    static let eventID = "activity-local"
+    static let sessionID = "qa-session"
+    static let recommendationID = "qa-recommendation"
+    static let videoTitle = "小兔子的一天"
+    static let personalID = "article-personal"
+    static let personalTitle = "和孩子一起发现树叶的颜色"
+    static let now = Date()
+    static let calendar = Calendar(identifier: .gregorian)
+    static func instant(_ offset: Int) -> Date {
+        guard offset != 0 else { return now.addingTimeInterval(-1) }
+        let start = calendar.date(byAdding: .day, value: offset, to: calendar.startOfDay(for: now))!
+        return calendar.date(bySettingHour: 16, minute: 20, second: 0, of: start)!
+    }
+    static func day(_ offset: Int, label: Bool = false) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone.current
+        f.dateFormat = label ? "yyyy年M月d日" : "yyyy-MM-dd"
+        return f.string(from: instant(offset))
+    }
+    static func stamp(_ offset: Int) -> String {
+        ISO8601DateFormatter().string(from: instant(offset))
+    }
+    static func title(_ id: String) -> String {
+        switch id {
+        case todayID: return "给小小探险家准备一场寻宝游戏"
+        case priorID: return "绘本里的小猫去了哪里？"
+        case personalID: return personalTitle
+        default: return "一起找找秋天的果实"
+        }
+    }
+    static func card(_ id: String) -> Row {
+        let offset = id == priorID ? -1 : 0
+        let url = "https://books.offline.invalid/story/" + id
+        return ["id": id, "headline": title(id), "title": title(id), "locale": "zh-CN",
+                "summary_source": "post", "source_url": url, "kind": "daily_post",
+                "sources": [["title": "故事画册", "url": url]],
+                "day": day(offset), "push_published_at": stamp(offset),
+                "takeaways": ["一起看看画面里藏着哪些线索。", "轮流说说接下来会发生什么。"]]
+    }
+    static func personal() -> Row {
+        ["id": personalID, "title": personalTitle, "template": "U2", "reading_minutes": 2,
+         "related_session_id": sessionID, "recommendation_id": recommendationID,
+         "summary": "合成的亲子阅读示例", "sections": [["body": "看看每片树叶的颜色和形状。"]],
+         "locale": "zh-CN", "push_published_at": stamp(0)]
+    }
+    static func event() -> Row {
+        let end = ISO8601DateFormatter().string(from: instant(1).addingTimeInterval(1800))
+        return ["id":eventID, "title":"亲子故事会", "kind":"dated_event", "event_source_verified":true,
+                "source_url":"https://library.offline.invalid/events/story-time",
+                "starts_at":stamp(1), "ends_at":end, "start_date":day(1), "end_date":day(1),
+                "time_zone":TimeZone.current.identifier, "venue_name":"示例图书馆", "address":"示例路 1 号",
+                "age_label":"2–5 岁", "match_reason":"适合亲子阅读", "description":"欢迎一起听绘本故事。"]
+    }
+    static func delivery(_ id: String) -> Row {
+        ["id": "notice-" + id, "kind": "daily_post", "sent_at": stamp(-1),
+         "title": title(id), "target": card(id)]
+    }
+
+    static func video() -> Row {
+        let offset = scenario == "yesterdayVideo" ? -1 : 0
+        return ["id":videoID, "video_id":"QA_VIDEO_01", "kind":"daily_video", "title":videoTitle,
+         "display_title":videoTitle, "concern":videoTitle, "headline":videoTitle,
+         "day":day(offset), "locale":"zh-CN", "push_published_at":stamp(offset),
+         "source_url":"https://www.youtube.com/watch?v=QA_VIDEO_01",
+         "summary":"小兔子今天都做了哪些事呢？", "channel":"离线示例"]
+    }
+    static func videoDelivery() -> Row {
+        ["id":"notice-video-yesterday", "kind":"daily_video", "sent_at":stamp(-1),
+         "title":videoTitle, "target":video()]
+    }
+
+    private static let lock = NSLock()
+    private static var counts: [String: Int] = [:]
+    private static var finished = false
+    static func hits(_ path: String, add: Bool = false) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        if add { counts[path, default: 0] += 1 }
+        return counts[path] ?? 0
+    }
+    static func mark(_ ok: Bool, _ detail: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard !finished else { return }
+        finished = true
+        let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("route-\(runID).txt")
+        let line = (ok ? "PASS " : "FAIL ") + scenario + " | " + detail + "\n"
+        try! line.write(to: file, atomically: true, encoding: .utf8)
+    }
+    static func configuration() -> URLSessionConfiguration {
+        let c = URLSessionConfiguration.ephemeral
+        c.protocolClasses = [RouteFixture.self]
+        c.urlCache = nil
+        c.urlCredentialStorage = nil
+        c.httpCookieStorage = nil
+        return c
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        if request.url?.path.hasPrefix("/api/feed/learn_") == true {
+            _ = Self.hits("topic-detail", add: true)
+        }
+        guard let url = request.url, url.host == "offline.invalid", url.scheme == "https",
+              url.path.hasPrefix("/api/"), url.port == nil, url.fragment == nil,
+              request.value(forHTTPHeaderField: "Authorization") == "Bearer " + Self.authorization else {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
+        let path = String(url.path.dropFirst(4))
+        _ = Self.hits(path, add: true)
+        let row: Row
+        var status = 200
+        let scenario = Self.scenario
+        let opened = Self.hits("open") > 0
+        switch (request.httpMethod ?? "GET") + " " + path {
+        case "GET /chat/main/preview": row = [:]
+        case "GET /chat/main/checkin": row = ["state":"ready", "line":"这几天孩子最喜欢读哪本书？"]
+        case "GET /feed/daily-post":
+            if Self.hits("gone") > 0 {
+                status = 410
+                row = [:]
+            } else if Self.hits("flaky") > 0 {
+                status = 503
+                row = [:]
+            } else if !opened && ["personal", "yesterdayArticle"].contains(scenario) {
+                row = ["state":"empty", "day":Self.day(0)]
+            } else {
+                // Change the returned post between the home card and the hub's
+                // refresh. The reader must not resolve a destination by index.
+                let changed = opened && ["failedDetail", "yesterdayArticle", "refresh"].contains(scenario)
+                row = ["state":"ready", "day":Self.day(0), "card":Self.card(changed ? Self.nextID : Self.todayID)]
+            }
+        case "GET /feed/daily-video":
+            if Self.hits("gone") > 0 {
+                row = ["state":"empty", "day":Self.day(0)]
+            } else if Self.hits("flaky") > 0 {
+                status = 503
+                row = [:]
+            } else if Self.touch || ["videoBack", "doubleTap", "homeRetention", "afterWithdrawal"].contains(scenario) {
+                row = ["state":"ready", "day":Self.day(0), "card":Self.video()]
+            } else {
+                row = ["state":"empty", "day":Self.day(0)]
+            }
+        case "GET /feed/personalized":
+            let items = scenario == "personal" ? [Self.personal()] : []
+            row = ["items":items, "generated_at":Self.stamp(0)]
+        case "GET /feed/local-activities":
+            row = ["state":"ready", "items":(Self.touch || scenario == "nearby") ? [Self.event()] : []]
+        case "GET /notifications":
+            var deliveries: [Row] = []
+            if scenario == "yesterdayArticle" { deliveries.append(Self.delivery(Self.priorID)) }
+            if scenario == "yesterdayVideo" { deliveries.append(Self.videoDelivery()) }
+            row = ["items":deliveries.map { $0.filter { $0.key != "target" } }]
+        case "GET /notifications/notice-article-yesterday": row = Self.delivery(Self.priorID)
+        case "GET /notifications/notice-video-yesterday": row = Self.videoDelivery()
+        case "GET /feed/daily-video/video-yesterday", "GET /feed/daily-video/video-today":
+            row = ["state":"ready", "day":Self.day(scenario == "yesterdayVideo" ? -1 : 0), "card":Self.video()]
+        case "GET /feed/daily-post/article-yesterday":
+            row = ["state":"ready", "day":Self.day(-1), "card":Self.card(Self.priorID)]
+        case "GET /feed/daily-post/article-today" where scenario == "failedDetail":
+            status = 404
+            row = ["detail":"Synthetic withdrawal"]
+        case "GET /feed/daily-post/article-today":
+            row = ["state":"ready", "day":Self.day(0), "card":Self.card(Self.todayID)]
+        case "GET /feed/article-personal/detail":
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            if query.contains(URLQueryItem(name: "session_id", value: Self.sessionID))
+                && query.contains(URLQueryItem(name: "recommendation_id", value: Self.recommendationID)) {
+                _ = Self.hits("personal-context", add: true)
+            }
+            row = Self.personal()
+        case "GET /push/feedback": row = ["items": [Row](), "has_more": false]
+        case "POST /feed/daily-post/article-today/events", "POST /feed/daily-post/article-yesterday/events",
+             "POST /feed/daily-video/video-today/events", "POST /feed/daily-video/video-yesterday/events",
+             "POST /recommendations/events": row = [:]
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        if opened && path == Self.expectedPath { _ = Self.hits("detail-after-open", add: true) }
+        let http = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                   headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: row))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
