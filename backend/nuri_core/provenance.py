@@ -49,6 +49,17 @@ class TurnTrace:
 
     def mark(self, name: str, started: float) -> None:
         self.timings[name] = int((time.perf_counter() - started) * 1000)
+        from backend import execution_trace as xt
+        stage = {
+            "family_core": "整理家庭档案", "safety": "安全规则检查", "family_enrich": "家庭记忆检索",
+            "outcome": "汇总历史反馈", "directives": "载入对话规则", "card": "关联来源卡片",
+            "state": "加载会话状态", "knowledge": "知识检索与路由", "dialogue": "编排回答",
+            "context": "组装回答上下文",
+        }.get(name)
+        if stage:
+            failed = self.facts.get(name + "_error")
+            xt.emit(stage, "fallback" if failed else "ok", elapsed_ms=self.timings[name],
+                    reason="子系统异常，采用备用结果" if failed else "阶段结束")
 
     def contributed(self, name: str, text: str) -> None:
         if text:
@@ -117,6 +128,8 @@ class _Stage:
         return self
 
     def __exit__(self, *_exc) -> bool:
+        if _exc and _exc[0]:
+            self._trace.note(**{self._name + "_error": _exc[0].__name__})
         self._trace.mark(self._name, self._started)
         return False
 

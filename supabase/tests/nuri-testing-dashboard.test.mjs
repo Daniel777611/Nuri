@@ -42,4 +42,19 @@ test("the test dashboard relays only permitted reads", async () => {
 
   assert.equal((await handle(request("chat_sessions?select=*"))).status, 200);
   assert.match(calls[1].url.searchParams.get("select"), /^id,user_id,/);
+
+  const base = "nuri_turn_traces?select=id,created_at,total_ms,facts";
+  const scope = "&pipeline=eq.admin_chat_v1&pipeline_version=eq.execution_v1";
+  const id = "5ec15b45-6056-40d4-ae9b-429d34173f11";
+  const stamp = "2026-12-01T00:00:00.123456%2B00:00";
+  const cursor = "&or=(created_at.lt." + stamp + ",and(created_at.eq." + stamp + ",id.lt." + id + "))";
+  const list = base + scope + "&limit=21&order=created_at.desc,id.desc";
+  const detail = base + ",contributions" + scope + "&id=eq." + id + "&limit=1";
+  assert.equal((await handle(request(list + cursor))).status, 200);
+  assert.equal((await handle(request(detail.replace("admin_chat", "admin_push")))).status, 200);
+  for (const bad of [list.replace(scope, ""), list + "&pipeline=neq.x", list + "&or=(id.neq.x)",
+    list.replace("admin_chat_v1", "four_model"), list.replace("total_ms", "user_id"),
+    detail.replace("&id=eq." + id, ""), detail.replace("limit=1", "limit=2")]) {
+    assert.equal((await handle(request(bad))).status, 400);
+  }
 });

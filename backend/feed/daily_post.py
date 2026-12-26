@@ -1679,6 +1679,9 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
     standing = await family_store.load_standing_memories(user_id, children)
     plans = await plans_for_today(user_id, children, profile, day, now, context=context, locale=locale,
                                   standing=standing, budget_left=budget_left)
+    from backend import execution_trace as xt
+    xt.emit("图文选题", "ok" if plans else "skip", count=len(plans), has_age=bool(child_age_context),
+            has_memory=bool(standing), excluded=len(exclude), search_budget=bool(budget_left))
 
     started = time.monotonic()
     refused: Optional[Exception] = None
@@ -1692,7 +1695,9 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
             # words (feed/daily_summary.py); same two searches when not pooled.
             try:
                 summary = await daily_summary.summary_for(plan, locale, exclude, standing, now=now)
+                xt.emit("整合多源摘要", "ok" if summary else "skip")
             except search_budget.SearchBudgetSpent as exc:
+                xt.emit("整合多源摘要", "skip", reason="搜索预算用尽")
                 refused = exc
                 continue
             if summary:
@@ -1700,7 +1705,9 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
             continue
         try:
             candidates = await find_candidates(plan, locale, exclude)
+            xt.emit("检索图文候选", "ok" if candidates else "skip", count=len(candidates))
         except search_budget.SearchBudgetSpent as exc:
+            xt.emit("检索图文候选", "skip", reason="搜索预算用尽")
             # These words aren't in the shared pool and there is no budget to
             # search them; the next plan's may be.
             refused = exc

@@ -19,6 +19,7 @@ import {
 
 import { colors, radius, spacing } from "@/src/theme";
 import { Collapsible, Note } from "./AdminParts";
+import ExecutionTracePanel from "./ExecutionTracePanel";
 import UserDetailDashboard, { type DetailTab } from "./ConversationReview";
 import { MODULE_LABELS, SUBGROUP_LABELS, includesMetric, knownMetrics, metricFor, type FeatureGroup, type Metric } from "./FeatureUsageMetrics";
 
@@ -327,6 +328,7 @@ export default function UsageDashboard({ adminKey, backend }: DashboardProps) {
           ) : null}
         </View>
       ) : null}
+      <ExecutionTracePanel adminKey={adminKey} backend={backend} source={source} />
       <UsageDashboardData key={source ?? "default"} adminKey={adminKey} backend={backend}
         source={source} readOnly={readOnly} />
     </View>

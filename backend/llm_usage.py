@@ -148,6 +148,9 @@ def current_request_id() -> Optional[str]:
 def set_user(uid: Optional[str]) -> None:
     """Attribute every subsequent call in this request to `uid`."""
     _user_id.set(uid)
+    if uid:
+        from backend import execution_trace
+        execution_trace.actor(uid)
 
 
 # ── Usage extraction ─────────────────────────────────────────────────────────
@@ -245,6 +248,8 @@ def record(
 ) -> None:
     """Write one provider call. Safe to call from anywhere; never raises."""
     global _warned
+    from backend import execution_trace
+    execution_trace.model_call(call_site, model, status, duration_ms, api, tool_calls)
     sink = _collector.get()
     if sink is not None:
         try:

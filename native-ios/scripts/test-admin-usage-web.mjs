@@ -137,6 +137,20 @@ async function serveFixture() {
         const source = request.headers['x-nuri-dashboard-source'];
         calls.push({ pathname, params: Object.fromEntries(searchParams), key: request.headers['x-admin-key'], source });
         let result = mockResponses[pathname];
+        if (pathname.startsWith('/admin/execution-traces')) {
+          const kind = searchParams.get('kind');
+          const push = kind === 'push';
+          const id = push ? 'c2681687-98f8-4147-9dc6-e55428635aa4' : '1f33b8c5-b310-498a-a751-27aaa75a65cd';
+          const row = { id, kind, actor: 'u-123456789abc', started_at: timestamp(day), event_count: 2,
+            operation: push ? '派发单条通知' : '对话回答 · SSE', status: 'partial', elapsed_ms: 125,
+            summary: source === 'testing' ? '测试用例' : '已用备用方案' };
+          result = pathname.endsWith('/' + id) ? { ...row, events: [
+            { seq: 1, at: timestamp(day), stage: push ? '通知派发' : '读取家庭档案', status: 'ok',
+              reason: '', elapsed_ms: 45, details: { count: 2, token: 'not-for-display' } },
+            { seq: 2, at: timestamp(day), stage: push ? '服务商请求' : '检索公开来源', status: 'timeout',
+              reason: '连接超时', elapsed_ms: 80, details: { error: 'TimeoutError' } },
+          ] } : { items: [row], next_cursor: null };
+        }
         if (pathname === '/admin/usage/overview') {
           result = overview(searchParams);
           if (source === 'testing') {
@@ -229,6 +243,18 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await page.getByText('登录', { exact: true }).click();
     const registrations = page.getByTestId('usage-registrations');
     const registration = page.getByTestId('usage-registration-detail');
+    const traces = page.getByTestId('execution-traces');
+    await traces.getByText('执行追踪', { exact: true }).click();
+    const terminal = traces.getByTestId('trace-terminal');
+    await expect(terminal).toContainText('读取家庭档案');
+    await expect(terminal).not.toContainText('not-for-display');
+    await terminal.getByText(/定位异常/).click();
+    await expect(terminal).toContainText('TimeoutError');
+    await traces.getByText('推送 Push').click();
+    await expect(terminal).toContainText('服务商请求');
+    await expect(terminal).not.toContainText('读取家庭档案');
+    await shot(traces, 'traces');
+    await traces.getByText('执行追踪', { exact: true }).click();
     await expect(registration).toContainText('21 位新增注册');
     await expect(registration).toContainText('邮箱已验证');
     await expect(registration).toContainText('邮箱待验证');

@@ -266,6 +266,7 @@ async def _lifespan(_app: FastAPI):
     yield
 
 app = FastAPI(title="Family Growth Radar API", lifespan=_lifespan)
+from backend import execution_trace
 
 
 @app.exception_handler(core_family_store.ProfileStorageUnavailable)
@@ -1839,6 +1840,12 @@ async def get_personalized_feed(
     else:
         mode = "default"
     feed_delivery.log_personalized_feed_decision(uid, context, items)
+    execution_trace.emit("个性化推荐决策", "fallback" if mode == "default_unavailable" else "ok",
+                         reason={"default_privacy": "隐私设置限制个性化", "conversation": "按对话匹配",
+                                 "profile": "按档案匹配", "default_unavailable": "读取异常后使用默认推荐"
+                                 }.get(mode, "使用默认推荐"),
+                         count=len(items), mode=mode, used_chat=bool(used_conversation),
+                         has_age=bool(context.get("child_age_context")))
     urgent_suppressed = feed_delivery.context_requires_urgent_handoff(context)
     for item in items:
         if context.get("child_age_context"):
@@ -5206,8 +5213,16 @@ class _Turn(NamedTuple):
 
 
 async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Turn:
-    sb = _require_chat_storage()
-    session = await _load_owned_session(session_id, uid, sb)
+    from backend import execution_trace as xt
+    xt.actor(uid)
+    xt.emit("会话校验", "start")
+    try:
+        sb = _require_chat_storage()
+        session = await _load_owned_session(session_id, uid, sb)
+    except Exception as exc:
+        xt.emit("会话校验", "error", error=type(exc).__name__)
+        raise
+    xt.emit("会话校验", "ok")
     owner_uid = uid
 
     # Warms the cache the synchronous response envelope reads. Cheap: it is one
@@ -5236,6 +5251,7 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
     # Load history first, then durably insert the user turn. If either database
     # operation fails, stop before generating a reply: showing a successful AI
     # turn backed only by process memory is the data-loss bug this guards.
+    history_loaded = False
     try:
         mr = await anyio.to_thread.run_sync(
             lambda: sb.table("chat_messages")
@@ -5246,6 +5262,8 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
         )
         raw_messages = list(mr.data or [])
         msgs = _visible_chat_messages(raw_messages)
+        xt.emit("读取会话历史", "ok", count=len(msgs))
+        history_loaded = True
         existing_user = next(
             (message for message in msgs if message.get("id") == user_msg["id"]),
             None,
@@ -5269,9 +5287,13 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
                 _verify_existing_message(persisted, user_msg)
                 user_msg = {**user_msg, **persisted}
     except HTTPException:
+        xt.emit("保存用户消息" if history_loaded else "读取会话历史", "error", error="HTTPException")
         raise
     except Exception as e:
+        xt.emit("保存用户消息" if history_loaded else "读取会话历史", "error", error=type(e).__name__)
         _raise_chat_storage_error("user message persistence", e)
+    xt.link(user_msg["id"])
+    xt.emit("保存用户消息", "ok", reason="新建" if user_message_created else "复用")
     if not any(message.get("id") == user_msg["id"] for message in msgs):
         msgs.append(user_msg)
 
@@ -5279,7 +5301,13 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
     # scripted-state update, normalization or title model can run. Postgres'
     # primary-key uniqueness makes this the atomic single-generator boundary.
     ai_id = _ai_message_id(session_id, user_msg["id"])
-    claim = await _acquire_generation_claim(sb, session_id, ai_id)
+    try:
+        claim = await _acquire_generation_claim(sb, session_id, ai_id)
+    except Exception as exc:
+        xt.emit("回复幂等检查", "error", error=type(exc).__name__)
+        raise
+    xt.emit("回复幂等检查", "skip" if claim.replayed_message is not None else "ok",
+            reason="重放" if claim.replayed_message is not None else "已占用")
     replayed_ai_message = claim.replayed_message
     if replayed_ai_message is not None:
         raw_replay = await _chat_row_by_id(
@@ -5301,6 +5329,7 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
                 await _repair_script_step_from_message(session, message, sb)
 
         profile, children = await core_family_store.load_profile(owner_uid)
+        xt.emit("读取家庭档案", "ok", count=len(children), profile=bool(profile))
         context_hints = dict(profile)
         if children:
             context_hints["children"] = children
@@ -5334,6 +5363,7 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
             claim.token,
         )
     except Exception:
+        xt.emit("准备对话", "error", error="PreparationError")
         await _release_generation_claim(
             sb, session_id, ai_id, claim.token,
         )
@@ -5532,28 +5562,71 @@ async def _route_and_search(
         core_temporal.annotate_history(turn.msgs, turn.temporal),
         sensitive_children,
     )
-    route = await route_turn(
-        routing_history,
-        client=aoai,
-        child_context=child_context,
-        sensitive_children=sensitive_children,
-    )
+    from backend import execution_trace as xt
+    try:
+        route = await route_turn(
+            routing_history,
+            client=aoai,
+            child_context=child_context,
+            sensitive_children=sensitive_children,
+        )
+    except Exception as exc:
+        xt.emit("判断检索路由", "timeout" if isinstance(exc, TimeoutError) else "error",
+                error=type(exc).__name__)
+        raise
+    xt.emit("判断检索路由", "ok", search=bool(route.needs_search),
+            medical=bool(route.is_medical), elapsed_ms=int((time.perf_counter() - started) * 1000))
     if metrics:
         metrics.mark("route_ms", started)
         metrics.set(**route_metrics(route))
     if not route.needs_search:
+        xt.emit("检索公开来源", "skip", reason="路由无需")
         return route, []
 
     started = time.perf_counter()
-    results = await search_sources(
-        route.search_query, zh_query=route.search_query_zh,
-        scope=route.search_scope, is_medical=route.is_medical,
-        sb=_get_supabase(),
-    )
+    try:
+        results = await search_sources(
+            route.search_query, zh_query=route.search_query_zh,
+            scope=route.search_scope, is_medical=route.is_medical,
+            sb=_get_supabase(),
+        )
+    except Exception as exc:
+        xt.emit("检索公开来源", "timeout" if isinstance(exc, TimeoutError) else "error",
+                error=type(exc).__name__)
+        raise
+    xt.emit("检索公开来源", "ok", count=len(results),
+            elapsed_ms=int((time.perf_counter() - started) * 1000))
     if metrics:
         metrics.mark("search_ms", started)
         metrics.set(search_hits=len(results), search_provider=get_search_provider().name)
     return route, results
+
+
+def _trace_reply_context(rc: "_ReplyContext", *, four_model: bool) -> None:
+    """Record bounded source and decision facts, never rendered context text."""
+    from backend import execution_trace as xt
+    xt.emit("读取卡片", "ok" if rc.card else "skip", present=bool(rc.card))
+    xt.emit("读取家庭记忆", "ok" if rc.memory else "skip", present=bool(rc.memory))
+    xt.emit("读取家庭档案上下文", "ok" if rc.profile else "skip", present=bool(rc.profile))
+    xt.emit("读取会话摘要", "ok" if rc.state else "skip", present=bool(rc.state))
+    xt.emit("读取内部规则", "ok" if rc.internal else "skip", present=bool(rc.internal))
+    tier = getattr(rc.evidence, "risk_tier", "none")
+    xt.emit("安全判断", "ok", elevated=tier in {
+        "referral", "medical", "caregiver_harm", "crisis", "emergency",
+    })
+    if four_model:
+        xt.emit("判断检索路由", "ok" if rc.route else "skip",
+                search=bool(getattr(rc.route, "needs_search", False)))
+        xt.emit("检索公开来源", "ok" if rc.search_results else "skip",
+                count=len(rc.search_results or ()))
+        facts = getattr(rc.trace, "facts", {}) or {}
+        for key, step in (("family_enrich_error", "读取家庭记忆"),
+                          ("knowledge_error", "检索公开来源"),
+                          ("state_error", "读取会话摘要")):
+            if key in facts:
+                error = str(facts[key])
+                xt.emit(step, "timeout" if error == "TimeoutError" else "error",
+                        error=error if error.isidentifier() else "DependencyError")
 
 
 #: Which turn pipeline builds the prompt. "four_model" runs the four
@@ -5671,7 +5744,7 @@ async def _reply_context_four_model(
                 search_provider=get_search_provider().name,
             )
 
-    return _ReplyContext(
+    rc = _ReplyContext(
         card=bundle.card,
         memory=bundle.memory,
         profile=bundle.profile,
@@ -5686,6 +5759,8 @@ async def _reply_context_four_model(
         family=bundle.family,
         evidence=bundle.evidence,
     )
+    _trace_reply_context(rc, four_model=True)
+    return rc
 
 
 async def _reply_context(
@@ -5729,7 +5804,7 @@ async def _reply_context(
     )
     if metrics:
         metrics.mark("context_ms", started)
-    return _ReplyContext(
+    rc = _ReplyContext(
         card=_card_ctx(_active_card_id(turn), gen_cards),
         # Appended to the memory block rather than given a heading of its own:
         # both answer "what does NURI already know about this family", and a
@@ -5743,6 +5818,8 @@ async def _reply_context(
         route=route,
         search_results=results,
     )
+    _trace_reply_context(rc, four_model=False)
+    return rc
 
 
 def _plan_prompt(rc: _ReplyContext) -> tuple[Optional[str], Optional[int]]:
@@ -5793,6 +5870,19 @@ async def _after_turn(rc: _ReplyContext, turn: _Turn, session_id: str) -> None:
     await core_state_store.refresh_if_needed(
         session_id, turn.msgs, temporal_context=turn.temporal,
     )
+    from backend import execution_trace as xt
+    xt.emit("异步摘要", "ok")
+
+
+async def _trace_memory_update(*args, **kwargs) -> None:
+    from backend import execution_trace as xt
+    try:
+        await core_family.extract_and_upsert_memories(*args, **kwargs)
+    except Exception as exc:
+        xt.emit("异步记忆", "error", error=type(exc).__name__)
+        raise
+    else:
+        xt.emit("异步记忆", "ok")
 
 
 _CITATION_MARKER = re.compile(r"\s*\[(\d{1,2})\]")
@@ -6068,10 +6158,14 @@ async def post_message(
 ):
     """Non-streaming turn. Kept as the fallback for clients that can't consume
     the SSE endpoint below (and for hosts that buffer streamed responses)."""
+    from backend import execution_trace as xt
+    xt.actor(uid)
     await _require_chat_allowance(session_id, body, uid)
     metrics = _TurnMetrics(streamed=False)
     turn = await _prepare_turn(session_id, body, uid)
     if turn.replayed_ai_message is not None:
+        xt.emit("回复幂等重放", "skip", reason="已有回答")
+        xt.finish("skipped", "已返回原回答")
         # A replay must report the events of the turn it is replaying, not an
         # empty set: an idempotent retry that silently loses the escalation
         # flag is worse than no flag at all.
@@ -6091,13 +6185,16 @@ async def post_message(
 
     try:
         if turn.fix_text:
+            xt.emit("生成回复", "start", reason="人工纠错")
             ai_text = await _fix_reply(
                 turn.msgs, turn.fix_text, turn.owner_uid,
                 operation_id=turn.user_msg["id"],
             )
+            xt.emit("生成回复", "ok", reason="人工纠错")
         elif oai:
             rc = await _reply_context(turn, body, metrics)
             system_prompt, history_window = _plan_prompt(rc)
+            xt.emit("生成回复", "start", model=core_dialogue_reply.REPLY_MODEL)
             reply = await anyio.to_thread.run_sync(
                 lambda: core_dialogue_reply.nuri_reply_sync(
                     turn.msgs, rc.card, rc.memory, rc.profile, rc.style,
@@ -6107,23 +6204,32 @@ async def post_message(
                     cache_key=core_dialogue_reply.prompt_cache_key(turn.owner_uid),
                 )
             )
+            xt.emit("生成回复", "ok", model=core_dialogue_reply.REPLY_MODEL)
             quick_replies = reply.get("quick_replies", [])
             ai_text = _strip_citation_markers(reply["text"])
         else:
+            xt.emit("生成回复", "start", reason="预设流程")
             (
                 ai_text, quick_replies, transition, step_from, step_to,
             ) = await _scripted_reply(turn.session, session_id)
             script_step = (step_from, step_to)
+            xt.emit("生成回复", "ok", reason="预设流程")
 
+        xt.emit("保存AI回复", "start")
         ai_msg = await _persist_ai_turn(
             session_id, turn, ai_text, quick_replies, transition, sources,
             script_step=script_step,
         )
+        xt.emit("保存AI回复", "ok", created=bool(getattr(ai_msg, "created", True)))
         if script_step is not None:
             await _advance_script_step(
                 turn.session, sb, script_step[0], script_step[1],
             )
         claim_completed = True
+    except Exception as exc:
+        xt.emit("对话处理", "error", error=type(exc).__name__)
+        xt.finish("error", "对话处理失败")
+        raise
     finally:
         if not claim_completed:
             await _release_generation_claim(
@@ -6150,12 +6256,14 @@ async def post_message(
             background_tasks.add_task(_after_turn, rc, turn, session_id)
 
     if ai_message_created and oai and turn.owner_uid:
+        xt.emit("异步记忆", "info", reason="已排队")
         background_tasks.add_task(
-            core_family.extract_and_upsert_memories,
+            _trace_memory_update,
             turn.msgs + [ai_msg], turn.owner_uid, session_id,
             temporal_context=turn.temporal,
         )
 
+    xt.finish("ok", "对话已保存")
     return _turn_envelope(turn, [ai_msg], rc, transition, metrics)
 
 
@@ -6174,6 +6282,8 @@ async def post_message_stream(
     before the response starts so a bad session can still 404 normally; once
     streaming begins, failures arrive as an error event.
     """
+    from backend import execution_trace as xt
+    xt.actor(uid)
     await _require_chat_allowance(session_id, body, uid)
     metrics = _TurnMetrics(streamed=True)
     turn = await _prepare_turn(session_id, body, uid)
@@ -6190,6 +6300,8 @@ async def post_message_stream(
         sb = _require_chat_storage()
         try:
             if turn.replayed_ai_message is not None:
+                xt.emit("回复幂等重放", "skip", reason="已有回答")
+                xt.finish("skipped", "已返回原回答")
                 replay_text = turn.replayed_ai_message.get("text") or ""
                 if replay_text:
                     yield _sse({"type": "delta", "text": replay_text})
@@ -6200,15 +6312,18 @@ async def post_message_stream(
                 })
                 return
             if turn.fix_text:
+                xt.emit("生成回复", "start", reason="人工纠错")
                 ai_text = await _fix_reply(
                     turn.msgs, turn.fix_text, turn.owner_uid,
                     operation_id=turn.user_msg["id"],
                 )
+                xt.emit("生成回复", "ok", reason="人工纠错")
                 yield _sse({"type": "delta", "text": ai_text})
             elif aoai:
                 rc = await _reply_context(turn, body, metrics)
                 system_prompt, history_window = _plan_prompt(rc)
                 reply = None
+                xt.emit("生成回复", "start", model=core_dialogue_reply.REPLY_MODEL)
                 async for kind, value in core_dialogue_reply.nuri_reply_stream(
                     turn.msgs, rc.card, rc.memory, rc.profile, rc.style,
                     rc.internal, rc.sources, metrics, system_prompt, history_window,
@@ -6220,27 +6335,33 @@ async def post_message_stream(
                         yield _sse({"type": "delta", "text": value})
                     else:
                         reply = value
+                xt.emit("生成回复", "ok", model=core_dialogue_reply.REPLY_MODEL)
                 reply = reply or dict(core_dialogue_reply.NURI_FALLBACK)
                 quick_replies = reply.get("quick_replies", [])
                 # The streamed deltas already carried the raw marker; this
                 # is what gets persisted and what the transcript shows.
                 ai_text = _strip_citation_markers(reply["text"])
             else:
+                xt.emit("生成回复", "start", reason="预设流程")
                 (
                     ai_text, quick_replies, transition, step_from, step_to,
                 ) = await _scripted_reply(turn.session, session_id)
                 script_step = (step_from, step_to)
+                xt.emit("生成回复", "ok", reason="预设流程")
                 yield _sse({"type": "delta", "text": ai_text})
 
+            xt.emit("保存AI回复", "start")
             ai_msg = await _persist_ai_turn(
                 session_id, turn, ai_text, quick_replies, transition, sources,
                 script_step=script_step,
             )
+            xt.emit("保存AI回复", "ok", created=bool(getattr(ai_msg, "created", True)))
             if script_step is not None:
                 await _advance_script_step(
                     turn.session, sb, script_step[0], script_step[1],
                 )
             claim_completed = True
+            xt.finish("ok", "对话已保存")
             if getattr(ai_msg, "created", True):
                 finished["input_usage"] = {
                     "typed": body.input_method == "typed",
@@ -6257,11 +6378,14 @@ async def post_message_stream(
                 if rc is not None:
                     finished["rc"] = rc
             if ai_message_created and oai and turn.owner_uid:
+                xt.emit("异步记忆", "info", reason="已排队")
                 finished["memory_args"] = (
                     turn.msgs + [ai_msg], turn.owner_uid, session_id,
                 )
                 finished["memory_kwargs"] = {"temporal_context": turn.temporal}
         except Exception as e:
+            xt.emit("对话处理", "error", error=type(e).__name__)
+            xt.finish("error", "流式对话失败")
             print(f"[error] post_message_stream failed: {type(e).__name__}: {e}")
             metrics.set(status="error", error=f"{type(e).__name__}: {e}"[:500])
             finished["metrics_reply"] = ""
@@ -6304,9 +6428,15 @@ async def post_message_stream(
             await _after_turn(rc, turn, session_id)
         args = finished.get("memory_args")
         if args:
-            await core_family.extract_and_upsert_memories(
-                *args, **finished.get("memory_kwargs", {}),
-            )
+            try:
+                await core_family.extract_and_upsert_memories(
+                    *args, **finished.get("memory_kwargs", {}),
+                )
+            except Exception as exc:
+                xt.emit("异步记忆", "error", error=type(exc).__name__)
+                raise
+            else:
+                xt.emit("异步记忆", "ok")
 
     return StreamingResponse(
         events(),
@@ -7216,6 +7346,7 @@ async def internal_push_test_accounts(authorization: Optional[str] = Header(defa
 
 # ── Mount /api router ─────────────────────────────────────────────────────────
 app.include_router(api)
+app.add_middleware(execution_trace.TraceMiddleware)
 app.include_router(guest_chat.router)
 app.include_router(guest_chat.make_history_router(_req_uid))
 app.include_router(community.build_router(_req_uid))
@@ -7355,6 +7486,11 @@ def _get_dashboard_supabase(source: Optional[str], *, allow_secondary: bool = Tr
     except Exception as exc:
         logger.warning("admin_testing_supabase_unavailable", extra={"error_type": type(exc).__name__})
         raise HTTPException(503, "Testing dashboard database unavailable") from None
+
+
+from backend import admin_execution_traces
+
+app.include_router(admin_execution_traces.make_router(_require_admin, _get_dashboard_supabase))
 
 
 @app.get("/api/internal/admin-dashboard/readiness")

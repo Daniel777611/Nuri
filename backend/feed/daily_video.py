@@ -897,6 +897,9 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
     standing = await family_store.load_standing_memories(user_id, children)
     plans = await dp.plans_for_today(user_id, children, profile, day, now, context=context, locale=locale,
                                      standing=standing, budget_left=budget_left)
+    from backend import execution_trace as xt
+    xt.emit("视频选题", "ok" if plans else "skip", count=len(plans), has_age=bool(child_age_context),
+            has_memory=bool(standing), excluded=len(exclude), search_budget=bool(budget_left))
 
     started = time.monotonic()
     refused: Optional[Exception] = None
@@ -905,7 +908,9 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
             break
         try:
             candidates = await find_candidates(plan, locale, exclude)
+            xt.emit("检索视频候选", "ok" if candidates else "skip", count=len(candidates))
         except search_budget.SearchBudgetSpent as exc:
+            xt.emit("检索视频候选", "skip", reason="搜索预算用尽")
             refused = exc  # not pooled and no budget; the next plan's may be
             continue
         if not candidates:
@@ -915,6 +920,7 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
             standing=standing, query=f"{plan.query_zh} {plan.query_en}",
         ))
         if pick:
+            xt.emit("视频评分筛选", "ok", mode=SCORE_MODE)
             card = build_card(pick, plan, locale=locale)
             if SCORE_MODE != "llm" and video_lang_of(card["display_title"]) != ("en" if locale == "en" else "zh"):
                 # The rules only tidy the title; one in another language is

@@ -1,4 +1,5 @@
 const columns = {
+  nuri_turn_traces: "id,created_at,total_ms,facts,contributions",
   users: "id,email,nickname,created_at,email_verified_at,is_internal,allow_history_training",
   chat_sessions: "id,user_id,title,created_at",
   chat_messages: "id,session_id,role,text,transition,created_at,image_base64",
@@ -35,6 +36,26 @@ function goodSelection(table, selection) {
 }
 
 function goodFilters(table, params) {
+  if (table === "nuri_turn_traces") {
+    const patterns = {
+      select: /^id,created_at,total_ms,facts(,contributions)?$/,
+      pipeline: /^eq\.admin_(chat|push)_v1$/,
+      pipeline_version: /^eq\.execution_v1$/,
+      order: /^created_at\.desc,id\.desc$/,
+      limit: /^(?:[1-9]|[1-4]\d|5[01])$/,
+      id: /^eq\.[a-f0-9-]{36}$/,
+      "facts->>actor": /^eq\.u-[a-f0-9]{12}$/,
+      "facts->>link": /^eq\.r-[a-f0-9]{12}$/,
+      "facts->>status": /^eq\.(ok|skipped|partial|error|running)$/,
+      or: /^\(created_at\.lt\.([0-9T:+.-]{19,32}),and\(created_at\.eq\.\1,id\.lt\.[a-f0-9-]{36}\)\)$/,
+    };
+    if (!params.has("pipeline") || !params.has("pipeline_version") || !params.has("limit")) return false;
+    if (params.get("select")?.endsWith(",contributions") && (!params.has("id") || params.get("limit") !== "1")) return false;
+    for (const [key, value] of params) {
+      if (!Object.hasOwn(patterns, key) || params.getAll(key).length !== 1 || !patterns[key].test(value)) return false;
+    }
+    return true;
+  }
   const allowed = permittedColumns.get(table);
   for (const [key, value] of params) {
     if (key === "order") {
