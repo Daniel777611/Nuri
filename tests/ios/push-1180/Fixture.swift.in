@@ -1,0 +1,477 @@
+import Foundation
+import UIKit
+import SwiftUI
+
+#if !targetEnvironment(simulator)
+#error("Route fixtures are simulator-only.")
+#endif
+
+@main
+struct AlphaApp: App {
+    @State private var testPhase = ScenePhase.active
+    init() {
+        precondition(Bundle.main.bundleIdentifier == "com.ordashtech.nuri.qa.parity20261226")
+        URLProtocol.registerClass(RouteFixture.self)
+        UserDefaults.standard.set(true,
+                                  forKey: Alpha0Style.consentKey(RouteFixture.owner))
+    }
+    var body: some Scene {
+        WindowGroup {
+            if RouteFixture.scenario.hasPrefix("wait") {
+                AlphaForYou(userID: RouteFixture.owner, token: RouteFixture.authorization, localeCode: "zh-CN",
+                            aiAllowed: true, onUnauthorized: { RouteFixture.mark(false, "unexpected auth failure") },
+                            homePush: .constant(nil), withdrawnVideoKeys: .constant([]))
+                    .environment(\.scenePhase, testPhase)
+                    .task {
+                        guard RouteFixture.scenario == "waitResume" else { return }
+                        for _ in 0..<50 {
+                            if RouteFixture.hits("/feed/daily-post") > 0 { break }
+                            try? await Task.sleep(nanoseconds: 100_000_000)
+                        }
+                        try? await Task.sleep(nanoseconds: 900_000_000)
+                        testPhase = .background
+                        try? await Task.sleep(nanoseconds: 5_700_000_000)
+                        guard RouteFixture.hits("/feed/daily-post") == 1 else {
+                            RouteFixture.mark(false, "retried in background")
+                            return
+                        }
+                        _ = RouteFixture.hits("resumed", add: true)
+                        testPhase = .active
+                    }
+            } else {
+                AlphaHome().environment(\.openURL, OpenURLAction { _ in .discarded })
+            }
+        }
+    }
+}
+
+final class RouteFixture: URLProtocol {
+    typealias Row = [String: Any]
+    private static func argument(_ key: String) -> String {
+        let args = ProcessInfo.processInfo.arguments
+        guard let index = args.firstIndex(of: key), args.indices.contains(index + 1) else {
+            preconditionFailure("Missing simulator launch argument")
+        }
+        let value = args[index + 1]
+        precondition(value.range(of: "^[a-zA-Z0-9_-]{1,72}$", options: .regularExpression) != nil)
+        return value
+    }
+
+    static let scenario = argument("-RouteScenario")
+    static let touch = scenario.hasPrefix("touch")
+    static let runID = argument("-RouteRun")
+    static let owner = "offline-" + runID
+    static let authorization = "qa-" + runID
+    static let account: Row = ["id": owner, "email": "demo@offline.invalid", "nickname": "示例家长",
+                               "language": "zh-CN", "onboarding_completed": true]
+
+    static let videoTest = scenario == "httpU4"
+    static let network = scenario == "httpU1" || scenario == "httpU2"
+    static let longDaily = scenario == "httpU2"
+    static let u2 = scenario == "waitPersonalized" || !network && scenario.lowercased().contains("u2") || scenario == "experience"
+    static let legacy = scenario.hasSuffix("Legacy")
+    static let id = videoTest ? "demo-video" : network ? (longDaily ? "demo-u2" : "demo-u1") : u2 ? "story-cooperation" : "paper-shapes"
+    static let versioned = scenario.hasSuffix("Versioned")
+    static let contentID = "editorial-" + id
+    static let contentVersion = "v2"
+    static let name = videoTest ? "Demo Guide" : network ? (longDaily ? "U2 · 仅限合成联调" : "U1 · 仅限合成联调") : u2 ? "两个人怎么一起讲故事" : "用色块拼一列小火车"
+    static let recommendation = "qa-story-recommendation"
+    static let detailPath = videoTest ? "/feed/daily-video/demo-video" : u2 ? "/feed/" + id + "/detail" : "/feed/daily-post/" + id
+    static let now = Date()
+    static let stamp = ISO8601DateFormatter().string(from: now)
+    static var day: String {
+        let f = ISO8601DateFormatter()
+        f.timeZone = TimeZone.current
+        f.formatOptions = [.withFullDate]
+        return f.string(from: now)
+    }
+
+    // Render a local drawing only when the reader requests that asset's exact URL.
+    // Each variant shows the objects and positions named in its synthetic caption.
+    @MainActor static func artwork(_ url: URL?, edition: PushEdition? = nil,
+                                    retryRequired: Bool = false) async -> UIImage? {
+        if videoTest, url?.absoluteString == "https://i.ytimg.com/vi/QA0abc12345/hqdefault.jpg",
+           let data = try? await syntheticMedia("/vi/QA0abc12345/hqdefault.jpg"),
+           let image = UIImage(data: data) {
+            _ = hits("thumb", add:true)
+            return image
+        }
+        guard let url, url.host == "art.offline.invalid" else { return nil }
+        let stage = url.deletingPathExtension().lastPathComponent
+        guard ["red","blue","wheels","cover"].contains(stage) else { return nil }
+        if scenario == "u1Versioned" && retryRequired {
+            guard edition?.id == contentID, edition?.version == contentVersion else {
+                _ = hits("wrong-raster-edition", add: true)
+                return nil
+            }
+            if stage == "wheels", hits("simulate-outage") > hits("resume") {
+                _ = hits("missing-raster", add: true)
+                return nil
+            }
+            _ = hits("verified-" + stage, add: true)
+        }
+        _ = hits("render-" + stage, add: true)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: CGSize(width: 660, height: 420), format: format).image { ctx in
+            let g = ctx.cgContext
+            g.setFillColor(UIColor(red: 1, green: 0.95, blue: 0.83, alpha: 1).cgColor)
+            g.fill(CGRect(x: 0, y: 0, width: 660, height: 420))
+            g.setFillColor(UIColor(red: 0.80, green: 0.24, blue: 0.27, alpha: 1).cgColor)
+            g.fill(CGRect(x: 113, y: 100, width: 205, height: 164))
+            if stage != "red" {
+                g.setFillColor(UIColor(red: 0.23, green: 0.4, blue: 0.72, alpha: 1).cgColor)
+                g.fill(CGRect(x: 342, y: 100, width: 205, height: 164))
+            }
+            if stage == "wheels" || stage == "cover" {
+                g.setFillColor(UIColor(red: 0.2, green: 0.2, blue: 0.3, alpha: 1).cgColor)
+                for x in [130,240,360,470] { g.fillEllipse(in: CGRect(x: CGFloat(x), y: 269, width: 58, height: 58)) }
+            }
+        }
+    }
+
+    private static let lock = NSLock()
+    private static var counts: [String: Int] = [:]
+    private static var finished = false
+    static func hits(_ path: String, add: Bool = false) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        if add { counts[path, default: 0] += 1 }
+        return counts[path] ?? 0
+    }
+    static func mark(_ ok: Bool, _ detail: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard !finished else { return }
+        finished = true
+        let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("parity20261226-\(runID).txt")
+        let line = (ok ? "PASS " : "FAIL ") + scenario + " | " + detail + "\n"
+        try! line.write(to: file, atomically: true, encoding: .utf8)
+    }
+    static func configuration() -> URLSessionConfiguration {
+        let c = URLSessionConfiguration.ephemeral
+        c.protocolClasses = [RouteFixture.self]
+        c.urlCache = nil
+        c.urlCredentialStorage = nil
+        c.httpCookieStorage = nil
+        return c
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        !(request.url?.host == "127.0.0.1" && ((network && request.url?.port == 8766) || (videoTest && request.url?.port == 8767)))
+    }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    private func forwardPreview(path: String, source: URL) {
+        let isIndex = path == "/feed/daily-post"
+        let isAsset = path.hasPrefix(Self.detailPath + "/assets/")
+        let route = isIndex ? Self.detailPath : path
+        guard route.range(of: #"\A/feed/daily-post/demo-u[12](/assets/ill_[a-f0-9]{32})?\z"#, options: .regularExpression) != nil,
+              let url = URL(string: "http://127.0.0.1:8766/api" + route) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: config, delegate: AlphaNoRedirects(), delegateQueue: nil)
+        var forwarded = URLRequest(url: url, timeoutInterval: 10)
+        if isAsset && request.value(forHTTPHeaderField:"Authorization") == "Bearer " + Self.authorization {
+            forwarded.setValue("owner", forHTTPHeaderField: "X-Fixture")
+        }
+        session.dataTask(with: forwarded) { data, response, error in
+            defer { session.finishTasksAndInvalidate() }
+            guard var bytes = data, let result = response as? HTTPURLResponse, result.url == url else {
+                self.client?.urlProtocol(self, didFailWithError: error ?? URLError(.badServerResponse))
+                return
+            }
+            if isAsset {
+                _ = Self.hits("asset-\(result.statusCode)", add:true)
+            } else {
+                guard result.statusCode == 200,
+                      var envelope = (try? JSONSerialization.jsonObject(with: bytes)) as? Row,
+                      let card = envelope["card"] as? Row,
+                      card["preview"] as? Bool == true && card["publishable"] as? Bool == false,
+                      card["publication_status"] as? String == "synthetic" else {
+                    self.client?.urlProtocol(self, didFailWithError: URLError(.cannotParseResponse)); return
+                }
+                // Only the synthetic "today" envelope needs a day. Detail is untouched.
+                if isIndex {
+                    envelope["day"] = Self.day
+                    bytes = try! JSONSerialization.data(withJSONObject:envelope)
+                }
+            }
+            let http = HTTPURLResponse(url: source, statusCode:result.statusCode, httpVersion:"HTTP/1.1",
+                        headerFields:["Content-Type":result.mimeType ?? "", "Cache-Control":"private, no-store"])!
+            self.client?.urlProtocol(self, didReceive:http, cacheStoragePolicy:.notAllowed)
+            self.client?.urlProtocol(self, didLoad:bytes)
+            self.client?.urlProtocolDidFinishLoading(self)
+        }.resume()
+    }
+
+    static func syntheticMedia(_ path: String) async throws -> Data {
+        guard videoTest, ["/test.mov", "/vi/QA0abc12345/hqdefault.jpg"].contains(path),
+              let location = URL(string:"http://127.0.0.1:8767" + path) else { throw URLError(.badURL) }
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: config, delegate: AlphaNoRedirects(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let (data,result) = try await session.data(from:location)
+        guard (result as? HTTPURLResponse)?.statusCode == 200, result.url == location else { throw URLError(.badServerResponse) }
+        return data
+    }
+
+    private func videoPreview(path:String, source:URL) {
+        guard let url = URL(string:"http://127.0.0.1:8767/api" + path) else { return }
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: config, delegate: AlphaNoRedirects(), delegateQueue: nil)
+        var input = URLRequest(url:url, timeoutInterval:10)
+        let index = path == "/feed/daily-video"
+        if !index && Self.hits("gone") > 0 { input.setValue("gone", forHTTPHeaderField:"X-Fixture") }
+        session.dataTask(with:input) { data, response, error in
+            defer { session.finishTasksAndInvalidate() }
+            guard var body = data, let http = response as? HTTPURLResponse, http.url == url else {
+                self.client?.urlProtocol(self, didFailWithError:error ?? URLError(.badServerResponse))
+                return
+            }
+            if index, var row = try? JSONSerialization.jsonObject(with:body) as? Row {
+                row["day"] = Self.day
+                body = try! JSONSerialization.data(withJSONObject:row)
+            }
+            _ = Self.hits("video-\(http.statusCode)", add:true)
+            let output = HTTPURLResponse(url:source,statusCode:http.statusCode,httpVersion:"HTTP/1.1",
+                                         headerFields:["Content-Type":"application/json"])!
+            self.client?.urlProtocol(self,didReceive:output,cacheStoragePolicy:.notAllowed)
+            self.client?.urlProtocol(self,didLoad:body)
+            self.client?.urlProtocolDidFinishLoading(self)
+        }.resume()
+    }
+
+    override func startLoading() {
+        guard let url = request.url, url.host == "offline.invalid", url.scheme == "https",
+              url.path.hasPrefix("/api/"), url.port == nil, url.fragment == nil,
+              request.value(forHTTPHeaderField: "Authorization") == "Bearer " + Self.authorization ||
+                (Self.network && url.path.contains("/assets/") && request.value(forHTTPHeaderField:"Authorization") == "Bearer synthetic-other") else {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
+        let path = String(url.path.dropFirst(4))
+        _ = Self.hits(path, add: true)
+        if Self.scenario == "waitTimeout", path == "/feed/daily-post", Self.hits(path) == 1 {
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+            return
+        }
+        if Self.videoTest && request.httpMethod == "GET" && (path == "/feed/daily-video" || path == Self.detailPath) {
+            if path != "/feed/daily-video" || Self.hits("empty-index") == 0 {
+                videoPreview(path:path, source:url)
+                return
+            }
+            // After withdrawal the production list may return the ordinary empty envelope.
+            // Exercise the normal empty-list response below for this synthetic account.
+        }
+        if Self.network && request.httpMethod == "GET" &&
+           (path == "/feed/daily-post" || path == Self.detailPath || path.hasPrefix(Self.detailPath + "/assets/")) {
+            forwardPreview(path: path, source: url)
+            return
+        }
+        let row: Row
+        switch (request.httpMethod ?? "GET") + " " + path {
+        case "GET /chat/main/preview": row = [:]
+        case "GET /chat/main/checkin":
+            row = ["state":"ready", "line":"今天想拼一幅什么画？"]
+        case "GET /feed/daily-post":
+            if Self.scenario.hasPrefix("wait") && !Self.u2 && Self.hits(path) == (["waitTimeout", "waitRetain"].contains(Self.scenario) ? 2 : 1) {
+                row = ["state":"pending", "day":Self.day, "retry_after_s":1]
+            } else if Self.u2 || Self.videoTest { row = ["state":"empty", "day":Self.day] }
+            else { row = ["state":"ready", "day":Self.day, "card":Self.card()] }
+        case "GET /feed/daily-video": row = ["state":"empty", "day":Self.day]
+        case "GET /feed/personalized":
+            if Self.scenario == "waitPersonalized" && Self.hits(path) == 1 {
+                row = ["items":[Row](), "publication_state":"preparing", "retry_after_s":5]
+            } else if Self.scenario.hasPrefix("wait") && !Self.u2 {
+                row = ["items":[Self.peerCard()], "generated_at":Self.stamp]
+            } else {
+                row = ["items":Self.u2 ? [Self.card()] : [], "generated_at":Self.stamp]
+            }
+        case "GET /feed/local-activities": row = ["state":"ready", "items":[Row]()]
+        case "GET /notifications", "GET /push/feedback": row = ["items":[Row](), "has_more":false]
+        case let action where action == "GET " + Self.detailPath:
+            if Self.u2 {
+                let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                if query.contains(URLQueryItem(name: "recommendation_id", value: Self.recommendation)) {
+                    _ = Self.hits("has-recommendation", add: true)
+                }
+                row = Self.card()
+            } else {
+                row = ["state":"ready", "day":Self.day, "card":Self.card()]
+            }
+        case "POST /feed/daily-post/paper-shapes/events", "POST /recommendations/events": row = [:]
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                   headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: row))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+// All source titles, examples and drawings below are synthetic. No network or file
+// from the handoff can satisfy the test's model, source or image assertions.
+extension RouteFixture {
+    static let idea1 = "我先等他讲完，再问小火车要去哪里。"
+    static let idea2 = "他想了想，给车站起了一个名字。"
+    static let ending = "下次讲故事时，先让对方接一句。"
+    static let alt: [String:String] = ["red":"左边放一张红色卡片",
+                                       "blue":"蓝色卡片放在红色卡片右边",
+                                       "wheels":"两张卡片下方各放两个圆形车轮",
+                                       "cover":"一起拼出的纸火车"]
+    static let labels = ["a":"色块故事图册", "copy":"色块故事图册",
+                         "b":"纸上游戏笔记", "c":"轮流创作手记", "extra":"候选素材目录"]
+
+    private static func legacyCard() -> Row {
+        let body = "想一想，纸火车会开到哪里？"
+        let link: Row = ["source_id":"a", "title":labels["a"]!, "url":"https://texts.offline.invalid/a"]
+        let section: Row = ["push_block_id":"legacy", "title":"想一想", "body":body]
+        let block: Row = ["block_id":"legacy", "kind":u2 ? "section" : "takeaway", "text":body, "source_ids":["a","a"]]
+        var row: Row = ["id":id, "title":name, "locale":"zh-CN", "day":day, "push_published_at":stamp,
+                        "sources":[link], "source_index":[link], "blocks":[block]]
+        if u2 {
+            row["template"] = "U2"
+            row["recommendation_id"] = recommendation
+            row["long_form"] = ["sections":[section]]
+        } else {
+            row["headline"] = name
+            row["summary_source"] = "post"
+            row["kind"] = "daily_post"
+            row["takeaways"] = [body]
+            row["takeaway_block_ids"] = ["legacy"]
+        }
+        return row
+    }
+
+    static func peerCard() -> Row {
+        let paragraph: Row = ["title":"Another topic", "body":"A second topic about mixing colors."]
+        let source: Row = ["source_id":"other", "title":"Colors", "url":"https://texts.offline.invalid/colors"]
+        return ["id":"colors", "title":"Mixing colors", "template":"U2", "recommendation_id":"color-rec",
+                "locale":"zh-CN","long_form":["sections":[paragraph]], "sources":[source], "source_index":[source]]
+    }
+
+    static func card() -> Row {
+        if legacy {
+            var legacy = legacyCard()
+            if scenario == "waitDeniedLegacy" { legacy["publishable"] = false }
+            if scenario == "waitPreviewLegacy" { legacy["preview"] = true }
+            return legacy
+        }
+        let single = scenario == "experience"
+        let quick = scenario == "quickTip"
+        let snake = scenario.hasSuffix("Snake")
+        let sourceIDs = single ? ["a"] : ["a","b","c","copy","extra"]
+        let sources: [Row] = sourceIDs.map { key in
+            let path = key == "copy" ? "a?utm_source=qa" : key
+            return ["sourceId":key, "title":labels[key]!, "publisher":"示例编辑室", "author":"示例作者",
+                    "canonicalUrl":"https://texts.offline.invalid/" + path,
+                    "sourceVersion":"v1", "language":"zh-CN", "kind":"article"]
+        }
+        var citations: [Row] = []
+        var blocks: [Row] = []
+        func append(_ key: String, _ role: String, _ heading: String, _ body: String, _ references: [String],
+                    media: [String] = [], section: String? = nil) {
+            var citationIDs: [String] = []
+            for sourceID in single ? ["a"] : references {
+                let number = citations.count + 1
+                let identifier = "point\(number)"
+                citationIDs.append(identifier)
+                citations.append(["citationId":identifier, "sourceId":sourceID, "sourceVersion":"v1",
+                                  "anchor":"第\(number)页", "note":"第\(number)处观察"])
+            }
+            var block: Row = ["blockId":key, "kind":role, "heading":heading, "text":body,
+                              "citationIds":citationIDs, "assetIds":media,
+                              "visualRequired":role == "step" && !media.isEmpty]
+            if let section { block["sectionId"] = section }
+            blocks.append(block)
+        }
+        var images: [String] = []
+        if u2 {
+            if snake { images = ["cover"] }
+            append("intro", "intro", "", "讲到一半，孩子也想当讲故事的人。", ["a"], media:images)
+            if scenario == "shapeU2Snake" {
+                let topics = ["找一张纸", "一起选颜色", "轮流贴车窗", "把画收好"]
+                let notes = ["手边有一张没用完的纸。","我把纸铺在桌面。","孩子挑了一个角。","他想画红车。","我想画蓝车。","我们决定各做一节车厢。","他先画了一扇窗。","画完后把笔递给我。","我画了一扇圆窗。","他又补了一扇方窗。","我们给车厢连上线。","这张画被放在书架上。"]
+                var i = 0
+                for (group, length) in [3,3,4,2].enumerated() {
+                    for part in 0..<length {
+                        append("body"+String(i), "section", part == 0 ? topics[group] : "", notes[i],
+                               [["a"],["b"],["c"]][i%3], section:"part"+String(group))
+                        i += 1
+                    }
+                }
+                append("end", "summary", "文章小结", ending, ["a","b","c"])
+            } else {
+            append("idea1", "section", "留一点空白", idea1, ["a","b"], section:"listen")
+            append("idea2", "section", "", idea2, ["c"], section:"listen")
+            append("choose", "section", "选一个方向", "我们各选一个地方，请小火车在两处都停一停。", ["b"], section:"decide")
+            append("last", "section", "一起收尾", "这一次，我们把剩下的故事留给明天。", ["c"], section:"finish")
+            append("end", "summary", "", ending, ["a","b"])
+            }
+        } else {
+            if !quick { images = ["wheels","blue","red"] }
+            append("intro", "intro", "", "准备几张大小不同的彩纸。", ["a"])
+            append("step1", "step", "先排车厢", "红纸放左边，蓝纸放右边。", ["a","a","copy","b"], media:quick ? [] : ["red","blue"])
+            append("step2", "step", "再添车轮", "每张彩纸下面排两个小圆片。", ["b","c"], media:quick ? [] : ["wheels"])
+            append("step3", "step", "轮流说站名", "从第一站开始，请孩子接着说下一站。", ["c"])
+        }
+        var assets: [Row] = images.map { key in
+            ["assetId":key, "url":"https://art.offline.invalid/" + key + ".png",
+             "origin":"Nuri 图解", "role": key == "cover" ? "cover" : "step",
+             "alt":alt[key]!, "review_status":"approved", "status":"available", "display_allowed":true]
+        }
+        if snake && !u2 { assets[0]["xywh"] = [10,10,640,400] }
+        var row: Row = ["id":id, "title":name, "locale":"zh-CN", "day":day,
+                        "push_published_at":stamp, "template":u2 ? "U2" : "U1",
+                        "subtype":u2 ? (single ? "experience" : "synthesis") : (quick ? "quick_tip" : "visual_steps"),
+                        "status":"published", "source_status":"available", "blocks":blocks,
+                        "sources":sources, "citations":citations, "assets":assets]
+        if u2 { row["recommendation_id"] = recommendation }
+        if versioned {
+            row["content_id"] = contentID
+            row["content_version"] = contentVersion
+            for index in assets.indices {
+                let key = assets[index]["assetId"] as? String
+                assets[index]["block_id"] = key == "wheels" ? "step2" : "step1"
+                assets[index]["content_id"] = contentID
+                assets[index]["content_version"] = contentVersion
+            }
+            row["assets"] = assets
+        }
+        if scenario == "shapeU2Snake" {
+            row["subtype"] = "experience"
+            row["content_id"] = contentID
+            row["content_version"] = contentVersion
+            row["preview"] = false
+            row["publication_status"] = "published"
+            row["publishable"] = true
+            row["cover_asset_id"] = "cover"
+        }
+        if !snake { return row }
+        let mapping = ["blockId":"block_id", "sectionId":"section_id", "assetId":"asset_id",
+                       "sourceId":"source_id", "citationId":"citation_id", "sourceVersion":"source_version",
+                       "canonicalUrl":"url", "assetIds":"asset_ids", "citationIds":"citation_ids",
+                       "visualRequired":"visual_required"]
+        for field in ["blocks","sources","citations","assets"] {
+            let values = row.removeValue(forKey: field) as! [Row]
+            row[field == "sources" ? "source_index" : field] = values.map { value -> Row in
+                var result: Row = [:]
+                for (key, object) in value { result[mapping[key] ?? key] = object }
+                return result
+            }
+        }
+        return row
+    }
+}

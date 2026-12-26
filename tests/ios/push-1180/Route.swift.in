@@ -1,0 +1,46 @@
+private extension ForYouPage {
+    @MainActor
+    func runRouteFixture() async {
+        typealias F = RouteFixture
+        if F.scenario.hasPrefix("wait") {
+            let route = F.u2 ? "/feed/personalized" : "/feed/daily-post"
+            let other = F.u2 ? "/feed/daily-post" : "/feed/personalized"
+            var observed = false
+            let refresh = F.scenario == "waitRefresh"
+            let retain = F.scenario == "waitRetain"
+            var retained = false
+            var sawPeer = false
+            for tick in 0..<170 {
+                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+                if !pending.isEmpty {
+                    observed = true
+                    if retain { retained = today.contains { $0.reference.itemID == F.id } }
+                }
+                if retain && !loading && F.hits(route) == 1 && !observed { await self.refresh() }
+                if !pending.isEmpty && today.contains(where: { $0.reference.itemID == "colors" }) { sawPeer = true }
+                if tick == 15 && refresh && observed { await self.refresh() }
+                guard observed && !loading && pending.isEmpty && tick > 65 else { continue }
+                let current = today.contains { $0.reference.itemID == F.id }
+                let peer = today.contains { $0.reference.itemID == "colors" }
+                let allowed = !F.legacy
+                let n = (refresh || retain) ? 2 : 1
+                let resumed = (F.scenario != "waitResume" || F.hits("resumed") == 1)
+                let ok = resumed && (!retain || retained) && F.hits(route) == ((F.scenario == "waitTimeout" || retain) ? 3 : 2) && F.hits(other) == n && F.hits("/feed/daily-video") == n &&
+                    F.hits("/push/feedback") == n && !failed && current == allowed && (F.u2 || (peer && sawPeer))
+                F.mark(ok, "requests=\(F.hits(route)),other=\(F.hits(other)),video=\(F.hits("/feed/daily-video")),feedback=\(F.hits("/push/feedback")),current=\(current),peer=\(peer),during=\(sawPeer),retained=\(retained),resumed=\(resumed)")
+                return
+            }
+            F.mark(false, "retry timeout or no pending")
+            return
+        }
+        guard !F.touch else { return }
+        for _ in 0..<220 {
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            guard let route = selected else { continue }
+            if route.item.reference.itemID != F.id || filter != (F.videoTest ? .videos : .articles) || route.listen {
+                F.mark(false, "wrong reader selected on push page")
+            }
+            return
+        }
+    }
+}

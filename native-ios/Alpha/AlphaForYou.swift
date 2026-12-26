@@ -161,7 +161,7 @@ struct AlphaHomeFeed: Sendable {
     func today(video: Bool) async throws -> Result {
         let kind: ForYouKind = video ? .dailyVideo : .dailyPost
         let path = service.query(kind.endpoint, [("tz", days.zone.identifier), ("locale", service.language.code)])
-        let response: ForYouEnvelope = try await AlphaAPI().get(path, token: service.token)
+        let response = try await service.dailyEnvelope(kind, path: path)
         try Task.checkCancellation()
         // A withdrawn video can return the same empty envelope as a day
         // without a pick. Once seen today, never substitute yesterday's clip.
@@ -172,7 +172,7 @@ struct AlphaHomeFeed: Sendable {
         }
         let current = try await preview(response, kind: kind, day: days.today)
         return Result(state: response.state ?? "unavailable", card: current,
-                      retry: max(5, min(30, response.retry_after_s ?? 5)))
+                      retry: response.pollDelay)
     }
 
     // A delivery time, a cached title or an open date is only a hint. Require a
@@ -471,6 +471,7 @@ private struct PushEditorialTopic: Sendable {
 }
 
 private struct ForYouPage: View {
+    @Environment(\.scenePhase) private var scenePhase
     let userID: String
     let service: ForYouService
     let onUnauthorized: () -> Void
@@ -483,7 +484,11 @@ private struct ForYouPage: View {
     @State private var history = ForYouHistory()
     @State private var showingSaved = false
     @State private var loading = true
-    @State private var pending = false
+    private struct PendingPick: Equatable {
+        let generation: UUID
+        let seconds: Int
+    }
+    @State private var pending: [ForYouKind: PendingPick] = [:]
     @State private var failed = false
     private struct ReaderRoute: Identifiable {
         let item: ForYouItem
@@ -620,6 +625,15 @@ private struct ForYouPage: View {
             detail(route)
         }
         .task(id: [service.token, String(feedDay.timeIntervalSince1970)]) { await refresh() }
+        .task(id: activePick(.dailyPost)) { [request = activePick(.dailyPost)] in
+            await resumePick(.dailyPost, request)
+        }
+        .task(id: activePick(.dailyVideo)) { [request = activePick(.dailyVideo)] in
+            await resumePick(.dailyVideo, request)
+        }
+        .task(id: activePick(.personalized)) { [request = activePick(.personalized)] in
+            await resumePick(.personalized, request)
+        }
 #if !NURI_PUBLIC
         .task(id: eventRequest) { [request = eventRequest] in
             await eventText.load(request) { eventText = $0 }
@@ -644,6 +658,7 @@ private struct ForYouPage: View {
         let day = Calendar.current.startOfDay(for: activityClock)
         if day != feedDay {
             loadID = nil
+            pending = [:]
             homeFocus = nil
             today = []
             feedDay = day
@@ -764,7 +779,7 @@ private struct ForYouPage: View {
         if !service.aiAllowed {
             return language.copy("Enable AI recommendations in Settings to see your picks.", "在设置中允许 AI 推荐，即可查看今日推荐。", "在設定中允許 AI 推薦，即可查看今日推薦。")
         }
-        if pending {
+        if !pending.isEmpty {
             return language.copy("Nuri is preparing your recommendations.", "Nuri 正在整理推荐。", "Nuri 正在整理推薦。")
         }
         if failed {
@@ -916,7 +931,7 @@ private struct ForYouPage: View {
         loadID = generation
         loading = true
         failed = false
-        pending = false
+        pending = [:]
         history = ForYouHistory.read(userID: userID)
 #if NURI_PUBLIC
         let kinds: [ForYouKind] = service.aiAllowed ? [.dailyPost, .personalized, .dailyVideo] : []
@@ -924,8 +939,6 @@ private struct ForYouPage: View {
         let kinds: [ForYouKind] = service.aiAllowed ? ForYouKind.allCases : [.localActivity]
 #endif
         let known = history.knownDeliveries
-        // While refreshing, keep previously loaded lanes until each one succeeds.
-        var groups = Dictionary(grouping: today, by: { $0.reference.kind })
         await withTaskGroup(of: ForYouRefresh.self) { group in
             for kind in kinds {
                 group.addTask { await service.fetch(kind) }
@@ -946,11 +959,18 @@ private struct ForYouPage: View {
             for await result in group {
                 guard loadID == generation, !Task.isCancelled else { return }
                 switch result {
-                case .cards(let kind, let items, let preparing):
-                    groups[kind] = items
-                    pending = pending || preparing
-                    today = kinds.flatMap { groups[$0] ?? [] }
-                    remember(items)
+                case .cards(let kind, let items, let retry):
+                    guard Calendar.current.startOfDay(for: .now) == feedDay else {
+                        group.cancelAll()
+                        checkDay()
+                        return
+                    }
+                    // A pending response is not a withdrawal. Keep this day's
+                    // last validated edition until a definitive response arrives.
+                    if retry == nil || !items.isEmpty { replacePicks(kind, items) }
+                    if let retry {
+                        pending[kind] = PendingPick(generation: generation, seconds: retry)
+                    }
                 case .feedback(let records):
                     history = ForYouHistory.read(userID: userID)
                     for record in records.reversed() { history.apply(record) }
@@ -961,6 +981,8 @@ private struct ForYouPage: View {
                     failed = true
                 case .unauthorized:
                     group.cancelAll()
+                    loadID = nil
+                    pending = [:]
                     onUnauthorized()
                     return
                 }
@@ -968,6 +990,56 @@ private struct ForYouPage: View {
         }
         guard loadID == generation, !Task.isCancelled else { return }
         loading = false
+    }
+
+    // A late response for a different category must not roll back a finished article.
+    @MainActor private func replacePicks(_ kind: ForYouKind, _ items: [ForYouItem]) {
+        var groups = Dictionary(grouping: today, by: { $0.reference.kind })
+        groups[kind] = items
+        today = ForYouKind.allCases.flatMap { groups[$0] ?? [] }
+        remember(items)
+    }
+
+    private func activePick(_ kind: ForYouKind) -> PendingPick? {
+        scenePhase == .active ? pending[kind] : nil
+    }
+
+    // Recheck only a route which explicitly reported pending, never the whole feed.
+    // Tie the work to this page, account, local day and refresh generation.
+    @MainActor private func resumePick(_ kind: ForYouKind, _ request: PendingPick?) async {
+        guard let request, service.aiAllowed, loadID == request.generation else { return }
+        var delay = request.seconds
+        var budget = 125
+        while !Task.isCancelled && loadID == request.generation && pending[kind] == request {
+            guard delay > 0, delay <= budget else { break }
+            budget -= delay
+            do { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) }
+            catch { return }
+            guard !Task.isCancelled, loadID == request.generation, pending[kind] == request else { return }
+            guard Calendar.current.startOfDay(for: .now) == feedDay else { checkDay(); return }
+            let result = await service.fetch(kind)
+            guard !Task.isCancelled, loadID == request.generation, pending[kind] == request else { return }
+            guard Calendar.current.startOfDay(for: .now) == feedDay else { checkDay(); return }
+            switch result {
+            case .cards(let received, let items, let retry) where received == kind:
+                if retry == nil || !items.isEmpty { replacePicks(kind, items) }
+                guard let retry else { pending[kind] = nil; return }
+                delay = retry
+            case .unauthorized:
+                loadID = nil
+                pending = [:]
+                onUnauthorized()
+                return
+            default:
+                pending[kind] = nil
+                failed = true
+                return
+            }
+        }
+        if !Task.isCancelled, loadID == request.generation, pending[kind] == request {
+            pending[kind] = nil
+            failed = true
+        }
     }
 
     @MainActor private func remember(_ items: [ForYouItem], conversations: [String] = []) {
@@ -1596,20 +1668,8 @@ private struct ForYouDetail: View {
         }
     }
 
-    @ViewBuilder private func readerCover(_ article: ForYouArticle) -> some View {
-        if let art = article.figures.first(where: { $0.designatedCover && $0.privateRow != nil }) {
-            Button { selectedFigure = art } label: {
-                ReadingFigureView(figure: art, fit: false)
-                    .aspectRatio(7.0 / 4.0, contentMode: .fit)
-                    .clipShape(RoundedRectangle(cornerRadius: 18))
-            }.buttonStyle(StableButtonStyle()).accessibilityLabel(art.alt)
-             .accessibilityIdentifier("push.read.lead")
-            if let caption = art.caption {
-                Text(caption).font(NuriTheme.font(13)).foregroundColor(NuriTheme.secondary)
-            }
-        }
-    }
-
+    // The feed artwork may reuse the first step or chapter illustration.
+    // In the reader each image appears only at its owning block.
     private func tips(_ article: ForYouArticle) -> some View {
         let points = article.sections.filter { $0.role == "step" }
         return VStack(alignment: .leading, spacing: 16) {
@@ -1618,7 +1678,6 @@ private struct ForYouDetail: View {
                 readingText(intro)
                 readingImages(intro.figures)
             }
-            readerCover(article)
             VStack(spacing: 0) {
                 ForEach(Array(points.enumerated()), id: \.offset) { index, point in
                     HStack(alignment: .top, spacing: 12) {
@@ -1667,7 +1726,6 @@ private struct ForYouDetail: View {
             } else if let image = article.item.image, !article.sections.contains(where: { $0.images.contains(image) }) {
                 images([image], caption: article.item.title)
             }
-            readerCover(article)
             VStack(spacing: 0) {
                 ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
                     if let first = group.first, let title = first.title {
@@ -3022,7 +3080,7 @@ private struct ForYouArticle: Sendable {
 }
 
 private enum ForYouRefresh: Sendable {
-    case cards(ForYouKind, [ForYouItem], Bool)
+    case cards(ForYouKind, [ForYouItem], retryAfter: Int?)
     case feedback([PushFeedbackRecord])
     case history([ForYouItem], incomplete: Bool = false, conversations: [String] = [])
     case failed
@@ -3129,12 +3187,25 @@ private struct ForYouService: Sendable {
         }
     }
 
+    // The initial daily GET can claim a generation job that outlives the
+    // request deadline. Recheck the same account/day once, then only follow
+    // explicit pending responses. Never retry a write, denial or invalid media.
+    func dailyEnvelope(_ kind: ForYouKind, path: String) async throws -> ForYouEnvelope {
+        do {
+            return try await AlphaAPI().get(path, token: token)
+        } catch AlphaAPIError.timeout where kind == .dailyPost {
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+            try Task.checkCancellation()
+            return try await AlphaAPI().get(path, token: token)
+        }
+    }
+
     func fetch(_ kind: ForYouKind) async -> ForYouRefresh {
         do {
             switch kind {
             case .dailyPost, .dailyVideo:
                 let path = query(kind.endpoint, [("tz", TimeZone.current.identifier), ("locale", language.code)])
-                let response: ForYouEnvelope = try await AlphaAPI().get(path, token: token)
+                let response = try await dailyEnvelope(kind, path: path)
                 var card: ForYouItem?
                 if response.state == "ready", let wire = response.card {
                     card = try await validateMedia(article(wire, kind: kind))?.item
@@ -3143,7 +3214,8 @@ private struct ForYouService: Sendable {
                 if card?.published == nil, card?.publicationDay == nil, let day = response.day, Self.dateOnly(day) {
                     card?.publicationDay = day
                 }
-                return .cards(kind, card.map { [$0] } ?? [], response.state == "pending")
+                return .cards(kind, card.map { [$0] } ?? [],
+                              retryAfter: response.state == "pending" ? response.pollDelay : nil)
             case .personalized:
                 let path = query(kind.endpoint, [("count", "3"), ("presentation", "category_cards")])
                 let response: ForYouEnvelope = try await AlphaAPI().get(path, token: token)
@@ -3166,15 +3238,16 @@ private struct ForYouService: Sendable {
                     }
                     return item
                 } ?? []
-                return .cards(kind, cards, response.publication_state == "preparing")
+                return .cards(kind, cards,
+                              retryAfter: response.publication_state == "preparing" ? response.pollDelay : nil)
 #if NURI_PUBLIC
-            case .localActivity: return .cards(kind, [], false)
+            case .localActivity: return .cards(kind, [], retryAfter: nil)
 #else
             case .localActivity:
                 let path = query(kind.endpoint, [("locale", language.code)])
                 let response: ForYouEnvelope = try await AlphaAPI().get(path, token: token)
                 let cards = response.state == "ready" ? response.items?.prefix(6).compactMap { article($0, kind: kind)?.item } ?? [] : []
-                return .cards(kind, cards, false)
+                return .cards(kind, cards, retryAfter: nil)
 #endif
             }
         } catch AlphaAPIError.unauthorized {
@@ -3937,6 +4010,9 @@ private struct ForYouService: Sendable {
         if kind == .personalized, card.original_media?.kind == "podcast", card.recall == nil, ref.template != "U7" { ref.template = "U3" }
         let image = safeURL(card.image_url) ?? safeURL(card.thumbnail_url)
         let source = clean(card.source_label) ?? clean(card.publisher)
+        if kind == .dailyPost || (kind == .personalized && (ref.template ?? "U2") == "U2") {
+            guard card.isPublishableReader else { return nil }
+        }
         if card.structuredReading {
             let daily = kind == .dailyPost
             let template = card.push_template ?? card.template
@@ -3944,7 +4020,6 @@ private struct ForYouService: Sendable {
                   template == "U2" || (daily && template == "U1"),
                   card.template == nil || card.template == template,
                   (template == "U1" ? ["visual_steps", "quick_tip"] : ["experience", "synthesis"]).contains(card.subtype ?? ""),
-                  card.isPublishableReader,
                   daily || (ref.template == "U2" && card.recall == nil &&
                             (card.recommendation_id == nil || card.recommendation_id == ref.recommendationID)),
                   !["urgent_suppressed", "consent_required", "unavailable"].contains(card.resource_status ?? ""),
@@ -4232,6 +4307,7 @@ private struct ForYouService: Sendable {
 
 private struct ForYouEnvelope: Decodable, Sendable {
     let retry_after_s: Int?
+    var pollDelay: Int { max(5, min(30, retry_after_s ?? 5)) }
     let day: String?
     let feed_request_id: String?
     let generated_at: String?
