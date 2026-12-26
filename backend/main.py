@@ -277,6 +277,7 @@ async def _lifespan(_app: FastAPI):
     yield
 
 app = FastAPI(title="Family Growth Radar API", lifespan=_lifespan)
+from backend import execution_trace
 
 
 @app.exception_handler(core_family_store.ProfileStorageUnavailable)
@@ -2262,6 +2263,12 @@ async def get_personalized_feed(
     else:
         mode = "default"
     feed_delivery.log_personalized_feed_decision(uid, context, items)
+    execution_trace.emit("个性化推荐决策", "fallback" if mode == "default_unavailable" else "ok",
+                         reason={"default_privacy": "隐私设置限制个性化", "conversation": "按对话匹配",
+                                 "profile": "按档案匹配", "default_unavailable": "读取异常后使用默认推荐"
+                                 }.get(mode, "使用默认推荐"),
+                         count=len(items), mode=mode, used_chat=bool(used_conversation),
+                         has_age=bool(context.get("child_age_context")))
     feed_request_id = str(uuid.uuid4())
     for rank, item in enumerate(items, start=1):
         item["rank"] = rank
@@ -5543,8 +5550,16 @@ class _Turn(NamedTuple):
 
 
 async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Turn:
-    sb = _require_chat_storage()
-    session = await _load_owned_session(session_id, uid, sb)
+    from backend import execution_trace as xt
+    xt.actor(uid)
+    xt.emit("会话校验", "start")
+    try:
+        sb = _require_chat_storage()
+        session = await _load_owned_session(session_id, uid, sb)
+    except Exception as exc:
+        xt.emit("会话校验", "error", error=type(exc).__name__)
+        raise
+    xt.emit("会话校验", "ok")
     owner_uid = uid
 
     # Warms the cache the synchronous response envelope reads. Cheap: it is one
@@ -5573,6 +5588,7 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
     # Load history first, then durably insert the user turn. If either database
     # operation fails, stop before generating a reply: showing a successful AI
     # turn backed only by process memory is the data-loss bug this guards.
+    history_loaded = False
     try:
         # A single conversation can exceed PostgREST's page cap. Take the
         # newest window first, then restore reading order for the prompt.
@@ -5587,6 +5603,8 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
         # A push branch is a navigation anchor, never main-conversation context.
         msgs = [m for m in _visible_chat_messages(raw_messages)
                 if (m.get("transition") or {}).get("kind") != "push_branch"]
+        xt.emit("读取会话历史", "ok", count=len(msgs))
+        history_loaded = True
         existing_user = next(
             (message for message in msgs if message.get("id") == user_msg["id"]),
             None,
@@ -5610,9 +5628,13 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
                 _verify_existing_message(persisted, user_msg)
                 user_msg = {**user_msg, **persisted}
     except HTTPException:
+        xt.emit("保存用户消息" if history_loaded else "读取会话历史", "error", error="HTTPException")
         raise
     except Exception as e:
+        xt.emit("保存用户消息" if history_loaded else "读取会话历史", "error", error=type(e).__name__)
         _raise_chat_storage_error("user message persistence", e)
+    xt.link(user_msg["id"])
+    xt.emit("保存用户消息", "ok", reason="新建" if user_message_created else "复用")
     if not any(message.get("id") == user_msg["id"] for message in msgs):
         msgs.append(user_msg)
 
@@ -5620,7 +5642,13 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
     # scripted-state update, normalization or title model can run. Postgres'
     # primary-key uniqueness makes this the atomic single-generator boundary.
     ai_id = _ai_message_id(session_id, user_msg["id"])
-    claim = await _acquire_generation_claim(sb, session_id, ai_id)
+    try:
+        claim = await _acquire_generation_claim(sb, session_id, ai_id)
+    except Exception as exc:
+        xt.emit("回复幂等检查", "error", error=type(exc).__name__)
+        raise
+    xt.emit("回复幂等检查", "skip" if claim.replayed_message is not None else "ok",
+            reason="重放" if claim.replayed_message is not None else "已占用")
     replayed_ai_message = claim.replayed_message
     if replayed_ai_message is not None:
         raw_replay = await _chat_row_by_id(
@@ -5665,6 +5693,7 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
 
         user_turns = sum(1 for m in msgs if m["role"] == "user")
         profile, children = await core_family_store.load_profile(owner_uid, include_child_ids=True)
+        xt.emit("读取家庭档案", "ok", count=len(children), profile=bool(profile))
         # Only the model's window changes. Keep the user's durable transcript
         # and the idempotent replay path above independent of profile edits.
         boundary = _roster_boundary(owner_uid, children, raw_messages, session_id)
@@ -5714,6 +5743,7 @@ async def _prepare_turn(session_id: str, body: "UserMessageIn", uid: str) -> _Tu
             ),
         )
     except (Exception, asyncio.CancelledError):
+        xt.emit("准备对话", "error", error="PreparationError")
         await _release_generation_claim(
             sb, session_id, ai_id, claim.token,
         )
@@ -5951,28 +5981,71 @@ async def _route_and_search(
         sensitive_children,
         on=turn.temporal.user_local.date(),
     )
-    route = await route_turn(
-        routing_history,
-        client=aoai,
-        child_context=child_context,
-        sensitive_children=sensitive_children,
-    )
+    from backend import execution_trace as xt
+    try:
+        route = await route_turn(
+            routing_history,
+            client=aoai,
+            child_context=child_context,
+            sensitive_children=sensitive_children,
+        )
+    except Exception as exc:
+        xt.emit("判断检索路由", "timeout" if isinstance(exc, TimeoutError) else "error",
+                error=type(exc).__name__)
+        raise
+    xt.emit("判断检索路由", "ok", search=bool(route.needs_search),
+            medical=bool(route.is_medical), elapsed_ms=int((time.perf_counter() - started) * 1000))
     if metrics:
         metrics.mark("route_ms", started)
         metrics.set(**route_metrics(route))
     if not route.needs_search:
+        xt.emit("检索公开来源", "skip", reason="路由无需")
         return route, []
 
     started = time.perf_counter()
-    results = await search_sources(
-        route.search_query, zh_query=route.search_query_zh,
-        scope=route.search_scope, is_medical=route.is_medical,
-        sb=_get_supabase(),
-    )
+    try:
+        results = await search_sources(
+            route.search_query, zh_query=route.search_query_zh,
+            scope=route.search_scope, is_medical=route.is_medical,
+            sb=_get_supabase(),
+        )
+    except Exception as exc:
+        xt.emit("检索公开来源", "timeout" if isinstance(exc, TimeoutError) else "error",
+                error=type(exc).__name__)
+        raise
+    xt.emit("检索公开来源", "ok", count=len(results),
+            elapsed_ms=int((time.perf_counter() - started) * 1000))
     if metrics:
         metrics.mark("search_ms", started)
         metrics.set(search_hits=len(results), search_provider=get_search_provider().name)
     return route, results
+
+
+def _trace_reply_context(rc: "_ReplyContext", *, four_model: bool) -> None:
+    """Record bounded source and decision facts, never rendered context text."""
+    from backend import execution_trace as xt
+    xt.emit("读取卡片", "ok" if rc.card else "skip", present=bool(rc.card))
+    xt.emit("读取家庭记忆", "ok" if rc.memory else "skip", present=bool(rc.memory))
+    xt.emit("读取家庭档案上下文", "ok" if rc.profile else "skip", present=bool(rc.profile))
+    xt.emit("读取会话摘要", "ok" if rc.state else "skip", present=bool(rc.state))
+    xt.emit("读取内部规则", "ok" if rc.internal else "skip", present=bool(rc.internal))
+    tier = getattr(rc.evidence, "risk_tier", "none")
+    xt.emit("安全判断", "ok", elevated=tier in {
+        "referral", "medical", "caregiver_harm", "crisis", "emergency",
+    })
+    if four_model:
+        xt.emit("判断检索路由", "ok" if rc.route else "skip",
+                search=bool(getattr(rc.route, "needs_search", False)))
+        xt.emit("检索公开来源", "ok" if rc.search_results else "skip",
+                count=len(rc.search_results or ()))
+        facts = getattr(rc.trace, "facts", {}) or {}
+        for key, step in (("family_enrich_error", "读取家庭记忆"),
+                          ("knowledge_error", "检索公开来源"),
+                          ("state_error", "读取会话摘要")):
+            if key in facts:
+                error = str(facts[key])
+                xt.emit(step, "timeout" if error == "TimeoutError" else "error",
+                        error=error if error.isidentifier() else "DependencyError")
 
 
 #: Which turn pipeline builds the prompt. "four_model" runs the four
@@ -6126,7 +6199,7 @@ async def _reply_context_four_model(
                 search_provider=get_search_provider().name,
             )
 
-    return _ReplyContext(
+    rc = _ReplyContext(
         card=bundle.card,
         memory=bundle.memory,
         profile=bundle.profile,
@@ -6141,6 +6214,8 @@ async def _reply_context_four_model(
         family=bundle.family,
         evidence=bundle.evidence,
     )
+    _trace_reply_context(rc, four_model=True)
+    return rc
 
 
 async def _reply_context(
@@ -6186,7 +6261,7 @@ async def _reply_context(
     )
     if metrics:
         metrics.mark("context_ms", started)
-    return _ReplyContext(
+    rc = _ReplyContext(
         card=_card_ctx(_active_card_id(turn), gen_cards),
         # Appended to the memory block rather than given a heading of its own:
         # both answer "what does NURI already know about this family", and a
@@ -6200,6 +6275,8 @@ async def _reply_context(
         route=route,
         search_results=results,
     )
+    _trace_reply_context(rc, four_model=False)
+    return rc
 
 
 def _plan_prompt(rc: _ReplyContext) -> tuple[Optional[str], Optional[int]]:
@@ -6304,6 +6381,19 @@ async def _after_turn(rc: _ReplyContext, turn: _Turn, session_id: str) -> None:
         await core_state_store.refresh_if_needed(
             session_id, history, temporal_context=turn.temporal, offset=offset,
         )
+    from backend import execution_trace as xt
+    xt.emit("异步摘要", "ok" if window is not None else "skip")
+
+
+async def _trace_memory_update(*args, **kwargs) -> None:
+    from backend import execution_trace as xt
+    try:
+        await core_family.extract_and_upsert_memories(*args, **kwargs)
+    except Exception as exc:
+        xt.emit("异步记忆", "error", error=type(exc).__name__)
+        raise
+    else:
+        xt.emit("异步记忆", "ok")
 
 
 _CITATION_MARKER = re.compile(r"\s*\[(\d{1,2})\]")
@@ -6861,10 +6951,14 @@ async def post_message(
 ):
     """Non-streaming turn. Kept as the fallback for clients that can't consume
     the SSE endpoint below (and for hosts that buffer streamed responses)."""
+    from backend import execution_trace as xt
+    xt.actor(uid)
     await _require_chat_allowance(session_id, body, uid)
     metrics = _TurnMetrics(streamed=False)
     turn = await _prepare_turn(session_id, body, uid)
     if turn.replayed_ai_message is not None:
+        xt.emit("回复幂等重放", "skip", reason="已有回答")
+        xt.finish("skipped", "已返回原回答")
         # A replay must report the events of the turn it is replaying, not an
         # empty set: an idempotent retry that silently loses the escalation
         # flag is worse than no flag at all.
@@ -6884,20 +6978,26 @@ async def post_message(
 
     try:
         if turn.fix_text:
+            xt.emit("生成回复", "start", reason="人工纠错")
             ai_text = await _fix_reply(
                 turn.msgs, turn.fix_text, turn.owner_uid,
                 operation_id=turn.user_msg["id"],
             )
+            xt.emit("生成回复", "ok", reason="人工纠错")
         elif not recommendations and "video" not in kinds and (product := await _find_turn_products(body, turn.owner_uid)):
+            xt.emit("商品资源", "ok", count=int(bool(product)))
             ai_text, transition = product.reply, product.transition
         elif oai:
             rc = await _reply_context(turn, body, metrics)
             media = await _chat_resources(body, turn, rc, kinds, recommendations)
+            xt.emit("读取媒体资源", "ok" if media else "skip", count=int(bool(media)))
             if resource_answer := await _resource_answer(body, rc, kinds, media, recommendations):
+                xt.emit("生成回复", "ok", reason="资源直答")
                 ai_text, transition = resource_answer
             else:
                 system_prompt, history_window = _plan_prompt(rc)
                 system_prompt = _resource_prompt(system_prompt, media, bool(recommendations) and _shopping_safe(rc))
+                xt.emit("生成回复", "start", model=core_dialogue_reply.REPLY_MODEL)
                 reply = await anyio.to_thread.run_sync(
                     lambda: core_dialogue_reply.nuri_reply_sync(
                         turn.msgs, rc.card, rc.memory, rc.profile, rc.style,
@@ -6907,6 +7007,7 @@ async def post_message(
                         cache_key=core_dialogue_reply.prompt_cache_key(turn.owner_uid),
                     )
                 )
+                xt.emit("生成回复", "ok", model=core_dialogue_reply.REPLY_MODEL)
                 quick_replies = reply.get("quick_replies", [])
                 ai_text = _strip_citation_markers(reply["text"])
                 transition = media
@@ -6914,16 +7015,20 @@ async def post_message(
                     links = "\n\n" + _catalog_links(media, _product_language(body))
                     ai_text += links
         else:
+            xt.emit("生成回复", "start", reason="预设流程")
             (
                 ai_text, quick_replies, transition, step_from, step_to,
             ) = await _scripted_reply(turn.session, session_id)
             script_step = (step_from, step_to)
+            xt.emit("生成回复", "ok", reason="预设流程")
 
+        xt.emit("保存AI回复", "start")
         metadata = _turn_metadata(turn, rc, metrics)
         ai_msg = await _persist_ai_turn(
             session_id, turn, ai_text, quick_replies, transition, sources,
             script_step=script_step, metadata=metadata,
         )
+        xt.emit("保存AI回复", "ok", created=bool(getattr(ai_msg, "created", True)))
         if script_step is not None:
             await _advance_script_step(
                 turn.session, sb, script_step[0], script_step[1],
@@ -6931,6 +7036,8 @@ async def post_message(
         claim_completed = True
         background_tasks.add_task(alpha_usage.record_attachment, uid, turn.user_msg["id"], transition)
     except core_dialogue_reply.ReplyProviderUnavailable as exc:
+        xt.emit("生成回复", "error", error=type(exc).__name__)
+        xt.finish("error", "模型暂不可用")
         # The user row is durable, but there is no answer to persist or learn
         # from. The finally block releases the deterministic reply claim so
         # the same client_message_id can be answered after capacity returns.
@@ -6941,6 +7048,10 @@ async def post_message(
             status.HTTP_429_TOO_MANY_REQUESTS if exc.code == "rate_limited" else status.HTTP_503_SERVICE_UNAVAILABLE,
             _reply_provider_error(exc),
         ) from None
+    except Exception as exc:
+        xt.emit("对话处理", "error", error=type(exc).__name__)
+        xt.finish("error", "对话处理失败")
+        raise
     finally:
         if not claim_completed:
             await _release_generation_claim(
@@ -6969,12 +7080,14 @@ async def post_message(
     if ai_message_created and oai and turn.owner_uid and (
         product is None or (runtime.alpha_features_available() and core_family_store.explicit_link_preference(body.text or ""))
     ):
+        xt.emit("异步记忆", "info", reason="已排队")
         background_tasks.add_task(
-            core_family.extract_and_upsert_memories,
+            _trace_memory_update,
             turn.msgs + [ai_msg], turn.owner_uid, session_id,
             temporal_context=turn.temporal,
         )
 
+    xt.finish("ok", "对话已保存")
     return _turn_envelope(turn, [ai_msg], metadata)
 
 
@@ -7015,6 +7128,8 @@ async def post_message_stream(
     before the response starts so a bad session can still 404 normally; once
     streaming begins, failures arrive as an error event.
     """
+    from backend import execution_trace as xt
+    xt.actor(uid)
     await _require_chat_allowance(session_id, body, uid)
     metrics = _TurnMetrics(streamed=True)
     turn = await _prepare_turn(session_id, body, uid)
@@ -7043,6 +7158,8 @@ async def post_message_stream(
         kinds = _turn_media_kinds(body, turn) if not recommendations else ()
         try:
             if turn.replayed_ai_message is not None:
+                xt.emit("回复幂等重放", "skip", reason="已有回答")
+                xt.finish("skipped", "已返回原回答")
                 replay_text = turn.replayed_ai_message.get("text") or ""
                 if replay_text:
                     yield _sse({"type": "delta", "text": replay_text})
@@ -7052,24 +7169,30 @@ async def post_message_stream(
                 })
                 return
             if turn.fix_text:
+                xt.emit("生成回复", "start", reason="人工纠错")
                 ai_text = await _fix_reply(
                     turn.msgs, turn.fix_text, turn.owner_uid,
                     operation_id=turn.user_msg["id"],
                 )
+                xt.emit("生成回复", "ok", reason="人工纠错")
                 yield _sse({"type": "delta", "text": ai_text})
             elif not recommendations and "video" not in kinds and (product := await _find_turn_products(body, turn.owner_uid)):
+                xt.emit("商品资源", "ok", count=int(bool(product)))
                 ai_text, transition = product.reply, product.transition
                 yield _sse({"type": "delta", "text": ai_text})
             elif aoai:
                 rc = await _reply_context(turn, body, metrics)
                 media = await _chat_resources(body, turn, rc, kinds, recommendations)
+                xt.emit("读取媒体资源", "ok" if media else "skip", count=int(bool(media)))
                 if resource_answer := await _resource_answer(body, rc, kinds, media, recommendations):
+                    xt.emit("生成回复", "ok", reason="资源直答")
                     ai_text, transition = resource_answer
                     yield _sse({"type": "delta", "text": ai_text})
                 else:
                     system_prompt, history_window = _plan_prompt(rc)
                     system_prompt = _resource_prompt(system_prompt, media, bool(recommendations) and _shopping_safe(rc))
                     reply = None
+                    xt.emit("生成回复", "start", model=core_dialogue_reply.REPLY_MODEL)
                     async for kind, value in core_dialogue_reply.nuri_reply_stream(
                         turn.msgs, rc.card, rc.memory, rc.profile, rc.style,
                         rc.internal, rc.sources, metrics, system_prompt, history_window,
@@ -7081,6 +7204,7 @@ async def post_message_stream(
                             yield _sse({"type": "delta", "text": value})
                         else:
                             reply = value
+                    xt.emit("生成回复", "ok", model=core_dialogue_reply.REPLY_MODEL)
                     reply = reply or dict(core_dialogue_reply.NURI_FALLBACK)
                     quick_replies = reply.get("quick_replies", [])
                     # Deltas carry any raw marker. Persist the cleaned text.
@@ -7091,22 +7215,27 @@ async def post_message_stream(
                         ai_text += links
                         yield _sse({"type": "delta", "text": links})
             else:
+                xt.emit("生成回复", "start", reason="预设流程")
                 (
                     ai_text, quick_replies, transition, step_from, step_to,
                 ) = await _scripted_reply(turn.session, session_id)
                 script_step = (step_from, step_to)
+                xt.emit("生成回复", "ok", reason="预设流程")
                 yield _sse({"type": "delta", "text": ai_text})
 
+            xt.emit("保存AI回复", "start")
             metadata = _turn_metadata(turn, rc, metrics)
             ai_msg = await _persist_ai_turn(
                 session_id, turn, ai_text, quick_replies, transition, sources,
                 script_step=script_step, metadata=metadata,
             )
+            xt.emit("保存AI回复", "ok", created=bool(getattr(ai_msg, "created", True)))
             if script_step is not None:
                 await _advance_script_step(
                     turn.session, sb, script_step[0], script_step[1],
                 )
             pending_token = None
+            xt.finish("ok", "对话已保存")
             finished["usage_transition"] = transition
             if getattr(ai_msg, "created", True):
                 finished["input_usage"] = {
@@ -7123,6 +7252,7 @@ async def post_message_stream(
             if ai_message_created and oai and turn.owner_uid and (
                 product is None or (runtime.alpha_features_available() and core_family_store.explicit_link_preference(body.text or ""))
             ):
+                xt.emit("异步记忆", "info", reason="已排队")
                 finished["memory_args"] = (
                     turn.msgs + [ai_msg], turn.owner_uid, session_id,
                 )
@@ -7132,6 +7262,8 @@ async def post_message_stream(
                 **_turn_envelope(turn, [ai_msg], metadata),
             })
         except Exception as e:
+            xt.emit("对话处理", "error", error=type(e).__name__)
+            xt.finish("error", "流式对话失败")
             print(f"[error] post_message_stream failed: {type(e).__name__}: {e}")
             if not isinstance(e, core_dialogue_reply.ReplyProviderUnavailable):
                 metrics.set(status="error", error=f"{type(e).__name__}: {e}"[:500])
@@ -7175,9 +7307,15 @@ async def post_message_stream(
             await _after_turn(rc, turn, session_id)
         args = finished.get("memory_args")
         if args:
-            await core_family.extract_and_upsert_memories(
-                *args, **finished.get("memory_kwargs", {}),
-            )
+            try:
+                await core_family.extract_and_upsert_memories(
+                    *args, **finished.get("memory_kwargs", {}),
+                )
+            except Exception as exc:
+                xt.emit("异步记忆", "error", error=type(exc).__name__)
+                raise
+            else:
+                xt.emit("异步记忆", "ok")
 
     return _ChatStreamResponse(
         events(),
@@ -8550,6 +8688,17 @@ async def discover_nearby_events(body: alpha_nearby_events.NearbyEventsRequest, 
 
 
 app.include_router(api)
+from backend import admin_execution_traces
+
+
+def _trace_dashboard_db(source):
+    if source is not None and source != "testing":
+        raise HTTPException(503, "Dashboard data source unavailable")
+    return _get_supabase()
+
+
+app.include_router(admin_execution_traces.make_router(_require_admin, _trace_dashboard_db))
+app.add_middleware(execution_trace.TraceMiddleware)
 app.include_router(admin_content_pool.make_router(_require_admin))
 app.include_router(family_plans.build_router(
     _req_uid, _require_chat_storage, _load_owned_session, _load_finished_ai_reply,

@@ -968,6 +968,9 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
     standing = await dp.recommendation_standing(user_id, children, context)
     plans = await dp.plans_for_today(user_id, children, profile, day, now, context=context, locale=locale,
                                      standing=standing, budget_left=budget_left)
+    from backend import execution_trace as xt
+    xt.emit("视频选题", "ok" if plans else "skip", count=len(plans), has_age=bool(child_age_context),
+            has_memory=bool(standing), excluded=len(exclude), search_budget=bool(budget_left))
 
     from backend.feed import editorial
     use_writer = (editorial.enabled() and runtime.aoai and context.get("external_research_allowed")
@@ -999,10 +1002,13 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
                 try:
                     candidates = await find_candidates(plan, locale, exclude)
                 except search_budget.SearchBudgetSpent as exc:
+                    xt.emit("检索视频", "skip", reason="搜索预算用尽")
                     refused = exc
                     continue
+            xt.emit("视频候选来源", "ok" if candidates else "skip", source=origin, count=len(candidates))
             if plan.decision:
                 candidates = [c for c in candidates if push_policy.eligible_text(plan, c.title + "\n" + c.description)]
+                xt.emit("视频适配检查", "ok" if candidates else "skip", remaining=len(candidates))
             for _ in range(min(len(candidates), 4)):
                 pick = await anyio.to_thread.run_sync(lambda: pick_video(
                     candidates, concern=plan.concern,
@@ -1014,7 +1020,9 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
                 candidate = pick["candidate"]
                 candidates = [c for c in candidates if c.video_id != candidate.video_id]
                 if not await video_availability.available(candidate.video_id):
+                    xt.emit("视频有效性复检", "skip", reason="未确认可播放，排除此候选")
                     continue
+                xt.emit("视频有效性复检", "ok", reason="可用性检查通过")
                 card = build_card(pick, plan, locale=locale)
                 if SCORE_MODE != "llm" and video_lang_of(card["display_title"]) != ("en" if locale == "en" else "zh"):
                     try:

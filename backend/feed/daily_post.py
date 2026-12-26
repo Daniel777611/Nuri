@@ -1798,9 +1798,14 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
     standing = await recommendation_standing(user_id, children, context)
     plans = await plans_for_today(user_id, children, profile, day, now, context=context, locale=locale,
                                   standing=standing, budget_left=budget_left)
+    from backend import execution_trace as xt
+    xt.emit("图文选题", "ok" if plans else "skip", count=len(plans), has_age=bool(child_age_context),
+            has_memory=bool(standing), excluded=len(exclude), search_budget=bool(budget_left))
 
     from backend.feed import editorial
     catalog = await push_policy.catalog() if plans else None
+    xt.emit("内容来源选择", "ok", mode=push_policy.catalog_mode(),
+            reviewed_available=bool(catalog), reader=bool(reader_delivery.enabled()))
     if (plans and editorial.enabled() and runtime.aoai and not reader_delivery.enabled()
             and context.get("external_research_allowed") and context.get("state") != "privacy_off"):
         shortlist = [p for p in plans if p.shared_search and p.decision and p.decision.get("personal")]
@@ -1827,6 +1832,7 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
             try:
                 if reader_delivery.enabled():
                     card = await reader_delivery.daily_candidate(catalog or [], plan, locale, exclude, standing, now)
+                    xt.emit("匹配已审稿", "ok" if card else "skip", matched=bool(card))
                     if card:
                         return card, plan
                     continue
@@ -1834,6 +1840,7 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
                     summary = await daily_summary.reviewed_summary(catalog, plan, locale, exclude, standing, now)
                 else:
                     summary = await daily_summary.summary_for(plan, locale, exclude, standing, now=now)
+                xt.emit("整合多源摘要", "ok" if summary else "skip", reviewed=catalog is not None)
             except search_budget.SearchBudgetSpent as exc:
                 refused = exc
                 continue
@@ -1844,7 +1851,9 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
             continue
         try:
             candidates = await find_candidates(plan, locale, exclude)
+            xt.emit("检索图文候选", "ok" if candidates else "skip", count=len(candidates))
         except search_budget.SearchBudgetSpent as exc:
+            xt.emit("检索图文候选", "skip", reason="搜索预算用尽")
             # These words aren't in the shared pool and there is no budget to
             # search them; the next plan's may be.
             refused = exc

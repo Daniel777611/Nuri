@@ -15,13 +15,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from contextlib import asynccontextmanager
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from typing import Any, Literal, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import anyio
 
-from backend import llm_usage, locales, push_apns, push_fcm, stores
+from backend import execution_trace as xt, llm_usage, locales, push_apns, push_fcm, stores
 from backend.feed import local_activity_service as activities
 from backend.feed import five_daily, push_policy
 from backend.nuri_core import care_notifications as care
@@ -134,6 +135,7 @@ async def _featured_post(sb: Any, uid: str) -> Optional[dict]:
             result = await feed_daily_post.get_daily_post(uid, zone, now=now)
     except Exception as exc:  # noqa: BLE001 - the notification can go without it
         log.warning("featured post failed: %s", type(exc).__name__)
+        xt.emit("文章候选", "error", reason="source_unavailable", error=type(exc).__name__)
         return None
     card = result.get("card") if result.get("state") == "ready" else None
     return card if card and card.get("id") and card.get("headline") else None
@@ -153,9 +155,12 @@ async def _queue(sb: Any, row: dict) -> Optional[dict]:
 
     inserted = await anyio.to_thread.run_sync(_insert)
     if not inserted:
+        xt.emit("通知入队", "skip", reason="duplicate")
         return None  # Already queued for this account today.
 
     event = inserted[0]
+    xt.link(event["id"])
+    xt.emit("通知入队", "ok", reason="queued")
     # The route needs the id the database just assigned, so it is written back
     # rather than guessed. §10: the app only accepts a controlled relative path.
     route = care.route_for(event["id"])
@@ -208,6 +213,26 @@ def compose_care_text(prompt: str) -> str:
 
 
 async def generate_care_event(
+    sb: Any, uid: str, *, scheduled_at: Optional[datetime] = None,
+    now: Optional[datetime] = None, slot: Optional[str] = None,
+    compose_only: bool = False,
+) -> Optional[dict]:
+    async with xt.run("push", "生成关怀通知", uid=uid):
+        event = await _generate_care_event_impl(
+            sb, uid, scheduled_at=scheduled_at, now=now, slot=slot, compose_only=compose_only)
+        if event is None:
+            xt.emit("关怀候选", "skip", reason="not_queued")
+            xt.finish("skipped", "本次未生成关怀通知")
+        elif compose_only:
+            xt.emit("关怀候选", "ok", reason="prepared")
+            xt.finish("ok", "关怀通知内容已生成")
+        else:
+            xt.link(event["id"])
+            xt.finish("ok", "关怀通知已入队")
+        return event
+
+
+async def _generate_care_event_impl(
     sb: Any,
     uid: str,
     *,
@@ -233,11 +258,14 @@ async def generate_care_event(
     if push_policy.enabled():
         try:
             if not await push_policy.care_allowed(uid, "", now):
+                xt.emit("关怀候选", "skip", reason="policy_blocked")
                 return None
-        except Exception:
+        except Exception as exc:
+            xt.emit("关怀候选", "error", reason="policy_unavailable", error=type(exc).__name__)
             return None
     signals = await anyio.to_thread.run_sync(lambda: care.latest_signals(sb, uid, now=now))
     if signals.is_empty():
+        xt.emit("关怀候选", "skip", reason="no_signals")
         return None
 
     nickname = ""
@@ -256,14 +284,18 @@ async def generate_care_event(
         title, body = care.parse_completion(care.scrub_names(text, child_names))
     except Exception as exc:  # noqa: BLE001 - a failed line must not fail the run
         log.warning("care composition failed: %s", type(exc).__name__)
+        xt.emit("关怀写作", "error", reason="model_failed", error=type(exc).__name__)
 
     if not title or not body:
         title, body = care.fallback_message()
+        xt.emit("关怀写作", "fallback", reason="template_used")
     if push_policy.enabled():
         try:
             if not await push_policy.care_allowed(uid, f"{title} {body}", now):
+                xt.emit("关怀候选", "skip", reason="policy_blocked")
                 return None
-        except Exception:
+        except Exception as exc:
+            xt.emit("关怀候选", "error", reason="policy_unavailable", error=type(exc).__name__)
             return None
 
     if scheduled_at is None and slot:
@@ -280,6 +312,20 @@ async def generate_care_event(
 
 
 async def generate_post_event(
+    sb: Any, uid: str, *, now: Optional[datetime] = None, slot: Optional[str] = None,
+) -> Optional[dict]:
+    async with xt.run("push", "生成文章通知", uid=uid):
+        event = await _generate_post_event_impl(sb, uid, now=now, slot=slot)
+        if event is None:
+            xt.emit("文章候选", "skip", reason="not_queued")
+            xt.finish("skipped", "本次未生成文章通知")
+        else:
+            xt.link(event["id"])
+            xt.finish("ok", "文章通知已入队")
+        return event
+
+
+async def _generate_post_event_impl(
     sb: Any,
     uid: str,
     *,
@@ -293,6 +339,7 @@ async def generate_post_event(
     now = now or _now()
     post = await _featured_post(sb, uid)
     if not post:
+        xt.emit("文章候选", "skip", reason="no_candidate")
         return None
     title, body = care.post_message(post)
     day = slot or now.astimezone(timezone.utc).date().isoformat()
@@ -312,12 +359,27 @@ async def _daily_video(sb: Any, uid: str) -> Optional[dict]:
         result = await feed_daily_video.get_daily_video(uid, zone)
     except Exception as exc:  # noqa: BLE001 - the notification can go without it
         log.warning("daily video failed: %s", type(exc).__name__)
+        xt.emit("视频候选", "error", reason="source_unavailable", error=type(exc).__name__)
         return None
     card = result.get("card") if result.get("state") == "ready" else None
     return card if card and card.get("id") and card.get("video_id") else None
 
 
 async def generate_video_event(
+    sb: Any, uid: str, *, now: Optional[datetime] = None, slot: Optional[str] = None,
+) -> Optional[dict]:
+    async with xt.run("push", "生成视频通知", uid=uid):
+        event = await _generate_video_event_impl(sb, uid, now=now, slot=slot)
+        if event is None:
+            xt.emit("视频候选", "skip", reason="not_queued")
+            xt.finish("skipped", "本次未生成视频通知")
+        else:
+            xt.link(event["id"])
+            xt.finish("ok", "视频通知已入队")
+        return event
+
+
+async def _generate_video_event_impl(
     sb: Any,
     uid: str,
     *,
@@ -331,6 +393,7 @@ async def generate_video_event(
     now = now or _now()
     video = await _daily_video(sb, uid)
     if not video:
+        xt.emit("视频候选", "skip", reason="no_candidate")
         return None
     title, body = care.video_message(video)
     if slot:
@@ -355,6 +418,20 @@ _LOCAL_ACTIVITY_COPY = {
 
 
 async def generate_local_activity_event(
+    sb: Any, uid: str, *, now: Optional[datetime] = None,
+) -> Optional[dict]:
+    async with xt.run("push", "生成附近活动通知", uid=uid):
+        event = await _generate_local_activity_event_impl(sb, uid, now=now)
+        if event is None:
+            xt.emit("附近活动候选", "skip", reason="not_queued")
+            xt.finish("skipped", "本次未生成附近活动通知")
+        else:
+            xt.link(event["id"])
+            xt.finish("ok", "附近活动通知已入队")
+        return event
+
+
+async def _generate_local_activity_event_impl(
     sb: Any, uid: str, *, now: Optional[datetime] = None,
 ) -> Optional[dict]:
     """Occasionally queue one ready, opt-in activity for a compatible iOS build."""
@@ -549,6 +626,20 @@ def _sent_today(sb: Any, uid: str, prefs: dict, moment: datetime, *, strict=Fals
 
 # ── Dispatch ──────────────────────────────────────────────────────────────────
 
+_TRACE_DISPATCH_REASONS = frozenset({
+    "push_not_configured", "daily_schedule_only", "notification_preferences_unavailable",
+    "type_disabled", "daily_context_unavailable", "daily_slot_changed", "daily_cap",
+    "community_target_unavailable", "community_target_no_longer_accessible",
+    "push_context_unavailable", "push_context_changed", "local_activity_storage_unavailable",
+    "local_activity_no_longer_eligible", "no_active_alpha_device", "no_active_device",
+    "retryable_apns_error", "all_devices_rejected",
+})
+
+
+def _trace_dispatch_reason(error: str, default: str) -> str:
+    return error if error in _TRACE_DISPATCH_REASONS else default
+
+
 async def _finish(sb: Any, event_id: str, status: str, error: str = "") -> None:
     # A delivered event keeps no error: the "push_not_configured" from the
     # attempts before credentials existed would otherwise read as a failure.
@@ -557,6 +648,12 @@ async def _finish(sb: Any, event_id: str, status: str, error: str = "") -> None:
     await anyio.to_thread.run_sync(
         lambda: sb.table("notification_events").update(patch).eq("id", event_id).execute()
     )
+    outcome = {"sent": "ok", "partial": "partial", "failed": "error", "cancelled": "skipped"}.get(status, "partial")
+    xt.emit("通知结案", "ok" if outcome == "ok" else "info",
+            reason=_trace_dispatch_reason(error, status if status in {
+                "sent", "partial", "failed", "cancelled"} else "other"))
+    xt.finish(outcome, {"sent": "服务商已受理通知", "partial": "部分设备受理通知",
+                        "failed": "通知发送失败", "cancelled": "通知已取消"}.get(status, "通知已结案"))
 
 
 async def _requeue(sb: Any, event_id: str, delay_minutes: int, error: str = "") -> None:
@@ -570,6 +667,17 @@ async def _requeue(sb: Any, event_id: str, delay_minutes: int, error: str = "") 
     await anyio.to_thread.run_sync(
         lambda: sb.table("notification_events").update(patch).eq("id", event_id).execute()
     )
+    xt.emit("通知延后", "info", reason=_trace_dispatch_reason(error, "quiet_hours"),
+            delay_minutes=delay_minutes)
+    xt.finish("partial", "通知已延后重试")
+
+
+@asynccontextmanager
+async def _trace_event(event):
+    async with xt.run("push", "派发单条通知", uid=event["user_id"]):
+        xt.link(event["id"])
+        xt.emit("通知派发", "start", reason="claimed", attempt=event.get("attempt_count") or 1)
+        yield
 
 
 async def dispatch_due_notifications(
@@ -609,226 +717,241 @@ async def dispatch_due_notifications(
         # Put them straight back rather than burning attempts against a
         # deployment that has no push credentials yet.
         for event in events:
-            await _requeue(sb, event["id"], 30, "push_not_configured")
+            async with _trace_event(event):
+                await _requeue(sb, event["id"], 30, "push_not_configured")
         counters["failed"] = 0
         return counters
 
     for event in events:
-        uid, event_id = event["user_id"], event["id"]
-        data = event.get("data") or {}
-        daily = data.get("cadence") == five_daily.VERSION
-        if data.get("test_burst") and push_policy.enabled():
-            await _finish(sb, event_id, "cancelled", "daily_schedule_only")
-            counters["skipped_prefs"] += 1
-            continue
-        is_local_activity = data.get("kind") == activities.KIND
-        try:
-            prefs = await anyio.to_thread.run_sync(
-                lambda: _preferences(sb, uid, fail_closed=True)
-                if is_local_activity or alpha_community or (
-                    push_policy.enabled() and data.get("kind") in {
-                        care.KIND_CARE, care.KIND_DAILY_POST, care.KIND_DAILY_VIDEO
-                    }
-                ) else _preferences(sb, uid),
-            )
-            parent_messages = True
-            if alpha_community:
-                rows = await anyio.to_thread.run_sync(
-                    lambda: sb.table("community_preferences")
-                    .select("parent_message_notifications_enabled").eq("user_id", uid).limit(1).execute().data or []
-                )
-                parent_messages = not rows or rows[0].get("parent_message_notifications_enabled", True)
-        except Exception:
-            await _requeue(sb, event_id, 15, "notification_preferences_unavailable")
-            continue
-
-        allowed = prefs.get("enabled", True) if is_local_activity else _type_enabled(prefs, event["type"])
-        if not allowed or not parent_messages:
-            await _finish(sb, event_id, "cancelled", "type_disabled")
-            counters["skipped_prefs"] += 1
-            continue
-
-        if event["type"] != "system" and in_quiet_hours(prefs, now):
-            # Held, not dropped: §12 defers rather than discards.
-            await _requeue(sb, event_id, 30)
-            counters["deferred_quiet"] += 1
-            continue
-
-        if daily:
-            try:
-                allowed = push_policy.enabled() and await five_daily.delivery_allowed(sb, uid, prefs, event, now)
-            except Exception:
-                await _requeue(sb, event_id, 10, "daily_context_unavailable")
-                continue
-            if not allowed:
-                await _finish(sb, event_id, "cancelled", "daily_slot_changed")
+        async with _trace_event(event):
+            uid, event_id = event["user_id"], event["id"]
+            data = event.get("data") or {}
+            daily = data.get("cadence") == five_daily.VERSION
+            if data.get("test_burst") and push_policy.enabled():
+                await _finish(sb, event_id, "cancelled", "daily_schedule_only")
                 counters["skipped_prefs"] += 1
                 continue
-        cap = int(prefs.get("max_per_day", 4) or 0)
-        if not alpha_community and data.get("test_burst") and not push_policy.enabled():
-            cap = 0  # Test accounts run every half hour, uncapped.
-        if not daily and event["type"] != "system" and cap > 0:
-            if await anyio.to_thread.run_sync(lambda: _sent_today(sb, uid, prefs, now)) >= cap:
-                await _finish(sb, event_id, "cancelled", "daily_cap")
-                counters["capped"] += 1
-                continue
-
-        if alpha_community:
-            # Community owns current target and recipient visibility. A queued
-            # event cannot rely on the permissions it had when it was created.
-            from backend import community
-
+            is_local_activity = data.get("kind") == activities.KIND
             try:
-                resolved = await community.notification_target(uid, event_id)
-            except community.CommunityError as exc:
-                if exc.retryable:
-                    await _requeue(sb, event_id, 15, "community_target_unavailable")
-                    counters["deferred_target"] += 1
+                prefs = await anyio.to_thread.run_sync(
+                    lambda: _preferences(sb, uid, fail_closed=True)
+                    if is_local_activity or alpha_community or (
+                        push_policy.enabled() and data.get("kind") in {
+                            care.KIND_CARE, care.KIND_DAILY_POST, care.KIND_DAILY_VIDEO
+                        }
+                    ) else _preferences(sb, uid),
+                )
+                parent_messages = True
+                if alpha_community:
+                    rows = await anyio.to_thread.run_sync(
+                        lambda: sb.table("community_preferences")
+                        .select("parent_message_notifications_enabled").eq("user_id", uid).limit(1).execute().data or []
+                    )
+                    parent_messages = not rows or rows[0].get("parent_message_notifications_enabled", True)
+            except Exception:
+                await _requeue(sb, event_id, 15, "notification_preferences_unavailable")
+                continue
+            xt.emit("偏好校验", "ok", reason="loaded")
+
+            allowed = prefs.get("enabled", True) if is_local_activity else _type_enabled(prefs, event["type"])
+            if not allowed or not parent_messages:
+                await _finish(sb, event_id, "cancelled", "type_disabled")
+                counters["skipped_prefs"] += 1
+                continue
+            xt.emit("通知类型校验", "ok", reason="allowed")
+
+            if event["type"] != "system" and in_quiet_hours(prefs, now):
+                # Held, not dropped: §12 defers rather than discards.
+                await _requeue(sb, event_id, 30)
+                counters["deferred_quiet"] += 1
+                continue
+            xt.emit("静默时段校验", "ok", reason="allowed")
+
+            if daily:
+                try:
+                    allowed = push_policy.enabled() and await five_daily.delivery_allowed(sb, uid, prefs, event, now)
+                except Exception:
+                    await _requeue(sb, event_id, 10, "daily_context_unavailable")
                     continue
-                resolved = {}
-            if not resolved.get("accessible"):
-                await _finish(sb, event_id, "cancelled", "community_target_no_longer_accessible")
-                counters["skipped_inaccessible"] += 1
-                continue
+                if not allowed:
+                    await _finish(sb, event_id, "cancelled", "daily_slot_changed")
+                    counters["skipped_prefs"] += 1
+                    continue
+                xt.emit("每日时段校验", "ok", reason="allowed")
+            cap = int(prefs.get("max_per_day", 4) or 0)
+            if not alpha_community and data.get("test_burst") and not push_policy.enabled():
+                cap = 0  # Test accounts run every half hour, uncapped.
+            if not daily and event["type"] != "system" and cap > 0:
+                if await anyio.to_thread.run_sync(lambda: _sent_today(sb, uid, prefs, now)) >= cap:
+                    await _finish(sb, event_id, "cancelled", "daily_cap")
+                    counters["capped"] += 1
+                    continue
+            xt.emit("频控校验", "ok", reason="allowed")
 
-        if push_policy.enabled() and not is_local_activity and not alpha_community and not (daily and data.get("idea")):
-            try:
-                allowed = await push_policy.queued_allowed(
-                    sb, uid, data, event, now.astimezone(_zone(prefs)).date(), now)
-            except Exception:
-                await _requeue(sb, event_id, 15, "push_context_unavailable")
-                continue
-            if not allowed:
-                await _finish(sb, event_id, "cancelled", "push_context_changed")
-                counters["skipped_prefs"] += 1
-                continue
-
-        def _devices() -> list[dict]:
-            query = (
-                sb.table("push_devices")
-                .select("id,platform,apns_token,apns_environment,permission_status,bundle_id,build_number")
-                .eq("user_id", uid).eq("is_active", True)
-            )
-            if alpha_community or daily:
-                query = query.eq("platform", "ios").eq("bundle_id", ALPHA_IOS_TOPIC).eq("apns_environment", "production")
-            return query.execute().data or []
-
-        reachable = [
-            d for d in await anyio.to_thread.run_sync(_devices)
-            if d.get("permission_status") in {"authorized", "provisional"}
-        ]
-        if alpha_community or daily:
-            reachable = [
-                d for d in reachable if d.get("platform") == "ios" and d.get("bundle_id") == ALPHA_IOS_TOPIC
-                and d.get("apns_environment") == "production"
-            ]
-        if alpha_community:
-            data = {"kind": data["kind"]}
-        if is_local_activity:
-            builds = activities.supported_builds()
-            reachable = [d for d in reachable if activities.supports_push(d, builds)]
-            local_day = now.astimezone(_zone(prefs)).date()
-            revision = data.get("local_activity_revision")
-            activity_id = data.get("local_activity_id")
-            try:
-                current = bool(reachable and revision and activity_id) and await activities.find_activity(
-                    sb, uid, activity_id, now=now, day=local_day, revision=revision,
-                )
-                if current and push_policy.enabled():
-                    current = await push_policy.activities_for(sb, uid, [current], local_day, now)
-            except Exception:
-                await _requeue(sb, event_id, 15, "local_activity_storage_unavailable")
-                continue
-            if not current:
-                await _finish(sb, event_id, "cancelled", "local_activity_no_longer_eligible")
-                counters["skipped_prefs"] += 1
-                continue
-            # Keep the account's coarse area and the consent revision off-device.
-            data = {"kind": activities.KIND}
-        elif daily:
-            # Routing only. Slot and family-decision metadata stay server-side.
-            data = {k: data[k] for k in ("kind", "daily_post_id", "daily_video_id") if k in data}
-        if not reachable:
             if alpha_community:
-                # The Alpha registration may have changed since the claim.
-                await _requeue(sb, event_id, 10, "no_active_alpha_device")
+                # Community owns current target and recipient visibility. A queued
+                # event cannot rely on the permissions it had when it was created.
+                from backend import community
+
+                try:
+                    resolved = await community.notification_target(uid, event_id)
+                except community.CommunityError as exc:
+                    if exc.retryable:
+                        await _requeue(sb, event_id, 15, "community_target_unavailable")
+                        counters["deferred_target"] += 1
+                        continue
+                    resolved = {}
+                if not resolved.get("accessible"):
+                    await _finish(sb, event_id, "cancelled", "community_target_no_longer_accessible")
+                    counters["skipped_inaccessible"] += 1
+                    continue
+                xt.emit("社群目标校验", "ok", reason="accessible")
+
+            if push_policy.enabled() and not is_local_activity and not alpha_community and not (daily and data.get("idea")):
+                try:
+                    allowed = await push_policy.queued_allowed(
+                        sb, uid, data, event, now.astimezone(_zone(prefs)).date(), now)
+                except Exception:
+                    await _requeue(sb, event_id, 15, "push_context_unavailable")
+                    continue
+                if not allowed:
+                    await _finish(sb, event_id, "cancelled", "push_context_changed")
+                    counters["skipped_prefs"] += 1
+                    continue
+                xt.emit("推送情境校验", "ok", reason="allowed")
+
+            def _devices() -> list[dict]:
+                query = (
+                    sb.table("push_devices")
+                    .select("id,platform,apns_token,apns_environment,permission_status,bundle_id,build_number")
+                    .eq("user_id", uid).eq("is_active", True)
+                )
+                if alpha_community or daily:
+                    query = query.eq("platform", "ios").eq("bundle_id", ALPHA_IOS_TOPIC).eq("apns_environment", "production")
+                return query.execute().data or []
+
+            reachable = [
+                d for d in await anyio.to_thread.run_sync(_devices)
+                if d.get("permission_status") in {"authorized", "provisional"}
+            ]
+            if alpha_community or daily:
+                reachable = [
+                    d for d in reachable if d.get("platform") == "ios" and d.get("bundle_id") == ALPHA_IOS_TOPIC
+                    and d.get("apns_environment") == "production"
+                ]
+            if alpha_community:
+                data = {"kind": data["kind"]}
+            if is_local_activity:
+                builds = activities.supported_builds()
+                reachable = [d for d in reachable if activities.supports_push(d, builds)]
+                local_day = now.astimezone(_zone(prefs)).date()
+                revision = data.get("local_activity_revision")
+                activity_id = data.get("local_activity_id")
+                try:
+                    current = bool(reachable and revision and activity_id) and await activities.find_activity(
+                        sb, uid, activity_id, now=now, day=local_day, revision=revision,
+                    )
+                    if current and push_policy.enabled():
+                        current = await push_policy.activities_for(sb, uid, [current], local_day, now)
+                except Exception:
+                    await _requeue(sb, event_id, 15, "local_activity_storage_unavailable")
+                    continue
+                if not current:
+                    await _finish(sb, event_id, "cancelled", "local_activity_no_longer_eligible")
+                    counters["skipped_prefs"] += 1
+                    continue
+                xt.emit("附近活动校验", "ok", reason="eligible")
+                # Keep the account's coarse area and the consent revision off-device.
+                data = {"kind": activities.KIND}
+            elif daily:
+                # Routing only. Slot and family-decision metadata stay server-side.
+                data = {k: data[k] for k in ("kind", "daily_post_id", "daily_video_id") if k in data}
+            if not reachable:
+                if alpha_community:
+                    # The Alpha registration may have changed since the claim.
+                    await _requeue(sb, event_id, 10, "no_active_alpha_device")
+                    counters["no_devices"] += 1
+                    continue
+                await _finish(sb, event_id, "cancelled", "no_active_device")
                 counters["no_devices"] += 1
                 continue
-            await _finish(sb, event_id, "cancelled", "no_active_device")
-            counters["no_devices"] += 1
-            continue
-        devices = [d for d in reachable if (d.get("platform") or "ios") in ready]
-        if not devices:
-            # Only phones on a platform whose credentials are not set yet:
-            # hold the event instead of failing it.
-            await _requeue(sb, event_id, 30, "push_not_configured")
-            continue
-
-        accepted = retryable = 0
-        for device in devices:
-            try:
-                platform = device.get("platform") or "ios"
-                sender = _SENDERS[platform]
-                # Always pass the actual stored iOS topic. An absent/invalid
-                # value is a local rejection, never a primary-topic fallback.
-                topic = {"topic": device.get("bundle_id")} if platform == "ios" else {}
-                result = await sender.send_alert(
-                    device_token=device["apns_token"],
-                    environment=device["apns_environment"],
-                    title=event["title"], body=event["body"],
-                    notification_id=event_id, notification_type=event["type"],
-                    # A claimed row may precede the queue's route write-back.
-                    route=care.route_for(event_id), data=data,
-                    thread_id=event.get("thread_id") or "nuri-reminders",
-                    collapse_id=event.get("collapse_id"),
-                    **topic,
-                )
-            except Exception as exc:  # noqa: BLE001 - one device must not stop the rest
-                retryable += 1
-                log.warning("push transport error: %s", type(exc).__name__)
+            devices = [d for d in reachable if (d.get("platform") or "ios") in ready]
+            if not devices:
+                # Only phones on a platform whose credentials are not set yet:
+                # hold the event instead of failing it.
+                await _requeue(sb, event_id, 30, "push_not_configured")
                 continue
+            xt.emit("设备筛选", "ok", reason="reachable", count=len(devices))
 
-            def _record() -> None:
-                sb.table("notification_deliveries").upsert({
-                    "event_id": event_id, "device_id": device["id"],
-                    "apns_id": (result.apns_id or None) if result.accepted else None,
-                    "status": "accepted" if result.accepted else "rejected",
-                    "http_status": result.http_status,
-                    "error_reason": result.reason,
-                    "latency_ms": result.latency_ms,
-                    "attempt": int(event.get("attempt_count") or 1),
-                    "sent_at": _iso(_now()) if result.accepted else None,
-                }, on_conflict="event_id,device_id").execute()
-            await anyio.to_thread.run_sync(_record)
+            accepted = retryable = 0
+            for device in devices:
+                try:
+                    platform = device.get("platform") or "ios"
+                    sender = _SENDERS[platform]
+                    # Always pass the actual stored iOS topic. An absent/invalid
+                    # value is a local rejection, never a primary-topic fallback.
+                    topic = {"topic": device.get("bundle_id")} if platform == "ios" else {}
+                    result = await sender.send_alert(
+                        device_token=device["apns_token"],
+                        environment=device["apns_environment"],
+                        title=event["title"], body=event["body"],
+                        notification_id=event_id, notification_type=event["type"],
+                        # A claimed row may precede the queue's route write-back.
+                        route=care.route_for(event_id), data=data,
+                        thread_id=event.get("thread_id") or "nuri-reminders",
+                        collapse_id=event.get("collapse_id"),
+                        **topic,
+                    )
+                except Exception as exc:  # noqa: BLE001 - one device must not stop the rest
+                    retryable += 1
+                    log.warning("push transport error: %s", type(exc).__name__)
+                    xt.emit("服务商请求", "error", reason="transport_error", error=type(exc).__name__)
+                    continue
 
-            _log_safe("push_result", event_id=event_id, device_id=device["id"],
-                      apns_id=result.apns_id, environment=device["apns_environment"],
-                      http_status=result.http_status, reason=result.reason,
-                      latency_ms=result.latency_ms)
+                def _record() -> None:
+                    sb.table("notification_deliveries").upsert({
+                        "event_id": event_id, "device_id": device["id"],
+                        "apns_id": (result.apns_id or None) if result.accepted else None,
+                        "status": "accepted" if result.accepted else "rejected",
+                        "http_status": result.http_status,
+                        "error_reason": result.reason,
+                        "latency_ms": result.latency_ms,
+                        "attempt": int(event.get("attempt_count") or 1),
+                        "sent_at": _iso(_now()) if result.accepted else None,
+                    }, on_conflict="event_id,device_id").execute()
+                await anyio.to_thread.run_sync(_record)
 
-            if result.accepted:
-                accepted += 1
-            elif result.deactivate_token:
-                await anyio.to_thread.run_sync(
-                    lambda: sb.table("push_devices").update({
-                        "is_active": False, "invalidated_at": _iso(_now()),
-                        "updated_at": _iso(_now()),
-                    }).eq("id", device["id"]).execute()
-                )
-                counters["deactivated"] += 1
-            elif result.retryable:
-                retryable += 1
+                _log_safe("push_result", event_id=event_id, device_id=device["id"],
+                          apns_id=result.apns_id, environment=device["apns_environment"],
+                          http_status=result.http_status, reason=result.reason,
+                          latency_ms=result.latency_ms)
+                xt.emit("服务商响应", "ok" if result.accepted else "error",
+                        reason="accepted" if result.accepted else "retryable" if result.retryable else "rejected",
+                    elapsed_ms=result.latency_ms, http_status=result.http_status)
 
-        if accepted and accepted == len(devices):
-            await _finish(sb, event_id, "sent")
-            counters["sent"] += 1
-        elif accepted:
-            await _finish(sb, event_id, "partial")
-            counters["partial"] += 1
-        elif retryable and int(event.get("attempt_count") or 1) < 5:
-            await _requeue(sb, event_id, 10, "retryable_apns_error")
-        else:
-            await _finish(sb, event_id, "failed", "all_devices_rejected")
-            counters["failed"] += 1
+                if result.accepted:
+                    accepted += 1
+                elif result.deactivate_token:
+                    await anyio.to_thread.run_sync(
+                        lambda: sb.table("push_devices").update({
+                            "is_active": False, "invalidated_at": _iso(_now()),
+                            "updated_at": _iso(_now()),
+                        }).eq("id", device["id"]).execute()
+                    )
+                    counters["deactivated"] += 1
+                elif result.retryable:
+                    retryable += 1
+
+            if accepted and accepted == len(devices):
+                await _finish(sb, event_id, "sent")
+                counters["sent"] += 1
+            elif accepted:
+                await _finish(sb, event_id, "partial")
+                counters["partial"] += 1
+            elif retryable and int(event.get("attempt_count") or 1) < 5:
+                await _requeue(sb, event_id, 10, "retryable_apns_error")
+            else:
+                await _finish(sb, event_id, "failed", "all_devices_rejected")
+                counters["failed"] += 1
 
     return counters

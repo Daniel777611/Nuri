@@ -194,20 +194,28 @@ def overlaps(rows, slot):
 async def prepare(sb, uid, prefs, now):
     """Build only the currently open slot; the existing unique key owns all races."""
     from backend import push_service as service
+    from backend import execution_trace as xt
     opportunity = due(prefs, now)
     if not opportunity or not eligible(prefs) or service.in_quiet_hours(prefs, now):
+        xt.emit("时段与偏好", "skip", reason="未到时段、偏好关闭或静默")
         return False
     index, slot = opportunity
+    xt.emit("时段与偏好", "ok", slot=index+1)
     day = slot.date()
     rows = await anyio.to_thread.run_sync(latest, sb, uid, now)
+    xt.emit("读取近期推送", "ok", count=len(rows))
     if (any(r["dedupe_key"] == key(uid, day, index) for r in rows)
             or overlaps(rows, slot) or too_close(rows, now)):
+        xt.emit("时段去重", "skip", reason="时段已有记录或间隔过短")
         return False
     if await anyio.to_thread.run_sync(lambda: service._sent_today(sb, uid, prefs, now, strict=True)) >= cap(prefs):
+        xt.emit("频次检查", "skip", reason="已达每日上限")
         return False
     privacy = await privacy_for(uid)
     if not privacy:
+        xt.emit("推送授权", "skip", reason="未获每日推送授权")
         return False
+    xt.emit("推送授权与频控", "ok")
 
     item = None
     if index == 0:
@@ -225,11 +233,15 @@ async def prepare(sb, uid, prefs, now):
     elif index == 4:
         item = await service.generate_care_event(sb, uid, now=now, scheduled_at=slot, compose_only=True)
     if item and content_conflict(item, rows, now):
+        xt.emit("内容去重", "skip", reason="候选与近期内容重复")
         item = None
     if not item:
+        xt.emit("查找其他主题", "start")
         item = await idea(uid, slot, now, privacy, previous(rows, now), rows)
     if not item:
+        xt.emit("选择内容", "skip", reason="没有符合条件且不重复的候选")
         return False
+    xt.emit("选择内容", "ok", kind=(item.get("data") or {}).get("kind"))
     return bool(await service._queue(sb, stamp(item, uid, index, slot)))
 
 
@@ -285,9 +297,13 @@ async def tick(sb, now, *, limit=50):
     parallel = asyncio.Semaphore(4)
 
     async def one(uid):
+        from backend import execution_trace as xt
         async with parallel:
             try:
-                return await prepare(sb, uid, accounts[uid], now)
+                async with xt.run("push", "每日五时段选材", uid=uid):
+                    result = await prepare(sb, uid, accounts[uid], now)
+                    xt.finish("ok" if result else "skipped", "本时段已入队" if result else "本时段未入队")
+                    return result
             except Exception as exc:
                 service.log.warning("daily slot deferred: %s", type(exc).__name__)
                 return False

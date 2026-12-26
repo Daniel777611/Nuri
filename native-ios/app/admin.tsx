@@ -15,6 +15,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { Link } from "expo-router";
 import { Collapsible, Note } from "@/src/admin/AdminParts";
 import UsageDashboard from "@/src/admin/UsageDashboard";
+import ExecutionTracePanel from "@/src/admin/ExecutionTracePanel";
 import ContentPoolPanel from "@/src/admin/ContentPoolPanel";
 import QuotaPanel from "@/src/admin/QuotaPanel";
 import { colors, radius, spacing } from "@/src/theme";
@@ -363,6 +364,7 @@ export default function AdminPage() {
         </View>
 
         {/* The main thing this page is for: who is using NURI, how much. */}
+        <ExecutionTracePanel adminKey={key} backend={BACKEND} source={null} />
         <UsageDashboard adminKey={key} backend={BACKEND} />
         <ContentPoolPanel adminKey={key} backend={BACKEND} />
 
