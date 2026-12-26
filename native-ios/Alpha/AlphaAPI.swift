@@ -85,6 +85,32 @@ struct AlphaAPI {
         return URLSession(configuration: configuration, delegate: AlphaNoRedirects(), delegateQueue: nil)
     }()
 
+    // A card cannot nominate a host or a generic API resource for a credential.
+    // Only the owner-scoped route below may receive the current session token.
+    static func readerAssetURL(row: String, asset: String, supplied: String?) -> URL? {
+        guard row.range(of: #"\A[A-Za-z0-9_-]{1,128}\z"#, options: .regularExpression) != nil,
+              asset.range(of: #"\Aill_[a-f0-9]{32}\z"#, options: .regularExpression) != nil else { return nil }
+        let path = "/feed/daily-post/\(row)/assets/\(asset)"
+        let expected = baseURL.absoluteString + path
+        guard supplied == expected || supplied == baseURL.path + path else { return nil }
+        return URL(string: expected)
+    }
+
+    func readerAsset(row: String, asset: String, url: URL, token: String) async throws -> Data {
+        guard Self.readerAssetURL(row: row, asset: asset, supplied: url.absoluteString) == url,
+              !token.isEmpty else { throw AlphaAPIError.invalidRequest }
+        let request = try makeRequest("/feed/daily-post/\(row)/assets/\(asset)", method: "GET",
+                                      token: token, accept: "image/jpeg")
+        let (data, response) = try await Self.session.data(for: request)
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse, http.url == url else { throw AlphaAPIError.invalidResponse }
+        if http.statusCode == 401 { throw AlphaAPIError.unauthorized }
+        guard http.statusCode == 200, http.mimeType == "image/jpeg",
+              (4...160_000).contains(data.count), data.starts(with: [0xff, 0xd8]),
+              data.suffix(2).elementsEqual([0xff, 0xd9]) else { throw AlphaAPIError.invalidResponse }
+        return data
+    }
+
     func get<T: Decodable>(_ path: String, token: String? = nil) async throws -> T {
         try await decode(makeRequest(path, method: "GET", token: token))
     }
@@ -198,23 +224,50 @@ struct AlphaAPI {
 
     #endif
 
-    func downloadNarrationPart(text: String, locale: String, voice: AlphaVoice, part: Int,
-                               token: String) async throws -> AlphaNarrationPart {
-        #if NURI_PUBLIC
-        // These backends do not provide Alpha narration. Never send article
-        // text to a different backend. Callers use on-device speech instead.
-        throw AlphaAPIError.invalidRequest
-        #else
+    enum NarrationMode: String, Sendable { case article, podcast }
+
+    struct NarrationEdition: Sendable {
+        let postID: String
+        let version: String
+        let mode: NarrationMode
+    }
+
+    #if !NURI_PUBLIC
+    func narrationRequest(text: String, locale: String, voice: AlphaVoice, part: Int,
+                          token: String, edition: NarrationEdition?) throws -> URLRequest {
         struct Payload: Encodable {
             let text: String
             let locale: String
             let voice: AlphaVoice
             let part: Int
+            let daily_post_id: String?
+            let content_version: String?
+            let narration_mode: String?
             let ai_consent_version = AlphaAPI.aiConsentVersion
+        }
+        guard (0..<121).contains(part), !text.isEmpty, text.unicodeScalars.count <= 24_000,
+              ["en", "zh-CN", "zh-TW"].contains(locale) else { throw AlphaAPIError.invalidRequest }
+        if let edition {
+            guard (1...96).contains(edition.postID.utf8.count),
+                  (1...96).contains(edition.version.utf8.count) else { throw AlphaAPIError.invalidRequest }
         }
         var request = try makeRequest("/push/narration", method: "POST", token: token, accept: "audio/wav")
         request.timeoutInterval = 32
-        try encode(Payload(text: text, locale: locale, voice: voice, part: part), in: &request)
+        try encode(Payload(text: text, locale: locale, voice: voice, part: part,
+                           daily_post_id: edition?.postID, content_version: edition?.version,
+                           narration_mode: edition?.mode.rawValue), in: &request)
+        return request
+    }
+    #endif
+
+    func downloadNarrationPart(text: String, locale: String, voice: AlphaVoice, part: Int,
+                               token: String, edition: NarrationEdition? = nil) async throws -> AlphaNarrationPart {
+        #if NURI_PUBLIC
+        // These backends do not provide Alpha narration. Never send article
+        // text to a different backend. Callers use on-device speech instead.
+        throw AlphaAPIError.invalidRequest
+        #else
+        let request = try narrationRequest(text: text, locale: locale, voice: voice, part: part, token: token, edition: edition)
         let (temporary, response): (URL, URLResponse)
         do {
             (temporary, response) = try await Self.session.download(for: request)

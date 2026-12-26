@@ -3108,17 +3108,23 @@ private final class AlphaChatModel: ObservableObject {
                     info = try await api.get("/chat/push-branches/" + pushID, token: token)
                 }
                 try Task.checkCancellation()
-                guard UUID(uuidString: info.id) != nil,
-                      pushContent == nil ? info.id == pushID :
-                        (info.reference.kind == pushContent?.kind && info.reference.item_id == pushContent?.item_id)
-                      else { throw AlphaAPIError.invalidResponse }
+                // A reused branch can point to a previous revision of this item.
+                // Reject it before reading or clearing the local outbox.
+                guard UUID(uuidString: info.id) != nil, let resolved = info.resolvedReference,
+                      pushContent != nil || info.id == pushID else { throw AlphaAPIError.invalidResponse }
+                if let pushContent, !pushContent.accepts(resolved) {
+                    throw AlphaChatFailure.server(localizedChatCopy(pushContent.locale ?? "en",
+                        "This conversation belongs to a different edition. Return to the article to check for updates.",
+                        "对话与当前文章版本不一致，请返回文章查看更新。",
+                        "對話與目前文章版本不一致，請返回文章查看更新。"))
+                }
                 let draft = try AlphaChatOutbox.read(sessionID: info.id)
                 let existing = info.messages.first { $0.client_message_id != nil && $0.client_message_id == draft?.clientMessageID }
                 if existing?.state == "complete" || existing?.state == "stopped" {
                     try AlphaChatOutbox.remove(sessionID: info.id)
                 } else { pending = draft }
                 sessionID = info.id
-                origin = info.reference
+                origin = resolved
                 branchTitle = info.title
                 messages = info.messages.filter { $0.client_message_id == nil || $0.client_message_id != pending?.clientMessageID }
                 olderCursor = info.next_cursor
@@ -3749,7 +3755,19 @@ private struct PushBranchHistory: Decodable {
     let id, title: String
     let messages: [AlphaChatMessage]
     let reference: PushContentLink
+    let content_id, origin_version: String?
     let next_cursor: String?
+
+    var resolvedReference: PushContentLink? {
+        guard reference.validEdition else { return nil }
+        if content_id == nil && origin_version == nil { return reference }
+        guard let edition = PushEdition(content_id, origin_version),
+              reference.edition == nil || reference.edition == edition else { return nil }
+        var resolved = reference
+        resolved.content_id = edition.id
+        resolved.content_version = edition.version
+        return resolved
+    }
 }
 private struct PushStopResponse: Decodable {
     let stopped: Bool

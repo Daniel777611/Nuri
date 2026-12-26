@@ -41,6 +41,23 @@ enum AlphaLocalSpeech {
 }
 #endif
 
+// A bookmark key survives revisions. Media, evidence and conversations do not.
+// Legacy cards can omit both values. Never downgrade a partial or conflicting pair.
+struct PushEdition: Codable, Hashable, Sendable {
+    let id: String
+    let version: String
+
+    init?(_ id: String?, _ version: String?) {
+        guard let id, let version, [id, version].allSatisfy({
+            !$0.isEmpty && $0.utf8.count <= 256 && !$0.contains(where: { $0.isWhitespace || $0.isNewline })
+        }) else { return nil }
+        self.id = id
+        self.version = version
+    }
+
+    var cacheKey: String { "\(id.utf8.count):\(id)\(version.utf8.count):\(version)" }
+}
+
 // The server resolves content by identity. Article text and user IDs are never
 // accepted as branch context or as recommendation metadata from the client.
 struct PushContentLink: Codable, Sendable {
@@ -52,6 +69,21 @@ struct PushContentLink: Codable, Sendable {
     var locale: String?
     var feed_request_id: String?
     var template: String?
+    var content_id: String?
+    var content_version: String?
+    var edition: PushEdition? { PushEdition(content_id, content_version) }
+    var validEdition: Bool { (content_id == nil && content_version == nil) || edition != nil }
+
+    func accepts(_ resolved: PushContentLink) -> Bool {
+        guard validEdition, resolved.validEdition, key == resolved.key,
+              edition == nil || edition == resolved.edition else { return false }
+        if kind == "learning_card" {
+            guard prepared_content_set_id == resolved.prepared_content_set_id,
+                  recommendation_id == resolved.recommendation_id,
+                  content_category == resolved.content_category else { return false }
+        }
+        return template == nil || resolved.template == nil || template == resolved.template
+    }
 
     var key: String {
         [kind, item_id, kind == "learning_card" ? (recommendation_id ?? content_category ?? "") : ""].joined(separator: ":")
@@ -74,7 +106,9 @@ struct PushContentLink: Codable, Sendable {
         if kind == "learning_card" {
             result["recommendation_id"] = recommendation_id
             result["content_category"] = content_category
-            result["prepared_content_set_id"] = prepared_content_set_id
+            if let set = prepared_content_set_id, !set.isEmpty {
+                result["prepared_content_set_id"] = set
+            }
         }
         return result
     }
@@ -106,6 +140,23 @@ struct PushFeedbackRequest: Encodable, Sendable {
     let reasons: Set<String>?
     let event = UUID()
     enum CodingKeys: String, CodingKey { case action, expected_revision, reason_ids, client_event_id }
+
+    func accepts(_ item: PushFeedbackRecord) -> Bool {
+        guard item.revision >= revision, item.link.validEdition, link.key == item.link.key else { return false }
+        // Removal and reason changes target the saved row, including an
+        // older revision. They never authorize displaying a newer edition.
+        switch action {
+        case "unsave", "undo_dislike", "set_reasons":
+            guard link.content_id == nil || link.content_id == item.link.content_id else { return false }
+            if action == "unsave" { return !item.saved }
+            if action == "undo_dislike" { return !item.disliked }
+            return item.disliked && item.reasons == (reasons ?? [])
+        case "save": return item.saved && link.accepts(item.link)
+        case "dislike": return item.disliked && link.accepts(item.link)
+        default: return false
+        }
+    }
+
     func encode(to encoder: Encoder) throws {
         var context = link.parameters
         if let value = link.feed_request_id, UUID(uuidString: value) != nil, link.kind == "learning_card" {
@@ -139,8 +190,7 @@ struct PushFeedbackClient {
     func submit(_ request: PushFeedbackRequest) async throws -> PushFeedbackRecord {
         struct Result: Decodable { let item: PushFeedbackRecord; let persisted: Bool }
         let response: Result = try await AlphaAPI().send("/push/feedback", token: token, body: request)
-        guard response.persisted, response.item.link.key == request.link.key,
-              response.item.revision >= request.revision else { throw AlphaAPIError.invalidResponse }
+        guard response.persisted, request.accepts(response.item) else { throw AlphaAPIError.invalidResponse }
         return response.item
     }
 }

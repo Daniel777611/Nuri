@@ -35,12 +35,13 @@ struct AlphaForYou: View {
     let aiAllowed: Bool
     let onUnauthorized: () -> Void
     @Binding var homePush: AlphaHomePushDestination?
+    @Binding var withdrawnVideoKeys: Set<String>
 
     var body: some View {
         ForYouPage(
             userID: userID,
             service: ForYouService(token: token, language: ForYouLanguage(localeCode), aiAllowed: aiAllowed),
-            onUnauthorized: onUnauthorized, homePush: $homePush
+            onUnauthorized: onUnauthorized, homePush: $homePush, withdrawnVideoKeys: $withdrawnVideoKeys
         )
         .id(userID + ":" + localeCode + ":" + String(aiAllowed))
     }
@@ -55,6 +56,7 @@ struct AlphaHomeRecommendation: Sendable {
     var title: String { item.title }
     var isLearningCard: Bool { item.reference.kind == .personalized }
     var videoThumbnail: URL? { item.image }
+    var videoKey: String { item.reference.playbackKey }
     var concern: String?
     var locale: String?
     var sourceCount: Int?
@@ -129,11 +131,11 @@ struct AlphaHomeFeed: Sendable {
     }
 
     private func preview(_ response: ForYouEnvelope, kind: ForYouKind, day: String,
-                         expectedID: String? = nil) -> AlphaHomeRecommendation? {
+                         expectedID: String? = nil) async throws -> AlphaHomeRecommendation? {
         guard response.state == "ready", let card = response.card,
               (card.day ?? response.day) == day, response.day == nil || response.day == day,
               expectedID == nil || card.id == expectedID,
-              let article = service.article(card, kind: kind) else { return nil }
+              let article = try await service.validateMedia(service.article(card, kind: kind)) else { return nil }
         var item = article.item
         if item.publicationDay == nil && item.published == nil { item.publicationDay = day }
         let history = ForYouHistory.read(userID: userID)
@@ -150,12 +152,25 @@ struct AlphaHomeFeed: Sendable {
         let retry: Int
     }
 
+    func canKeep(_ prior: AlphaHomeRecommendation?) -> Bool {
+        guard let prior, prior.day == days.today else { return false }
+        let history = ForYouHistory.read(userID: userID)
+        return !history.isHidden(prior.item.id) && history.disliked?.contains(prior.item.id) != true
+    }
+
     func today(video: Bool) async throws -> Result {
         let kind: ForYouKind = video ? .dailyVideo : .dailyPost
         let path = service.query(kind.endpoint, [("tz", days.zone.identifier), ("locale", service.language.code)])
         let response: ForYouEnvelope = try await AlphaAPI().get(path, token: service.token)
         try Task.checkCancellation()
-        let current = preview(response, kind: kind, day: days.today)
+        // A withdrawn video can return the same empty envelope as a day
+        // without a pick. Once seen today, never substitute yesterday's clip.
+        if video, response.state == "empty", ForYouReference.validID(userID),
+           let seen = UserDefaults.standard.dictionary(forKey: cacheKey(kind))?[days.today] as? String,
+           ForYouReference.validID(seen) {
+            return Result(state: "unavailable", card: nil, retry: 5)
+        }
+        let current = try await preview(response, kind: kind, day: days.today)
         return Result(state: response.state ?? "unavailable", card: current,
                       retry: max(5, min(30, response.retry_after_s ?? 5)))
     }
@@ -176,7 +191,7 @@ struct AlphaHomeFeed: Sendable {
             let path = service.query(kind.endpoint + "/" + id, [("locale", service.language.code)])
             do {
                 let detail: ForYouEnvelope = try await AlphaAPI().get(path, token: service.token)
-                return preview(detail, kind: kind, day: days.yesterday, expectedID: id)
+                return try await preview(detail, kind: kind, day: days.yesterday, expectedID: id)
             } catch AlphaAPIError.unauthorized { throw AlphaAPIError.unauthorized }
             catch is CancellationError { throw CancellationError() }
             catch { return nil } // A missing or failed detail must not mask a different delivery.
@@ -461,6 +476,7 @@ private struct ForYouPage: View {
     let onUnauthorized: () -> Void
 
     @Binding var homePush: AlphaHomePushDestination?
+    @Binding var withdrawnVideoKeys: Set<String>
     @State private var homeFocus: AlphaHomeRecommendation?
     @State private var today: [ForYouItem] = []
     @State private var feedDay = Calendar.current.startOfDay(for: .now)
@@ -494,7 +510,9 @@ private struct ForYouPage: View {
         return formatter.string(from: .now)
     }
     private var visibleToday: [ForYouItem] {
-        history.picks(today, at: activityClock)
+        // A concurrent shelf refresh can finish after a detail has disappeared.
+        // Filter stale editions before deduplication so a new edition can win.
+        history.picks(today.filter { !withdrawnVideoKeys.contains($0.reference.playbackKey) }, at: activityClock)
     }
 
     private var nextActivityEnd: Date? {
@@ -536,6 +554,7 @@ private struct ForYouPage: View {
     // Don't mutate today's feed, the delivery history or the playback queue.
     private var focusedItem: ForYouItem? {
         guard let item = homeFocus?.item, filter.includes(item),
+              !withdrawnVideoKeys.contains(item.reference.playbackKey),
               !history.isHidden(item.id), history.disliked?.contains(item.id) != true else { return nil }
         return item
     }
@@ -782,7 +801,7 @@ private struct ForYouPage: View {
         let saved = history.saved.contains { $0.reference.link().key == item.reference.link().key }
         return ZStack(alignment: .top) {
             Button { selected = ReaderRoute(item: item, listen: false) } label: {
-                PushArtwork(primary: item.image, page: item.previewPage, purpose: item.artworkPurpose,
+                PushArtwork(primary: item.image, page: item.previewPage, purpose: item.artworkPurpose, edition: item.reference.edition, sessionCover: item.sessionCover,
                             fallbackAsset: item.artworkPurpose == .event ? nil : "PushP01Cover\(index % 3)")
                     .overlay(gradient)
                     .overlay(alignment: .bottomLeading) {
@@ -842,7 +861,7 @@ private struct ForYouPage: View {
 
     private func topicRow(_ item: ForYouItem, index: Int) -> some View {
         HStack(spacing: 14) {
-            PushArtwork(primary: item.image, page: item.previewPage, purpose: item.artworkPurpose,
+            PushArtwork(primary: item.image, page: item.previewPage, purpose: item.artworkPurpose, edition: item.reference.edition, sessionCover: item.sessionCover,
                         fallbackAsset: item.reference.editorial?.cover ?? "PushP01Topic\(index % 3)")
                 .frame(width: 82, height: 60)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -879,6 +898,14 @@ private struct ForYouPage: View {
             onUnauthorized: onUnauthorized
         )
 #if !NURI_PUBLIC
+        page.onVideoUnavailable = {
+            guard selected?.id == route.id else { return }
+            withdrawnVideoKeys.insert(route.item.reference.playbackKey)
+            if homeFocus?.item.reference.sameEdition(as: route.item.reference) == true {
+                homeFocus = nil
+            }
+            today.removeAll { $0.reference.sameEdition(as: route.item.reference) }
+        }
         page.listTranslations = eventText
 #endif
         return page
@@ -965,6 +992,7 @@ private struct ForYouDetail: View {
     var onHistoryChanged: () -> Void = {}
     var onExit: (() -> Void)? = nil
     var onRead: () -> Void = {}
+    var onVideoUnavailable: () -> Void = {}
     let onUnauthorized: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -998,6 +1026,7 @@ private struct ForYouDetail: View {
     @State private var copyToken: UUID?
     @State private var choosingAlbum = false
     @State private var openingOriginal = false
+    @State private var playbackCheck: Task<Void, Never>?
     @State private var originalFailed = false
     @State private var captions: [String] = []
     private final class MotionClock { var deadline: TimeInterval = 0 }
@@ -1018,6 +1047,7 @@ private struct ForYouDetail: View {
     @State private var showingFeedback = false
     @State private var showingPlayer = false
     @State private var listeningAlbum: String?
+    @State private var listeningMode: AlphaAPI.NarrationMode = .article
     @State private var recordedOpen = false
     @State private var attempt = 0
     @State private var activityUnavailable = false
@@ -1118,6 +1148,7 @@ private struct ForYouDetail: View {
         .navigationBarHidden(true)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("alpha-push-reader")
+        .onDisappear { playbackCheck?.cancel(); playbackCheck = nil; openingOriginal = false }
         .task(id: attempt) {
             // Full-screen covers can re-trigger appearance. Keep the original
             // reader and scroll anchor intact when dismissing a photo or audio.
@@ -1161,7 +1192,7 @@ private struct ForYouDetail: View {
         }
         .fullScreenCover(isPresented: $showingPlayer) {
             if let article, article.item.canListen {
-                ForYouNarrationPlayer(initial: article, today: albumID == nil ? today : [article.item],
+                ForYouNarrationPlayer(initial: article, initialMode: listeningMode, today: albumID == nil ? today : [article.item],
                                      userID: userID, service: service, albumID: listeningAlbum, albumOldestFirst: albumOldestFirst,
                                      onUnauthorized: onUnauthorized) {
                     reflect(ForYouHistory.read(userID: userID))
@@ -1172,7 +1203,9 @@ private struct ForYouDetail: View {
         }
     }
 
-    @MainActor private func listen(to article: ForYouArticle) {
+    @MainActor private func listen(to article: ForYouArticle, mode: AlphaAPI.NarrationMode = .article) {
+        guard article.narration(mode: mode, fallbackLocale: language.code) != nil else { return }
+        listeningMode = mode
         // Resolve membership on each presentation. The user can move this item
         // while the reader remains open. Never substitute the old album's first track.
         listeningAlbum = nil
@@ -1385,7 +1418,7 @@ private struct ForYouDetail: View {
 
     private func readingLabel(_ article: ForYouArticle) -> String {
         let label: String
-        if article.item.reference.kind == .dailyPost {
+        if article.item.reference.kind == .dailyPost && article.item.reference.template != "U2" {
             label = language.copy("Quick read", "短读", "短讀")
         } else if article.item.reference.kind == .dailyVideo || article.item.reference.template == "U3" {
             label = language.copy("Nuri guide", "Nuri 导读", "Nuri 導讀")
@@ -1420,6 +1453,16 @@ private struct ForYouDetail: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("push-article-date")
                 Spacer()
+#if !NURI_PUBLIC
+                if article.narration(mode: .podcast, fallbackLocale: language.code) != nil {
+                    Button { listen(to: article, mode: .podcast) } label: {
+                        Label(language.copy("Podcast", "听播客", "聽播客"), systemImage: "waveform")
+                            .font(NuriTheme.font(12)).padding(.horizontal, 10)
+                            .frame(minHeight: 32).background(.white.opacity(0.55), in: Capsule())
+                            .frame(minHeight: NuriMetrics.hitSize).contentShape(Rectangle())
+                    }.buttonStyle(StableButtonStyle()).accessibilityIdentifier("push-article-podcast")
+                }
+#endif
                 if article.item.canListen {
                     Button { listen(to: article) } label: {
                         HStack(spacing: 4) {
@@ -1452,7 +1495,7 @@ private struct ForYouDetail: View {
                                presentationChanged: { resourceModalShown = $0 })
         } else if article.item.reference.kind == .dailyVideo || article.item.reference.template == "U3" {
             mediaGuide(article)
-        } else if article.item.reference.kind == .dailyPost {
+        } else if article.item.reference.kind == .dailyPost && article.item.reference.template != "U2" {
             tips(article)
         } else {
             longArticle(article)
@@ -1528,7 +1571,7 @@ private struct ForYouDetail: View {
             VStack(alignment: .leading, spacing: 6) {
                 Button { selectedFigure = figure } label: {
                     ReadingFigureView(figure: figure, fit: false)
-                        .aspectRatio(figure.cover ? 1.75 : 1.5, contentMode: .fit)
+                        .aspectRatio(figure.cover ? 1.75 : (figure.chapter ? 338.0 / 251 : 1.5), contentMode: .fit)
                         .clipShape(RoundedRectangle(cornerRadius: 18))
                         .overlay(alignment: .bottomTrailing) {
                             Image(systemName: "arrow.up.right.and.arrow.down.left").font(.system(size: 13))
@@ -1541,8 +1584,28 @@ private struct ForYouDetail: View {
                 .accessibilityHint(language.copy("Enlarge image", "放大图片", "放大圖片"))
                 .accessibilityIdentifier("push.read.art." + figure.id)
                 if let caption = figure.caption {
-                    Text(caption).font(NuriTheme.font(13)).foregroundColor(NuriTheme.secondary)
+                    if let url = figure.creditURL {
+                        Button { openArticleLink(url) } label: {
+                            Text(caption).font(NuriTheme.font(13)).foregroundColor(NuriTheme.accent)
+                        }.buttonStyle(.plain)
+                    } else {
+                        Text(caption).font(NuriTheme.font(13)).foregroundColor(NuriTheme.secondary)
+                    }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder private func readerCover(_ article: ForYouArticle) -> some View {
+        if let art = article.figures.first(where: { $0.designatedCover && $0.privateRow != nil }) {
+            Button { selectedFigure = art } label: {
+                ReadingFigureView(figure: art, fit: false)
+                    .aspectRatio(7.0 / 4.0, contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 18))
+            }.buttonStyle(StableButtonStyle()).accessibilityLabel(art.alt)
+             .accessibilityIdentifier("push.read.lead")
+            if let caption = art.caption {
+                Text(caption).font(NuriTheme.font(13)).foregroundColor(NuriTheme.secondary)
             }
         }
     }
@@ -1555,6 +1618,7 @@ private struct ForYouDetail: View {
                 readingText(intro)
                 readingImages(intro.figures)
             }
+            readerCover(article)
             VStack(spacing: 0) {
                 ForEach(Array(points.enumerated()), id: \.offset) { index, point in
                     HStack(alignment: .top, spacing: 12) {
@@ -1577,7 +1641,7 @@ private struct ForYouDetail: View {
                     }
                 }
             }
-            if let note = article.sections.last, note.role == "caution" { readingText(note) }
+            if let note = article.sections.last, note.role == "caution" { readingText(note); readingImages(note.figures) }
         }.modifier(CardSurface())
     }
 
@@ -1603,6 +1667,7 @@ private struct ForYouDetail: View {
             } else if let image = article.item.image, !article.sections.contains(where: { $0.images.contains(image) }) {
                 images([image], caption: article.item.title)
             }
+            readerCover(article)
             VStack(spacing: 0) {
                 ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
                     if let first = group.first, let title = first.title {
@@ -1666,8 +1731,8 @@ private struct ForYouDetail: View {
             VStack(alignment: .leading, spacing: 16) {
                 if video {
                     Button { openOriginal(article) } label: {
-                        mediaImage(article.item.image, radius: 20)
-                            .aspectRatio(1.35, contentMode: .fit)
+                        mediaImage(article.item.image, radius: 0)
+                            .aspectRatio(338.0 / 250, contentMode: .fit)
                             .overlay(alignment: .bottomTrailing) {
                                 if let duration = article.durationLabel {
                                     Text(duration).font(NuriTheme.font(12)).monospacedDigit()
@@ -1676,6 +1741,8 @@ private struct ForYouDetail: View {
                                 }
                             }
                     }.buttonStyle(StableButtonStyle())
+                        .padding(.horizontal, -NuriMetrics.nestedCardInset)
+                        .padding(.top, -NuriMetrics.nestedCardInset)
                         .disabled(article.originalURL == nil || openingOriginal)
                         .accessibilityIdentifier("openOriginalCover")
                         .accessibilityLabel(language.copy("Watch original", "观看原视频", "觀看原影片"))
@@ -1714,6 +1781,7 @@ private struct ForYouDetail: View {
                 }
             }.padding(NuriMetrics.nestedCardInset).frame(maxWidth: .infinity, alignment: .leading)
                 .background(.white.opacity(0.9), in: RoundedRectangle(cornerRadius: 24))
+                .clipShape(RoundedRectangle(cornerRadius: 24))
             if article.item.summary != nil || !article.sections.isEmpty {
                 Text(language.copy("Key points", "本期要点", "本期要點")).font(NuriTheme.font(20, bold: true))
             }
@@ -1743,7 +1811,7 @@ private struct ForYouDetail: View {
         let link = article.links.first
         let name = link?.publisher ?? link?.title?.split(separator: "\n").first.map(String.init) ?? article.item.title
         return PushArtwork(primary: link?.thumbnail ?? article.item.image, page: article.item.previewPage,
-                           purpose: .cover, podcastName: name,
+                           purpose: .cover, edition: article.item.reference.edition, podcastName: name,
                            podcastHost: article.item.source == name ? nil : article.item.source)
             .clipShape(RoundedRectangle(cornerRadius: 16))
     }
@@ -1791,21 +1859,47 @@ private struct ForYouDetail: View {
         return language.copy("Listen to original", "听原播客", "聽原播客") + (article.durationLabel.map { " · " + $0 } ?? "")
     }
 
-    private func openOriginal(_ article: ForYouArticle) {
-        guard !openingOriginal, let url = article.originalURL else { return }
+    @MainActor private func openOriginal(_ current: ForYouArticle) {
+        guard !openingOriginal, let url = current.originalURL else { return }
         openingOriginal = true
         originalFailed = false
-        openURL(url) { accepted in
-            openingOriginal = false
-            originalFailed = !accepted
-            if accepted {
-                Task { await service.record(item.reference, event: "external_resource_click") }
+        playbackCheck = Task { @MainActor in
+            if current.item.reference.kind == .dailyVideo {
+                do {
+                    let valid = try await service.confirmOriginal(current)
+                    guard !Task.isCancelled else { return }
+                    if !valid {
+                        openingOriginal = false
+                        markVideoUnavailable()
+                        return
+                    }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    openingOriginal = false
+                    if case AlphaAPIError.unauthorized = error { onUnauthorized() }
+                    else { originalFailed = true }
+                    return
+                }
+            }
+            guard !Task.isCancelled else { return }
+            openURL(url) { accepted in
+                openingOriginal = false
+                originalFailed = !accepted
+                if accepted {
+                    Task { await service.record(current.item.reference, event: "external_resource_click") }
+                }
             }
         }
     }
 
+    @MainActor private func markVideoUnavailable() {
+        onVideoUnavailable()
+        article = nil
+        error = language.copy("This video is unavailable.", "这条视频暂不可用。", "這則影片暫時無法播放。")
+    }
+
     private func mediaImage(_ url: URL?, radius: CGFloat, fit: Bool = false) -> some View {
-        PushArtwork(primary: url, page: fit ? nil : article?.item.previewPage, purpose: .cover, fit: fit)
+        PushArtwork(primary: url, page: fit ? nil : article?.item.previewPage, purpose: .cover, edition: article?.item.reference.edition, fit: fit)
             .clipShape(RoundedRectangle(cornerRadius: radius))
     }
 
@@ -2066,7 +2160,7 @@ private struct ForYouDetail: View {
     }
 
     @MainActor private func update(_ action: String, _ selected: Set<String>? = nil) {
-        let link = item.reference.link(language.code)
+        let link = (article?.item ?? item).reference.link(language.code)
         let rev = ForYouHistory.read(userID: userID).revisions?[link.key] ?? 0
         submit(PushFeedbackRequest(link: link, action: action, revision: rev, reasons: selected))
     }
@@ -2158,6 +2252,7 @@ private struct ForYouDetail: View {
                 next?.item.resolveReaderDates(from: matches)
             }
             article = next
+            if next == nil, item.reference.kind == .dailyVideo { markVideoUnavailable() }
             if let next, next.item.activityEnd != nil {
                 // Backfill only the timing on pre-upgrade rows. Keep their ordering and cover.
                 var latest = ForYouHistory.read(userID: userID)
@@ -2178,7 +2273,10 @@ private struct ForYouDetail: View {
             return
         } catch {
             guard !Task.isCancelled else { return }
-            if item.reference.kind == .localActivity,
+            if item.reference.kind == .dailyVideo,
+               case AlphaAPIError.http(let status, _) = error, [404, 409, 410].contains(status) {
+                markVideoUnavailable()
+            } else if item.reference.kind == .localActivity,
                case AlphaAPIError.http(let status, _) = error, status == 404 || status == 410 {
                 // An expired archive and revoked access are both terminal. Never
                 // display cached details in place of a fresh authorization check.
@@ -2351,7 +2449,7 @@ private enum ForYouFont {
 private struct ForYouCover: View {
     let item: ForYouItem
     var body: some View {
-        PushArtwork(primary: item.image, page: item.previewPage, purpose: item.artworkPurpose)
+        PushArtwork(primary: item.image, page: item.previewPage, purpose: item.artworkPurpose, edition: item.reference.edition, sessionCover: item.sessionCover)
             .saturation(item.hasEnded() ? 0 : 1)
     }
 }
@@ -2420,6 +2518,16 @@ private struct ForYouReference: Codable, Sendable {
     var contentSetID: String?
     var feedRequestID: String?
     var publicTopic: Bool?
+    var edition: PushEdition?
+
+    func sameEdition(as other: Self) -> Bool {
+        stableID == other.stableID && contentSetID == other.contentSetID &&
+            publicTopic == other.publicTopic && edition == other.edition
+    }
+
+    var playbackKey: String {
+        [stableID, contentSetID ?? "", edition?.cacheKey ?? ""].joined(separator: "|")
+    }
 
     var editorial: PushEditorialTopic? {
         guard publicTopic == true, kind == .personalized, template == "U2",
@@ -2447,7 +2555,9 @@ private struct ForYouReference: Codable, Sendable {
 
     func label(_ language: ForYouLanguage) -> String {
         switch kind {
-        case .dailyPost: return language.copy("Quick tips", "快速短读", "快速短讀")
+        case .dailyPost:
+            return template == "U2" ? language.copy("Deep read", "深度图文", "深度圖文")
+                : language.copy("Quick tips", "快速短读", "快速短讀")
         case .dailyVideo: return language.copy("Video guide", "视频导读", "影片導讀")
         case .localActivity: return language.copy("Local resources", "活动与资源", "活動與資源")
         case .personalized:
@@ -2464,24 +2574,25 @@ private extension ForYouReference {
     func link(_ locale: String? = nil) -> PushContentLink {
         PushContentLink(kind: kind.rawValue, item_id: itemID, recommendation_id: recommendationID,
                         content_category: category, prepared_content_set_id: contentSetID,
-                        locale: locale, feed_request_id: feedRequestID, template: template)
+                        locale: locale, feed_request_id: feedRequestID, template: template,
+                        content_id: edition?.id, content_version: edition?.version)
     }
 }
 
 private extension PushContentLink {
     var reference: ForYouReference? {
-        guard let type = ForYouKind(rawValue: kind), ForYouReference.validID(item_id) else { return nil }
+        guard validEdition, let type = ForYouKind(rawValue: kind), ForYouReference.validID(item_id) else { return nil }
         // Feedback only carries the standard content key, not our local flag.
         // Never demote a scoped recommendation to an anonymous library lookup.
         if type == .personalized, template == nil || template == "U2",
            recommendation_id == nil, content_category == nil, prepared_content_set_id == nil,
            feed_request_id == nil, PushEditorialTopic.library.contains(where: { $0.id == item_id }) {
-            return ForYouReference(kind: type, itemID: item_id, template: "U2", publicTopic: true)
+            return ForYouReference(kind: type, itemID: item_id, template: "U2", publicTopic: true, edition: edition)
         }
         return ForYouReference(kind: type, itemID: item_id, template: template,
                                recommendationID: ForYouReference.optionalID(recommendation_id),
                                category: content_category, contentSetID: ForYouReference.optionalID(prepared_content_set_id),
-                               feedRequestID: ForYouReference.optionalID(feed_request_id))
+                               feedRequestID: ForYouReference.optionalID(feed_request_id), edition: edition)
     }
 }
 
@@ -2514,6 +2625,16 @@ private struct ForYouItem: Identifiable, Codable, Sendable {
     var seenAt: Date = .now
     var deliveryID: String?
     var contentFingerprint: String?
+    // Never persist private cover bytes, or place them in the public URL cache.
+    var sessionCover: Data?
+    private enum CodingKeys: String, CodingKey {
+        case reference, title, summary, topicSelected, topicTitle, topicQuestion, image, source, published
+        case publicationDay, hasPublicationTime, recommendedAt, contentLanguage, hasNarration, seenAt
+        case deliveryID, contentFingerprint, previewPage, activityEnd, endedByServer
+#if !NURI_PUBLIC
+        case eventSource, shelfMinutes
+#endif
+    }
     var historyRowID: String { deliveryID.map { "delivery:" + $0 } ?? id }
     var previewPage: URL?
     var activityEnd: Date?
@@ -2699,7 +2820,7 @@ private struct ForYouHistory: Codable {
 #if !NURI_PUBLIC
         available += deliveries ?? []
 #endif
-        let candidate = available.first { $0.reference.link().key == key }
+        let candidate = available.first { $0.reference.link().key == key && $0.reference.sameEdition(as: ref) }
         let item = candidate ?? ForYouItem(reference: ref, title: record.title ?? ref.label(ForYouLanguage(AlphaLanguage.serverCode)))
         hiddenKeys?.removeAll { $0 == item.id }
         let prior = saved.firstIndex { $0.reference.link().key == key }
@@ -2759,7 +2880,7 @@ private struct ForYouHistory: Codable {
 #endif
         var previous = Dictionary(recent.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for var item in items.reversed() where !isHidden(item.id) && item.deliveryID == nil {
-            if let existing = previous[item.id] {
+            if let existing = previous[item.id], existing.reference.sameEdition(as: item.reference) {
                 if item.image == nil { item.image = existing.image }
                 if item.summary == nil { item.summary = existing.summary }
                 if item.source == nil { item.source = existing.source }
@@ -2803,6 +2924,13 @@ private struct ForYouArticle: Sendable {
         let caption: String?
         let crop: CGRect?
         let cover: Bool
+        var required = false
+        var edition: PushEdition?
+        var privateRow: String?
+        var sessionImage: Data?
+        var chapter = false
+        var creditURL: URL?
+        var designatedCover = false
     }
     struct Source: Sendable {
         let title: String?
@@ -2854,7 +2982,39 @@ private struct ForYouArticle: Sendable {
             .filter { !$0.isEmpty && seen.insert($0).inserted }
             .joined(separator: "\n\n")
     }
+    // Preserve the exact server script in the in-memory article only. Never put
+    // scripts into ForYouItem or the persisted history.
+    var readAloudText: String?
+    var podcastScript: String?
+
+    private func usableScript(_ raw: String?) -> String? {
+        guard let raw, (1...24_000).contains(raw.unicodeScalars.count),
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return raw
+    }
+
+    func narration(mode: AlphaAPI.NarrationMode, fallbackLocale: String)
+        -> (text: String, locale: String, edition: AlphaAPI.NarrationEdition?)? {
+        let ref = item.reference
+        if ref.kind == .dailyPost && (readAloudText != nil || podcastScript != nil || mode == .podcast) {
+            guard sourceAvailable, let edition = ref.edition,
+                  let locale = item.contentLanguage,
+                  let text = usableScript(mode == .podcast ? podcastScript : readAloudText),
+                  (1...96).contains(ref.itemID.utf8.count), (1...96).contains(edition.version.utf8.count)
+            else { return nil }
+            return (text, locale, AlphaAPI.NarrationEdition(postID: ref.itemID, version: edition.version, mode: mode))
+        }
+        // The owner/version endpoint only knows daily posts. Non-daily guides
+        // and older articles retain the text-only request.
+        guard mode == .article, let text = narrationText else { return nil }
+        return (text, item.contentLanguage ?? fallbackLocale, nil)
+    }
+
     var narrationText: String? {
+        if readAloudText != nil || podcastScript != nil {
+            guard isReading, sourceAvailable else { return nil }
+            return usableScript(readAloudText)
+        }
         guard isReading, item.summary?.isEmpty == false || !sections.isEmpty else { return nil }
         let text = orderedReading ? item.title.replacingOccurrences(of: #"(?i)https?://[^\s<>，。！？、）]+"#, with: "", options: .regularExpression) + "\n\n" + readingProse : bodyText
         return text.utf16.count <= 24_000 ? text : String(text.prefix(12_000))
@@ -2876,6 +3036,7 @@ private struct ForYouService: Sendable {
 
 #if !NURI_PUBLIC
     func narrationFile(_ text: String, locale: String, voice: AlphaVoice,
+                       edition: AlphaAPI.NarrationEdition?,
                        cached: AlphaNarrationPart?,
                        preview: @escaping @MainActor @Sendable (AlphaNarrationPart) -> Void) async throws -> URL {
         guard aiAllowed else { throw AlphaAPIError.invalidRequest }
@@ -2887,9 +3048,9 @@ private struct ForYouService: Sendable {
                     try Task.checkCancellation()
                     let first: AlphaNarrationPart
                     if let cached { first = cached }
-                    else { first = try await api.downloadNarrationPart(text: text, locale: locale, voice: voice, part: 0, token: token) }
+                    else { first = try await api.downloadNarrationPart(text: text, locale: locale, voice: voice, part: 0, token: token, edition: edition) }
                     try await writeNarration(to: file, beginningWith: first, text: text, locale: locale, voice: voice,
-                                             api: api, preview: preview)
+                                             api: api, edition: edition, preview: preview)
                 }
                 group.addTask {
                     try await Task.sleep(nanoseconds: 65_000_000_000)
@@ -2907,7 +3068,7 @@ private struct ForYouService: Sendable {
     }
 
     private func writeNarration(to file: URL, beginningWith first: AlphaNarrationPart, text: String, locale: String,
-                                voice: AlphaVoice, api: AlphaAPI,
+                                voice: AlphaVoice, api: AlphaAPI, edition: AlphaAPI.NarrationEdition?,
                                 preview: @escaping @MainActor @Sendable (AlphaNarrationPart) -> Void) async throws {
         let writer = try AVAudioFile(forWriting: file, settings: [
             AVFormatIDKey: kAudioFormatLinearPCM, AVNumberOfChannelsKey: 1, AVSampleRateKey: 24_000,
@@ -2938,9 +3099,9 @@ private struct ForYouService: Sendable {
         if first.count > 1 { await preview(first) }
         for index in stride(from: 1, to: first.count, by: 2) {
             try Task.checkCancellation()
-            async let next = api.downloadNarrationPart(text: text, locale: locale, voice: voice, part: index, token: token)
+            async let next = api.downloadNarrationPart(text: text, locale: locale, voice: voice, part: index, token: token, edition: edition)
             if index + 1 < first.count {
-                async let following = api.downloadNarrationPart(text: text, locale: locale, voice: voice, part: index + 1, token: token)
+                async let following = api.downloadNarrationPart(text: text, locale: locale, voice: voice, part: index + 1, token: token, edition: edition)
                 try append(try await next)
                 try append(try await following)
             } else {
@@ -2974,7 +3135,10 @@ private struct ForYouService: Sendable {
             case .dailyPost, .dailyVideo:
                 let path = query(kind.endpoint, [("tz", TimeZone.current.identifier), ("locale", language.code)])
                 let response: ForYouEnvelope = try await AlphaAPI().get(path, token: token)
-                var card = response.state == "ready" ? response.card.flatMap { article($0, kind: kind)?.item } : nil
+                var card: ForYouItem?
+                if response.state == "ready", let wire = response.card {
+                    card = try await validateMedia(article(wire, kind: kind))?.item
+                }
                 card?.recommendedAt = Self.stamp(response.generated_at)
                 if card?.published == nil, card?.publicationDay == nil, let day = response.day, Self.dateOnly(day) {
                     card?.publicationDay = day
@@ -3110,6 +3274,7 @@ private struct ForYouService: Sendable {
 #if NURI_PUBLIC
             guard kind != .localActivity else { return .skip }
 #endif
+            guard target.validEdition else { return .skip }
             let ref = reference(target, kind: kind, id: id)
             let summary = clean(target.summary, limit: 1100)
             let key = ForYouItem.fingerprint(reference: ref, sourceURL: safeURL(target.source_url), summary: summary, body: "")
@@ -3130,14 +3295,15 @@ private struct ForYouService: Sendable {
         let path = query("/feed/\(topic.id)/detail", [("preferred_locale", language.code)])
         let card: ForYouWireCard
         do {
-            // Deliberately public: no family context, API token, recommendation
-            // snapshot or delivery tracking is needed to read the editorial copy.
-            card = try await AlphaAPI().get(path)
+            // Anonymous reads omit the edition. Only an already saved, pinned
+            // reference requires the signed-in rendition to verify its version.
+            card = try await AlphaAPI().get(path, token: reference.edition == nil ? nil : token)
         } catch let error as AlphaAPIError where error.isTransient {
             try Task.checkCancellation()
-            return topic.edition(language)
+            return reference.edition == nil ? topic.edition(language) : nil
         } catch AlphaAPIError.unauthorized {
             // An anonymous response cannot invalidate the signed-in session.
+            if reference.edition != nil { throw AlphaAPIError.unauthorized }
             throw AlphaAPIError.invalidResponse
         }
         try Task.checkCancellation()
@@ -3146,14 +3312,134 @@ private struct ForYouService: Sendable {
               card.source_status == nil || card.source_status == "available",
               card.status != "permission_denied", card.retracted != true,
               let live = article(card, kind: .personalized, context: reference) else { return nil }
-        if language.code != "zh-CN", card.body == topic.original, card.sections?.isEmpty != false,
+        if live.item.reference.edition == nil, language.code != "zh-CN", card.body == topic.original, card.sections?.isEmpty != false,
            card.long_form?.sections?.isEmpty != false {
             return topic.edition(language, links: live.links)
         }
         return live
     }
 
+    // Revalidate the exact video just before leaving the reader. Never ask
+    // today's feed for a replacement and never regenerate a guide on a tap.
+    func confirmOriginal(_ current: ForYouArticle) async throws -> Bool {
+        let ref = current.item.reference
+        guard ref.kind == .dailyVideo, ForYouReference.validID(ref.itemID),
+              let original = current.originalURL else { return false }
+        do {
+            let path = query(ref.kind.endpoint + "/" + ref.itemID, [("locale", language.code)])
+            let response: ForYouEnvelope = try await AlphaAPI().get(path, token: token)
+            guard response.state == "ready", let wire = response.card,
+                  let live = article(wire, kind: .dailyVideo, context: ref) else { return false }
+            return live.originalURL == original && live.item.reference.sameEdition(as: ref)
+        } catch AlphaAPIError.http(let status, _) where [404, 409, 410].contains(status) { return false }
+    }
+
     func detail(_ reference: ForYouReference) async throws -> ForYouArticle? {
+        try await validateMedia(resolveArticleDetail(reference))
+    }
+
+    func validateMedia(_ result: ForYouArticle?) async throws -> ForYouArticle? {
+        guard var article = result, article.orderedReading else { return result }
+        let required = article.figures.filter(\.required)
+        let privateImages = required.filter { $0.privateRow != nil }
+        if !privateImages.isEmpty {
+            guard privateImages.count <= 4, privateImages.contains(where: \.designatedCover) else {
+                throw AlphaAPIError.invalidResponse
+            }
+            let images = try await withThrowingTaskGroup(of: (String, Data).self) { group in
+                var verified = [String: Data]()
+                for (index, figure) in privateImages.enumerated() {
+                    if index >= 2, let (id, bytes) = try await group.next() { verified[id] = bytes }
+                    group.addTask {
+                        guard let row = figure.privateRow else { throw AlphaAPIError.invalidResponse }
+                        let bytes = try await AlphaAPI().readerAsset(row: row, asset: figure.id, url: figure.url, token: token)
+                        let key = SHA256.hash(data: bytes).prefix(16).map { String(format: "%02x", $0) }.joined()
+                        guard "ill_" + key == figure.id,
+                              let src = CGImageSourceCreateWithData(bytes as CFData, nil),
+                              CGImageSourceGetCount(src) == 1,
+                              let properties = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+                              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+                              (1...4096).contains(width), (1...4096).contains(height),
+                              CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) != nil
+                        else { throw AlphaAPIError.invalidResponse }
+                        return (figure.id, bytes)
+                    }
+                }
+                for try await (id, bytes) in group { verified[id] = bytes }
+                return verified
+            }
+            try Task.checkCancellation()
+            for i in article.sections.indices {
+                for j in article.sections[i].figures.indices {
+                    let figure = article.sections[i].figures[j]
+                    guard figure.privateRow != nil else { continue }
+                    guard let bytes = images[figure.id] else { throw AlphaAPIError.invalidResponse }
+                    article.sections[i].figures[j].sessionImage = bytes
+                    if figure.designatedCover { article.item.sessionCover = bytes }
+                }
+            }
+        }
+        guard !required.isEmpty else { return article }
+        try Task.checkCancellation()
+        // One image per exact URL, edition and decoder purpose. A shared sprite can
+        // contain multiple mandatory steps: validate every crop, not just one.
+        let groups = Dictionary(grouping: required.filter { $0.privateRow == nil }) {
+            RequiredRaster(url: $0.url, sprite: $0.crop != nil, edition: $0.edition)
+        }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            var active = 0
+            for (key, figures) in groups {
+                if active == 2 {
+                    _ = try await group.next()
+                    active -= 1
+                }
+                try Task.checkCancellation()
+                group.addTask {
+                    try await Self.verifyRaster(key, figures: figures)
+                }
+                active += 1
+            }
+            while try await group.next() != nil {}
+        }
+        try Task.checkCancellation()
+        return article
+    }
+
+    private struct RequiredRaster: Hashable, Sendable {
+        let url: URL
+        let sprite: Bool
+        let edition: PushEdition?
+    }
+
+    private static func verifyRaster(_ key: RequiredRaster, figures: [ForYouArticle.Figure]) async throws {
+        try Task.checkCancellation()
+        // Match ReadingFigureView exactly. An OG image, icon, placeholder or
+        // alternate source is never evidence for an instructional picture.
+        guard let figure = figures.first else { throw AlphaAPIError.invalidResponse }
+        let bitmap = await PushMediaLoader.shared.image(
+            primary: key.url, page: nil, purpose: key.sprite ? .sprite : .cover,
+            edition: figure.edition, retryRequired: true
+        )
+        try Task.checkCancellation()
+        guard let bitmap, let cg = bitmap.cgImage, cg.width > 0, cg.height > 0,
+              bitmap.scale.isFinite, bitmap.scale > 0 else { throw AlphaAPIError.invalidResponse }
+        guard key.sprite else { return }
+        let bounds = CGRect(x: 0, y: 0, width: cg.width, height: cg.height)
+        let scaling = CGAffineTransform(scaleX: bitmap.scale, y: bitmap.scale)
+        for figure in figures {
+            try Task.checkCancellation()
+            guard let rect = figure.crop, rect.width > 0, rect.height > 0,
+                  rect.minX >= 0, rect.minY >= 0 else { throw AlphaAPIError.invalidResponse }
+            let pixels = rect.applying(scaling)
+            // Only tolerate subpixel downsampling rounding at the raster edge.
+            guard bounds.insetBy(dx: -0.5, dy: -0.5).contains(pixels),
+                  let crop = cg.cropping(to: pixels.intersection(bounds)),
+                  crop.width > 0, crop.height > 0 else { throw AlphaAPIError.invalidResponse }
+        }
+    }
+
+    private func resolveArticleDetail(_ reference: ForYouReference) async throws -> ForYouArticle? {
         if reference.publicTopic == true {
             guard let topic = reference.editorial else { return nil }
             return try await publicArticle(topic, reference: reference)
@@ -3183,7 +3469,7 @@ private struct ForYouService: Sendable {
             let path = query("/feed/\(itemID)/detail", [
                 ("session_id", reference.sessionID), ("context_created_at", reference.contextDate),
                 ("recommendation_id", reference.recommendationID), ("content_category", reference.category),
-                ("prepared_content_set_id", reference.contentSetID)
+                ("prepared_content_set_id", ForYouReference.optionalID(reference.contentSetID))
             ])
             card = try await AlphaAPI().get(path, token: token)
         }
@@ -3193,10 +3479,28 @@ private struct ForYouService: Sendable {
         if result?.item.published == nil, result?.item.publicationDay == nil,
            let day = envelopeDay, Self.dateOnly(day) { result?.item.publicationDay = day }
         if reference.kind == .dailyVideo, aiAllowed, result != nil, clean(card.summary) == nil {
-            struct VideoSummary: Decodable { let summary: String? }
+            struct VideoSummary: Decodable { let summary, content_id, content_version: String? }
             if let summary: VideoSummary = try? await AlphaAPI().get(query(
                 reference.kind.endpoint + "/" + itemID + "/summary", [("locale", language.code)]
             ), token: token), let synopsis = clean(summary.summary) {
+                // The old summary endpoint persists its result, changing the
+                // video revision. Never splice unversioned prose into a pinned card.
+                if let before = card.edition, summary.content_id == nil, summary.content_version == nil {
+                    let path = query(reference.kind.endpoint + "/" + itemID, [("locale", language.code)])
+                    let response: ForYouEnvelope = try await AlphaAPI().get(path, token: token)
+                    guard response.state == "ready", let updated = response.card,
+                          updated.id == itemID, updated.edition?.id == before.id,
+                          updated.video_id == card.video_id, updated.source_url == card.source_url,
+                          updated.locale == card.locale, clean(updated.summary) == synopsis,
+                          var refreshed = article(updated, kind: .dailyVideo) else { return nil }
+                    refreshed.item.recommendedAt = Self.stamp(response.generated_at) ?? generated
+                    if refreshed.item.publicationDay == nil { refreshed.item.publicationDay = result?.item.publicationDay }
+                    return refreshed
+                }
+                if summary.content_id != nil || summary.content_version != nil {
+                    guard let version = PushEdition(summary.content_id, summary.content_version),
+                          version == card.edition else { return result }
+                }
                 if result?.item.summary == nil {
                     result?.item.summary = synopsis
                 } else if result?.item.summary != synopsis {
@@ -3224,7 +3528,7 @@ private struct ForYouService: Sendable {
             sessionID: ForYouReference.optionalID(card.related_session_id),
             contextDate: Self.stamp(card.context_created_at) == nil ? nil : card.context_created_at,
             category: category, contentSetID: ForYouReference.optionalID(card.prepared_content_set_id),
-            feedRequestID: ForYouReference.optionalID(card.feed_request_id))
+            feedRequestID: ForYouReference.optionalID(card.feed_request_id), edition: card.edition)
     }
 
     // Only collapse aliases of the same document. Keep IDs in query
@@ -3298,10 +3602,9 @@ private struct ForYouService: Sendable {
                 var sectionID: String?
                 switch role {
                 case "intro" where i == 0: break
-                case "step" where daily:
-                    guard heading != nil else { return false }
-                    hasBody = true
-                case "section" where !daily:
+                case "step" where daily, "tip" where daily: hasBody = true
+                case "caution" where daily && i == blocks.count - 1: break
+                case "section" where !daily, "paragraph" where !daily:
                     sectionID = clean(block.sectionId ?? block.section_id) ?? block.key
                     guard let key = sectionID else { return false }
                     if chapter != key {
@@ -3312,10 +3615,10 @@ private struct ForYouService: Sendable {
                 case "summary" where !daily && i == blocks.count - 1: break
                 default: return false
                 }
-                pieces.append(Section(title: heading, body: body, blockID: block.key, sectionID: sectionID, role: role))
+                pieces.append(Section(title: heading, body: body, blockID: block.key, sectionID: sectionID, role: role == "tip" ? "step" : (role == "paragraph" ? "section" : role)))
             }
             guard hasBody, daily || pieces.last?.role == "summary" else { return false }
-            result.item.summary = pieces.first(where: { $0.role == "intro" })?.body ?? pieces.last(where: { $0.role == "summary" })?.body
+            result.item.summary = clean(card.summary, limit: 1_500) ?? pieces.first(where: { $0.role == "intro" })?.body ?? pieces.last(where: { $0.role == "summary" })?.body
         } else {
             for i in pieces.indices where pieces[i].role == nil {
                 pieces[i].role = daily ? "step" : (pieces[i].title == nil ? "paragraph" : "section")
@@ -3329,6 +3632,7 @@ private struct ForYouService: Sendable {
         var whole: [Source] = []
         var used = Set<String>()
         var requiredImages = Set<String>()
+        var boundAssets = Set<String>()
         for i in pieces.indices {
             let row = pieces[i]
             let matches: [Block]
@@ -3376,23 +3680,28 @@ private struct ForYouService: Sendable {
                     if structured { return false }
                     continue
                 }
-                add(id, anchor: anchor, note: clean(c.note))
+                add(id, anchor: c.scope == "source" ? nil : anchor, note: clean(c.note))
             }
             // Old Alpha source_ids describe a source-level link, not a
             // verified anchor. Do not promote them to editorial citations.
             if !structured { for id in direct { add(id) } }
-            if structured && sectionLinks.isEmpty { return false }
+            if structured && (sectionLinks.isEmpty || (!direct.isEmpty && Set(direct) != linked)) { return false }
             pieces[i].links = sectionLinks
             let required = block.visualRequired ?? block.visual_required ?? false
             var ids = Set<String>()
             for key in block.assetIds ?? block.asset_ids ?? [] {
                 guard !key.isEmpty, ids.insert(key).inserted, let candidates = assets[key], candidates.count == 1,
-                      let asset = candidates.first,
-                      let figure = readingFigure(asset, id: key, role: row.role, linked: linked, structured: structured) else {
+                      let asset = candidates.first, asset.displayable,
+                      asset.belongs(to: card.edition, block: block.key),
+                      var figure = readingFigure(asset, id: key, role: row.role, linked: linked, structured: structured, card: card, ref: result.item.reference) else {
                     if required { return false }
                     continue
                 }
-                if required && !requiredImages.insert(figure.url.absoluteString + String(describing: figure.crop)).inserted { return false }
+                if structured && !boundAssets.insert(key).inserted { return false }
+                figure.required = required || figure.privateRow != nil || card.cover_asset_id == key
+                figure.edition = card.edition
+                figure.designatedCover = card.cover_asset_id == key
+                if figure.required && !requiredImages.insert(figure.url.absoluteString + String(describing: figure.crop)).inserted { return false }
                 pieces[i].figures.append(figure)
                 pieces[i].images.append(figure.url)
                 result.imageCaptions[figure.url] = figure.alt
@@ -3410,38 +3719,94 @@ private struct ForYouService: Sendable {
             let legacy = card.source_index == nil ? result.links : sources.compactMap { index[$0.source_id ?? ""] }
             whole = legacy.filter { used.insert(readingKey($0.url)).inserted }
         }
+        if structured {
+            if let cover = card.cover_asset_id, !boundAssets.contains(cover) { return false }
+            if pieces.contains(where: { $0.figures.contains(where: { $0.privateRow != nil }) }) {
+                guard card.cover_asset_id != nil, (card.assets?.count ?? 0) <= 4,
+                      !(card.assets ?? []).contains(where: { $0.requires_auth == true && !boundAssets.contains($0.key ?? "") }) else { return false }
+            }
+            if !pieces.contains(where: { $0.role == "intro" }), let summary = clean(card.summary, limit: 1_500),
+               !pieces.contains(where: { $0.body == summary }) {
+                pieces.insert(.init(title: nil, body: summary, role: "intro"), at: 0)
+            }
+        }
         result.links = whole
         result.sections = pieces
         result.orderedReading = true
         if structured {
-            result.item.image = pieces.flatMap(\.figures).first(where: { $0.cover && $0.crop == nil })?.url
+            let cover = pieces.flatMap(\.figures).first { $0.id == card.cover_asset_id || $0.cover }
+            if let cover, cover.privateRow == nil, cover.crop == nil { result.item.image = cover.url }
         }
         return true
     }
 
     private func readingFigure(_ asset: ForYouWireCard.Asset, id: String, role: String?,
-                               linked: Set<String>, structured: Bool) -> ForYouArticle.Figure? {
-        let cover = asset.role == "cover"
+                               linked: Set<String>, structured: Bool, card: ForYouWireCard,
+                               ref: ForYouReference) -> ForYouArticle.Figure? {
+        guard asset.displayable, let alt = clean(asset.alt, limit: 360),
+              let type = asset.role, let rawURL = asset.url else { return nil }
+        let origin = clean(asset.origin, limit: 140)
+        let generated = asset.generated == true || asset.ai_generated == true || asset.aiGenerated == true ||
+            ["ai", "ai_generated", "ai_illustration"].contains(origin?.lowercased() ?? "")
+        let label = language.copy("AI illustration", "AI 示意图", "AI 示意圖")
         let source = asset.sourceId ?? asset.source_id
-        guard asset.is_mock != true, asset.isMock != true, let url = safeURL(asset.url),
-              let alt = clean(asset.alt, limit: 360), let type = asset.role,
-              (asset.status ?? (structured ? "" : "available")) == "available",
-              (asset.reviewStatus ?? asset.review_status ?? (structured ? "" : "approved")) == "approved",
-              (asset.displayAllowed ?? asset.display_allowed ?? !structured),
-              (source.map { linked.contains($0) } ?? (structured && type != "source_image")) else { return nil }
-        switch type {
-        case "cover": guard role == "intro" else { return nil }
-        case "step", "step_image": guard role == "step" else { return nil }
-        case "illustration", "source_image", "diagram", "nuri_diagram": break
-        default: return nil
+        let cover = type == "cover"
+        let url: URL
+        var ownerRow: String?
+        var creditURL: URL?
+        if asset.requires_auth == true {
+            guard structured, ref.kind == .dailyPost, ref.edition != nil, asset.block_id != nil,
+                  asset.generated == true, origin == "ai_generated", asset.display_allowed == true,
+                  asset.license == "nuri_generated", source == nil, asset.crop == nil, asset.xywh == nil,
+                  (type == "step_illustration" && role == "step") ||
+                    (type == "chapter_illustration" && role == "section"),
+                  let canonical = AlphaAPI.readerAssetURL(row: ref.itemID, asset: id, supplied: rawURL)
+            else { return nil }
+            url = canonical
+            ownerRow = ref.itemID
+        } else {
+            guard let external = safeURL(rawURL),
+                  !(external.host == AlphaAPI.baseURL.host && external.path.hasPrefix("/api/feed/daily-post/")),
+                  !id.hasPrefix("ill_") || !generated else { return nil }
+            url = external
+            // The published projection omits the per-asset review fields after
+            // the owner has checked them. Explicit rejections still take priority.
+            let license = clean(asset.license)?.lowercased().replacingOccurrences(of: "-", with: "_")
+                .replacingOccurrences(of: " ", with: "_")
+            let denied = ["denied","unknown","pending","unverified","link_only","仅可贴链","僅可貼鏈",
+                          "只可贴链","禁止展示","不可展示","no_display","fixture_only"]
+            guard license.map({ !denied.contains($0) }) ?? true else { return nil }
+            let reviewed = card.publishable == true && card.publication_status == "published" &&
+                card.preview == false && ref.edition != nil && license != nil
+            if reviewed { creditURL = dailyPostURL(asset.source_url) }
+            guard (reviewed || ((asset.status ?? (structured ? "" : "available")) == "available" &&
+                  (asset.reviewStatus ?? asset.review_status ?? (structured ? "" : "approved")) == "approved" &&
+                  (asset.displayAllowed ?? asset.display_allowed ?? !structured))),
+                  (source.map { linked.contains($0) || creditURL != nil } ?? (structured && type != "source_image"))
+            else { return nil }
+            switch type {
+            case "cover": guard role == "intro" else { return nil }
+            case "step", "step_image", "step_illustration", "instructional_step": guard role == "step" else { return nil }
+            case "chapter_illustration": guard role == "section" else { return nil }
+            case "illustration", "source_image", "diagram", "nuri_diagram": break
+            default: return nil
+            }
         }
         var crop: CGRect?
-        if let r = asset.xywh {
-            guard r.count == 4, r.allSatisfy({ (0...65_536).contains($0) }), r[2] > 0, r[3] > 0 else { return nil }
+        if let r = asset.crop?.pixels ?? asset.xywh {
+            guard asset.xywh == nil || r == asset.xywh, r.count == 4,
+                  r.allSatisfy({ (0...65_536).contains($0) }), r[2] > 0, r[3] > 0 else { return nil }
             crop = CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
         }
-        let caption = [clean(asset.caption, limit: 360), clean(asset.origin, limit: 140)].compactMap { $0 }.joined(separator: " · ")
-        return .init(id: id, url: url, alt: alt, caption: caption.isEmpty ? nil : caption, crop: crop, cover: cover)
+        let credit = generated ? label : clean(asset.source_title, limit: 140) ?? origin
+        var caption = clean(asset.caption, limit: 360)
+        if generated, let value = caption, ["AI illustration", "AI 示意图", "AI 示意圖"].contains(value) { caption = nil }
+        let line = [caption, credit == caption ? nil : credit].compactMap { $0 }.joined(separator: " · ")
+        var figure = ForYouArticle.Figure(id: id, url: url, alt: alt, caption: line.isEmpty ? nil : line, crop: crop, cover: cover)
+        figure.privateRow = ownerRow
+        figure.chapter = role == "section"
+        figure.creditURL = creditURL
+        return figure
     }
 
     fileprivate func article(_ card: ForYouWireCard, kind: ForYouKind, context: ForYouReference? = nil) -> ForYouArticle? {
@@ -3449,7 +3814,7 @@ private struct ForYouService: Sendable {
         // Legacy APIs omit this field. Only an explicit status gates actions.
         if let status = card.source_status { result.sourceAvailable = status == "available" }
         if kind == .dailyPost || (kind == .personalized && (result.item.reference.template ?? "U2") == "U2") {
-            guard bindReading(card, to: &result, daily: kind == .dailyPost) else { return nil }
+            guard bindReading(card, to: &result, daily: kind == .dailyPost && result.item.reference.template != "U2") else { return nil }
         }
         // Resource galleries use the verified event/recall's own photos only.
         // Never treat a registration page or an unrelated source as its album.
@@ -3459,7 +3824,8 @@ private struct ForYouService: Sendable {
            let record = index.first(where: { $0.source_id == primary }), safeURL(record.url) == source.url {
             var seen = Set<URL>()
             for asset in card.assets ?? [] where asset.source_id == primary {
-                guard let url = safeURL(asset.url), seen.insert(url).inserted else { continue }
+                guard asset.displayable, asset.belongs(to: card.edition, block: nil),
+                      let url = safeURL(asset.url), seen.insert(url).inserted else { continue }
                 result.resourceImages.append(url)
                 result.imageCaptions[url] = clean(asset.alt, limit: 360)
             }
@@ -3486,6 +3852,12 @@ private struct ForYouService: Sendable {
                     result.originalURL = url
                 }
             }
+        }
+        // A verified media identifier and matching indexed source are required.
+        // A syntactically valid external URL alone cannot establish playability.
+        if kind == .dailyVideo {
+            guard result.sourceAvailable, result.originalURL != nil,
+                  card.original_media?.source_verified != false else { return nil }
         }
         result.mediaSeconds = card.original_media?.duration_seconds?.value ?? card.duration_seconds?.value
         result.readingMinutes = card.reading_minutes?.value.flatMap { (1...600).contains($0) ? $0 : nil }
@@ -3515,7 +3887,11 @@ private struct ForYouService: Sendable {
         } else if let day = card.day, Self.dateOnly(day) {
             result.item.publicationDay = day
         }
-        result.item.hasNarration = result.narrationText != nil
+        if kind == .dailyPost || kind == .personalized {
+            result.readAloudText = card.read_aloud_text
+            if kind == .dailyPost { result.podcastScript = card.podcast_script }
+        }
+        result.item.hasNarration = result.narration(mode: .article, fallbackLocale: language.code) != nil
         if result.sourceAvailable {
             if result.item.image == nil && !card.structuredReading {
                 if result.item.reference.template == "U3", let original = result.originalURL {
@@ -3527,7 +3903,7 @@ private struct ForYouService: Sendable {
             // Resolve only the originating page. Secondary citations are never substituted for article photos.
             if kind == .localActivity || kind == .dailyVideo || result.item.reference.template == "U3" {
                 result.item.previewPage = result.links.first?.url
-            } else if let page = safeURL(card.source_url), result.links.contains(where: { $0.url == page }) {
+            } else if !card.structuredReading, let page = safeURL(card.source_url), result.links.contains(where: { $0.url == page }) {
                 result.item.previewPage = page
             }
         } else {
@@ -3550,21 +3926,32 @@ private struct ForYouService: Sendable {
               !["expired", "withdrawn", "unavailable", "removed", "retracted", "blocked"].contains(card.status ?? ""),
               !["expired", "withdrawn", "unavailable"].contains(card.resource_status ?? "") else { return nil }
         var ref = context ?? reference(card, kind: kind, id: id)
+        guard card.validEdition, ref.itemID == id, ref.kind == kind,
+              ref.edition == nil || ref.edition == card.edition,
+              card.prepared_content_set_id?.isEmpty != false || card.prepared_content_set_id == ref.contentSetID,
+              card.content_category == nil || ref.category == nil || card.content_category == ref.category,
+              ref.template == nil || (card.template ?? card.push_template ?? ref.template) == ref.template
+        else { return nil }
+        ref.edition = card.edition
         if ref.kind == .personalized && ref.template == nil { ref.template = card.template ?? card.push_template }
         if kind == .personalized, card.original_media?.kind == "podcast", card.recall == nil, ref.template != "U7" { ref.template = "U3" }
         let image = safeURL(card.image_url) ?? safeURL(card.thumbnail_url)
         let source = clean(card.source_label) ?? clean(card.publisher)
         if card.structuredReading {
             let daily = kind == .dailyPost
-            let template = card.template ?? card.push_template
-            guard daily || kind == .personalized, template == (daily ? "U1" : "U2"),
-                  (daily ? ["visual_steps", "quick_tip"] : ["experience", "synthesis"]).contains(card.subtype ?? ""),
+            let template = card.push_template ?? card.template
+            guard daily || kind == .personalized, let template,
+                  template == "U2" || (daily && template == "U1"),
+                  card.template == nil || card.template == template,
+                  (template == "U1" ? ["visual_steps", "quick_tip"] : ["experience", "synthesis"]).contains(card.subtype ?? ""),
+                  card.isPublishableReader,
                   daily || (ref.template == "U2" && card.recall == nil &&
                             (card.recommendation_id == nil || card.recommendation_id == ref.recommendationID)),
                   !["urgent_suppressed", "consent_required", "unavailable"].contains(card.resource_status ?? ""),
                   !["urgent_suppressed", "consent_required", "unavailable"].contains(card.research_status ?? ""),
                   card.source_status == nil || card.source_status == "available",
                   let title = clean(card.title, limit: 360) ?? clean(card.headline, limit: 360) else { return nil }
+            if template == "U2" { ref.template = template }
             return ForYouArticle(item: ForYouItem(reference: ref, title: title, summary: nil, image: nil, source: source))
         }
         switch kind {
@@ -3598,13 +3985,29 @@ private struct ForYouService: Sendable {
                   let video = verifiedYouTube(card.source_url, id: videoID) else { return nil }
             let points = clean(card.key_points)
             let synopsis = clean(card.summary)
-            let summary = points ?? synopsis
+            let summary = synopsis ?? points
             var guide = sections(card.sections ?? card.long_form?.sections)
-            if guide.isEmpty, let synopsis, points != nil, synopsis != points {
-                guide = [.init(title: nil, body: synopsis)]
+            if let version = card.guide_source_version {
+                guard !version.isEmpty, card.guide_scope == "description", let id = card.primary_source_id,
+                      card.edition != nil, let points, let synopsis,
+                      let source = card.source_index?.first(where: { $0.source_id == id }),
+                      source.source_version == version, source.url == card.source_url,
+                      let blocks = card.blocks, blocks.count == 2 else { return nil }
+                let index = Dictionary(grouping: card.citations ?? [], by: { $0.key ?? "" })
+                for (block, check) in zip(blocks, [("guide", points), ("summary", synopsis)]) {
+                    guard let key = block.key, block.kind == check.0, clean(block.text) == check.1,
+                          block.source_ids == [id], block.citation_ids?.count == 1,
+                          let ref = block.citation_ids?.first, let rows = index[ref], rows.count == 1,
+                          let citation = rows.first, citation.scope == "description",
+                          citation.block_id == key, citation.source_id == id,
+                          citation.source_version == version, citation.anchor == card.source_url else { return nil }
+                }
+            }
+            if guide.isEmpty, let points, synopsis != nil, synopsis != points {
+                guide = [.init(title: nil, body: points)]
             }
             return ForYouArticle(item: ForYouItem(reference: ref, title: title, summary: summary,
-                image: URL(string: "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg"), source: clean(card.channel)),
+                image: safeURL(card.original_media?.cover_url) ?? image ?? URL(string: "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg"), source: clean(card.channel)),
                 sections: guide, links: [.init(title: clean(card.title, limit: 360) ?? title, url: video, publisher: clean(card.channel))])
         case .localActivity:
             return activity(card, reference: ref, image: image, source: source)
@@ -3694,7 +4097,7 @@ private struct ForYouService: Sendable {
                 // Keep the host distinct from the show name. Both values must
                 // come from the verified episode, never another citation.
                 source = clean(original.host) ?? clean(original.author) ?? publisher
-                let cover = safeURL(original.cover_url) ?? links.first(where: { $0.url == url })?.thumbnail
+                let cover = safeURL(original.cover_url) ?? links.first(where: { $0.url == url })?.thumbnail ?? image
                 links = [.init(title: episode, url: url, publisher: publisher, thumbnail: cover)] + links.filter { $0.url != url }
             } else { links = [] }
         }
@@ -3895,6 +4298,10 @@ private struct PushTimeHint: Decodable, Sendable {
 }
 
 private struct ForYouWireCard: Decodable, Sendable {
+    let read_aloud_text, podcast_script: String?
+    let content_id, content_version: String?
+    var edition: PushEdition? { PushEdition(content_id, content_version) }
+    var validEdition: Bool { (content_id == nil && content_version == nil) || edition != nil }
     let concern: String?
     let format: String?
     struct LongForm: Decodable, Sendable {
@@ -3995,7 +4402,13 @@ private struct ForYouWireCard: Decodable, Sendable {
     struct Citation: Decodable, Sendable {
         let citation_id, citationId, block_id, blockId, source_id, sourceId: String?
         let source_version, sourceVersion, anchor, note, review_status, reviewStatus: String?
+        let scope: String?
         var key: String? { citationId ?? citation_id }
+    }
+    let cover_asset_id, publication_status: String?
+    let preview, publishable: Bool?
+    var isPublishableReader: Bool {
+        preview != true && publishable != false && (publication_status == nil || publication_status == "published")
     }
     let primary_source_id: String?
     let source_index: [ForYouWireSource]?
@@ -4038,12 +4451,34 @@ private struct ForYouWireCard: Decodable, Sendable {
         let status, review_status, reviewStatus: String?
         let display_allowed, displayAllowed, is_mock, isMock: Bool?
         let xywh: [Int]?
+        let block_id, blockId, content_id, content_version: String?
+        let ai_generated, aiGenerated, generated, requires_auth: Bool?
+        let license, source_url, source_title: String?
+        struct Crop: Decodable, Sendable {
+            let x, y, width, height: Int
+            var pixels: [Int] { [x,y,width,height] }
+        }
+        let crop: Crop?
+
+        func belongs(to edition: PushEdition?, block: String?) -> Bool {
+            (block_id == nil || block_id == block) && (blockId == nil || blockId == block) &&
+                (content_id == nil || content_id == edition?.id) &&
+                (content_version == nil || content_version == edition?.version)
+        }
+
+        var displayable: Bool {
+            is_mock != true && isMock != true &&
+            displayAllowed != false && display_allowed != false &&
+            (reviewStatus == nil || reviewStatus == "approved") &&
+            (review_status == nil || review_status == "approved") &&
+            (status == nil || status == "available")
+        }
         var key: String? { assetId ?? asset_id }
     }
     let assets: [Asset]?
     let source_status: String?
     let status: String?
-    let guide_scope: String?
+    let guide_scope, guide_source_version: String?
     let withdrawn: Bool?
     let retracted: Bool?
     let is_mock: Bool?
@@ -4185,7 +4620,7 @@ private struct LabResourceContent: View {
 
     private func artwork(radius: CGFloat) -> some View {
         Button { if let poster { showPoster(poster) } } label: {
-            PushArtwork(primary: article.item.image, page: article.item.previewPage, purpose: article.item.artworkPurpose,
+            PushArtwork(primary: article.item.image, page: article.item.previewPage, purpose: article.item.artworkPurpose, edition: article.item.reference.edition, sessionCover: article.item.sessionCover,
                         onImage: { poster = $0 })
                 .saturation(article.item.hasEnded() ? 0 : 1)
                 .clipShape(RoundedRectangle(cornerRadius: radius)).contentShape(Rectangle())
@@ -4301,7 +4736,7 @@ private struct LabResourceContent: View {
                     Text(risk).font(NuriTheme.font(16)).lineSpacing(NuriMetrics.bodyLineSpacing).textSelection(.enabled)
                 }
                 HStack(spacing: 16) {
-                    artwork(radius: 12).frame(width: 100, height: 106)
+                    artwork(radius: 12).frame(width: 106, height: 106)
                     VStack(alignment: .leading, spacing: 6) {
                         Text(recall.manufacturer).font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
                         Text(recall.product).font(NuriTheme.font(18, bold: true))
@@ -4790,8 +5225,8 @@ private struct ForYouNarrationLead {
     let part: AlphaNarrationPart
     let obtained: Date
 
-    func matches(_ target: ForYouItem, text: String, locale: String, voice: AlphaVoice) -> Bool {
-        id == target.id && self.voice == voice && self.locale == locale &&
+    func matches(_ key: String, text: String, locale: String, voice: AlphaVoice) -> Bool {
+        id == key && self.voice == voice && self.locale == locale &&
             (0..<300).contains(Date().timeIntervalSince(obtained)) && digest == SHA256.hash(data: Data(text.utf8))
     }
 }
@@ -4799,6 +5234,7 @@ private struct ForYouNarrationLead {
 
 private struct ForYouNarrationPlayer: View {
     let initial: ForYouArticle
+    let initialMode: AlphaAPI.NarrationMode
     let today: [ForYouItem]
     let userID: String
     let service: ForYouService
@@ -4855,9 +5291,17 @@ private struct ForYouNarrationPlayer: View {
         return entries.first { $0.id == selected } ?? entries.first ?? initial.item
     }
 
+    private func narrationMode(_ track: ForYouItem) -> AlphaAPI.NarrationMode {
+        track.reference.sameEdition(as: initial.item.reference) ? initialMode : .article
+    }
+
+    private func audioKey(_ track: ForYouItem) -> String {
+        track.reference.playbackKey + ":" + narrationMode(track).rawValue
+    }
+
     private var requestID: String {
         if closed || awaitingPlay || entries.isEmpty { return "idle" }
-        return item.id + ":" + preferredVoice.rawValue + ":" + String(retry)
+        return audioKey(item) + ":" + preferredVoice.rawValue + ":" + String(retry)
     }
 
     private var following: ForYouItem? {
@@ -4893,7 +5337,8 @@ private struct ForYouNarrationPlayer: View {
             ScrollView {
                 VStack(spacing: 24) {
                     artwork(item, radius: 0)
-                        .frame(height: min(geometry.size.width * 1.15, 460))
+                        .frame(width: geometry.size.width * 478 / 402, height: geometry.size.width * 565 / 402)
+                        .frame(width: geometry.size.width).clipped()
                         .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.65),
                                                     .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
                     VStack(spacing: 24) {
@@ -4981,7 +5426,7 @@ private struct ForYouNarrationPlayer: View {
 #endif
         .onChange(of: playback.failed) { failed in showFailure = failed }
         .onChange(of: playback.duration) { duration in
-            if duration > 0 && !playback.partial { durations[item.id] = duration }
+            if duration > 0 && !playback.partial { durations[audioKey(item)] = duration }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
             guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -5024,12 +5469,12 @@ private struct ForYouNarrationPlayer: View {
 #if !NURI_PUBLIC
         guard let albumID else { return }
         let tracks = ShelfStore.tracks(userID: userID, albumID: albumID, oldestFirst: currentOldest ?? albumOldestFirst)
-            .map { $0.shelfKey == initial.item.shelfKey ? initial.item : $0 }
+            .map { $0.reference.sameEdition(as: initial.item.reference) ? initial.item : $0 }
         let selected = selectionID ?? initial.item.id
         let ids = tracks.map(\.id)
-        if albumTracks.map(\.id) != ids {
+        if albumTracks.map({ audioKey($0) }) != tracks.map({ audioKey($0) }) {
             albumTracks = tracks
-            let retained = Set(ids)
+            let retained = Set(tracks.map { audioKey($0) })
             opened = opened.filter { retained.contains($0.key) }
         }
         switch ForYouRepeatMode.afterEdit(current: selected, trackIDs: ids) {
@@ -5048,7 +5493,7 @@ private struct ForYouNarrationPlayer: View {
     }
 
     private func artwork(_ track: ForYouItem, radius: CGFloat) -> some View {
-        PushArtwork(primary: track.image, page: track.previewPage, purpose: track.artworkPurpose)
+        PushArtwork(primary: track.image, page: track.previewPage, purpose: track.artworkPurpose, edition: track.reference.edition, sessionCover: track.sessionCover)
             .clipShape(RoundedRectangle(cornerRadius: radius))
     }
 
@@ -5175,7 +5620,7 @@ private struct ForYouNarrationPlayer: View {
             // Reserve its width without guessing a time or preparing extra audio.
             ZStack(alignment: .trailing) {
                 Text("00:00").hidden().accessibilityHidden(true)
-                Text(durations[entry.id].map(clockLabel) ?? "–:––")
+                Text(durations[audioKey(entry)].map(clockLabel) ?? "–:––")
             }.font(NuriTheme.font(12)).monospacedDigit().fixedSize()
         }
         .padding(12).frame(minHeight: 76)
@@ -5206,7 +5651,7 @@ private struct ForYouNarrationPlayer: View {
     }
 
     private func advance(from target: ForYouItem) {
-        guard !closed, target.id == item.id else { return }
+        guard !closed, audioKey(target) == audioKey(item) else { return }
         syncShelf()
         guard !closed, !awaitingPlay else { return }
         let queue = entries
@@ -5217,39 +5662,48 @@ private struct ForYouNarrationPlayer: View {
     }
 
     private func articleForPlayback(_ target: ForYouItem) async throws -> ForYouArticle? {
-        if target.id == initial.item.id { return initial }
+        if target.reference.sameEdition(as: initial.item.reference) {
+#if !NURI_PUBLIC
+            // Before reusing even a single preloaded part, recheck this
+            // owner's access. Recheck after a failed rendering attempt too.
+            if initial.readAloudText != nil, lead?.id == audioKey(target) || retry > 0 {
+                return try await service.detail(target.reference)
+            }
+#endif
+            return initial
+        }
         return try await service.detail(target.reference)
     }
 
 #if !NURI_PUBLIC
     private var prefetchID: String {
         guard service.aiAllowed, !closed, phase == .active, playback.playing, playback.neural == true,
-              !playback.partial, let next = following, opened[next.id] != nil else { return "idle" }
-        return requestID + ">" + next.id
+              !playback.partial, let next = following, opened[audioKey(next)] != nil else { return "idle" }
+        return requestID + ">" + audioKey(next)
     }
 
     @MainActor private func prefetchNext() async {
         guard !Task.isCancelled else { return }
         let identity = prefetchID
         guard identity != "idle", let next = following else {
-            if lead?.id != item.id { lead = nil }
+            if lead?.id != audioKey(item) { lead = nil }
             return
         }
-        if lead?.id == next.id && lead?.voice == preferredVoice { return }
+        if lead?.id == audioKey(next) && lead?.voice == preferredVoice { return }
         lead = nil
         let voice = preferredVoice
         do {
             // Rapid track changes should not trigger speculative synthesis.
             try await Task.sleep(nanoseconds: 650_000_000)
-            guard identity == prefetchID, let cached = opened[next.id],
+            guard identity == prefetchID, let cached = opened[audioKey(next)],
                   (0..<300).contains(Date().timeIntervalSince(cached.date)),
-                  let text = cached.article.narrationText else { return }
+                  let script = cached.article.narration(mode: narrationMode(next), fallbackLocale: language.code) else { return }
             try Task.checkCancellation()
-            let locale = cached.article.item.contentLanguage ?? language.code
-            let part = try await AlphaAPI().downloadNarrationPart(text: text, locale: locale, voice: voice, part: 0, token: service.token)
+            let (text, locale, edition) = script
+            let part = try await AlphaAPI().downloadNarrationPart(text: text, locale: locale, voice: voice, part: 0, token: service.token, edition: edition)
             try Task.checkCancellation()
             guard identity == prefetchID else { return }
-            lead = ForYouNarrationLead(id: next.id, voice: voice, locale: locale,
+            lead = ForYouNarrationLead(id: audioKey(next), voice: voice, locale: locale,
                                        digest: SHA256.hash(data: Data(text.utf8)), part: part, obtained: .now)
         } catch AlphaAPIError.unauthorized {
             if !Task.isCancelled && !closed && identity == prefetchID { unauthorized() }
@@ -5266,34 +5720,42 @@ private struct ForYouNarrationPlayer: View {
         let preparation = playback.beginPreparing()
         let title = target.title.replacingOccurrences(of: "\n", with: "")
         @MainActor func valid() -> Bool {
-            !Task.isCancelled && !closed && !awaitingPlay && target.id == item.id &&
+            !Task.isCancelled && !closed && !awaitingPlay && target.reference.sameEdition(as: item.reference) &&
                 playback.isPreparing(preparation) && preferredVoice == selectedVoice
         }
         do {
-            guard let article = try await articleForPlayback(target), let text = article.narrationText else {
+            guard let article = try await articleForPlayback(target),
+                  let script = article.narration(mode: narrationMode(target), fallbackLocale: language.code) else {
                 if valid() { playback.fail() }
                 return
             }
             guard valid() else { return }
-            let locale = article.item.contentLanguage ?? language.code
+            let (text, locale, edition) = script
             var generated: URL?
 #if !NURI_PUBLIC
             if service.aiAllowed {
                 // Bounded in-memory records from this presentation, never a saved
                 // reading log. Revalidate on actual selection before using audio.
-                opened[target.id] = (article, .now)
+                if article.item.reference.sameEdition(as: target.reference) {
+                    opened[audioKey(target)] = (article, .now)
+                }
                 if opened.count > 8, let oldest = opened.min(by: { $0.value.date < $1.value.date })?.key {
                     opened.removeValue(forKey: oldest)
                 }
-                let cached = lead?.matches(target, text: text, locale: locale, voice: selectedVoice) == true ? lead?.part : nil
+                let cached = lead?.matches(audioKey(target), text: text, locale: locale, voice: selectedVoice) == true ? lead?.part : nil
                 lead = nil
                 do {
-                    generated = try await service.narrationFile(text, locale: locale, voice: selectedVoice, cached: cached) { part in
+                    generated = try await service.narrationFile(text, locale: locale, voice: selectedVoice, edition: edition, cached: cached) { part in
                         guard valid() else { return }
                         playback.preview(part, title: title, allowBackground: allowBackground)
                     }
                 } catch AlphaAPIError.unauthorized {
                     if valid() { unauthorized() }
+                    return
+                } catch let error as AlphaAPIError where edition != nil && !error.isTransient {
+                    // A rejected or stale version must not fall through to
+                    // synthesizing an unverified local replacement.
+                    if valid() { playback.fail() }
                     return
                 } catch {
                     // Keep the existing on-device renderer for generation failures and timeouts.
@@ -5968,10 +6430,15 @@ private struct ReadingFigureView: View {
                 } else { ProgressView().tint(NuriTheme.accent) }
             }.frame(width: size.size.width, height: size.size.height).clipped()
         }
-        .task(id: figure.id) {
+        .task(id: [figure.id, figure.edition?.cacheKey ?? "", figure.url.absoluteString, String(describing: figure.crop)]) {
             image = nil
             failed = false
-            let loaded = await PushMediaLoader.shared.image(primary: figure.url, page: nil, purpose: figure.crop == nil ? .cover : .sprite)
+            if figure.privateRow != nil {
+                image = figure.sessionImage.flatMap { UIImage(data: $0) }
+                failed = image == nil
+                return
+            }
+            let loaded = await PushMediaLoader.shared.image(primary: figure.url, page: nil, purpose: figure.crop == nil ? .cover : .sprite, edition: figure.edition)
             guard !Task.isCancelled else { return }
             if let rect = figure.crop {
                 if let loaded, let cg = loaded.cgImage {
@@ -6167,6 +6634,7 @@ actor PushMediaLoader {
         let primary: URL?
         let page: URL?
         let purpose: PushMediaPurpose
+        let edition: PushEdition?
     }
     private final class Cached: NSObject {
         let image: UIImage
@@ -6182,17 +6650,19 @@ actor PushMediaLoader {
         images.totalCostLimit = 24 * 1024 * 1024
     }
 
-    func image(primary: URL?, page: URL?, purpose: PushMediaPurpose) async -> UIImage? {
+    func image(primary: URL?, page: URL?, purpose: PushMediaPurpose, edition: PushEdition? = nil, retryRequired: Bool = false) async -> UIImage? {
         guard !Task.isCancelled else { return nil }
         let asset = PushMediaPolicy.checked(primary)
         let source = PushMediaPolicy.publicPage(page, purpose: purpose)
         guard asset != nil || source != nil else { return nil }
-        let request = Request(primary: asset, page: source, purpose: purpose)
-        let key = [purpose.rawValue, asset?.absoluteString ?? "", source?.absoluteString ?? ""]
+        let request = Request(primary: asset, page: source, purpose: purpose, edition: edition)
+        let key = [purpose.rawValue, edition?.cacheKey ?? "", asset?.absoluteString ?? "", source?.absoluteString ?? ""]
             .joined(separator: "\n") as NSString
         let now = ProcessInfo.processInfo.systemUptime
         if let hit = images.object(forKey: key), hit.until > now { return hit.image }
-        if let until = failures[request], until > now { return nil }
+        // A new required-image detail attempt may retry a transient failure.
+        // Still coalesce in-flight requests and reuse hits. All previews keep their backoff.
+        if !retryRequired, let until = failures[request], until > now { return nil }
         if let task = pending[request] { return await task.value }
         let task = Task.detached(priority: .utility) { await Self.resolve(request) }
         pending[request] = task
@@ -6620,6 +7090,8 @@ struct PushArtwork: View {
     let primary: URL?
     let page: URL?
     let purpose: PushMediaPurpose
+    var edition: PushEdition?
+    var sessionCover: Data?
     var fit = false
     var onImage: ((UIImage?) -> Void)?
     var podcastName: String? = nil
@@ -6630,11 +7102,11 @@ struct PushArtwork: View {
     @Environment(\.scenePhase) private var phase
     @State private var retry = 0
 
-    private var identity: [String] { [primary?.absoluteString ?? "", page?.absoluteString ?? "", purpose.rawValue] }
+    private var identity: [String] { [primary?.absoluteString ?? "", page?.absoluteString ?? "", purpose.rawValue, edition?.cacheKey ?? ""] }
 
     var body: some View {
         let id = identity
-        let current = displayed == id ? content : nil
+        let current = sessionCover.flatMap { UIImage(data: $0) } ?? (displayed == id ? content : nil)
         return GeometryReader { geometry in
             ZStack {
                 if let current {
@@ -6671,14 +7143,14 @@ struct PushArtwork: View {
             displayed = nil
             content = nil
             onImage?(nil)
-            guard primary != nil || page != nil else { return }
-            var loaded = await PushMediaLoader.shared.image(primary: primary, page: page, purpose: purpose)
+            guard sessionCover == nil, primary != nil || page != nil else { return }
+            var loaded = await PushMediaLoader.shared.image(primary: primary, page: page, purpose: purpose, edition: edition)
             if loaded == nil {
                 // A cold connection or a queue of thumbnails can exhaust the first
                 // deadline. Retry once after the shared negative cache expires.
                 do { try await Task.sleep(nanoseconds: 8_250_000_000) } catch { return }
                 guard !Task.isCancelled, phase == .active, identity == id else { return }
-                loaded = await PushMediaLoader.shared.image(primary: primary, page: page, purpose: purpose)
+                loaded = await PushMediaLoader.shared.image(primary: primary, page: page, purpose: purpose, edition: edition)
             }
             guard !Task.isCancelled, identity == id else { return }
             displayed = id
@@ -6700,7 +7172,7 @@ private extension ForYouItem {
         reference.kind != .localActivity && reference.template != "U7" &&
             reference.template != "U6" && (hasNarration != false || canListen)
     }
-    var hasArt: Bool { image != nil || previewPage != nil }
+    var hasArt: Bool { sessionCover != nil || image != nil || previewPage != nil }
     var shelfTemplate: String {
         if let template = reference.template { return template }
         switch reference.kind {
@@ -6724,6 +7196,7 @@ private extension ForYouItem {
             summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
     }
     func supplementing(from other: ForYouItem) -> ForYouItem {
+        guard reference.sameEdition(as: other.reference) else { return self }
         var result = self
         result.image = image ?? other.image
         result.previewPage = previewPage ?? other.previewPage
@@ -7878,7 +8351,7 @@ private struct ShelfDetail: View {
     @State private var editor: ShelfAlbum?
     private var items: [ForYouItem] { shelf.state.items(in: id, oldestFirst: ascending) }
     private var tracks: [ForYouItem] { items.filter(\.shelfAudio) }
-    private var active: ForYouItem? { tracks.first { $0.shelfKey == playingKey } }
+    private var active: ForYouItem? { tracks.first { $0.reference.playbackKey == playingKey } }
     private var selection: [ForYouItem] { items.filter { selected.contains($0.shelfKey) } }
     var body: some View {
         VStack(spacing: 0) {
@@ -7942,7 +8415,7 @@ private struct ShelfDetail: View {
                 selected.formIntersection(keys)
                 if keys.isEmpty { finish() }
             }
-            .onChange(of: tracks.map(\.shelfKey)) { keys in
+            .onChange(of: tracks.map(\.reference.playbackKey)) { keys in
                 if let playingKey, !keys.contains(playingKey) { stop(reset: true) }
             }
             .onChange(of: voice) { _ in stop(reset: false) }
@@ -7987,7 +8460,7 @@ private struct ShelfDetail: View {
     }
 
     private func row(_ post: ForYouItem) -> some View {
-        let active = playingKey == post.shelfKey && post.shelfAudio
+        let active = playingKey == post.reference.playbackKey && post.shelfAudio
         let checked = selected.contains(post.shelfKey)
         return HStack(spacing: 8) {
             if organizing {
@@ -8030,7 +8503,7 @@ private struct ShelfDetail: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text(post.title.replacingOccurrences(of: "\n", with: ""))
                     .font(NuriTheme.font(organizing ? 16 : 14, bold: !organizing)).lineLimit(2)
-                    .foregroundColor(!organizing && playingKey == post.shelfKey ? NuriTheme.accent : NuriTheme.ink)
+                    .foregroundColor(!organizing && playingKey == post.reference.playbackKey ? NuriTheme.accent : NuriTheme.ink)
                 Text(organizing ? shelf.caption(post) : shelf.subtitle(post))
                     .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary)
             }.frame(maxWidth: .infinity, alignment: .leading)
@@ -8048,14 +8521,14 @@ private struct ShelfDetail: View {
     private func skip(_ step: Int) {
         let queue = tracks
         guard !queue.isEmpty else { return }
-        let index = queue.firstIndex { $0.shelfKey == playingKey } ?? 0
+        let index = queue.firstIndex { $0.reference.playbackKey == playingKey } ?? 0
         let next = queue[(index + step + queue.count) % queue.count]
-        if next.shelfKey == playingKey && playback.duration > 0 { playback.restart() }
+        if next.reference.playbackKey == playingKey && playback.duration > 0 { playback.restart() }
         else { start(next, automatic: false) }
     }
 
     private func play(_ item: ForYouItem) {
-        if playingKey == item.shelfKey {
+        if playingKey == item.reference.playbackKey {
             if playback.duration > 0 { playback.toggle(); return }
             if playback.loading { return }
         }
@@ -8066,11 +8539,11 @@ private struct ShelfDetail: View {
         // Resolve against the current membership and sort order, including edits
         // made while the just-finished track was playing.
         let queue = shelf.state.tracks(in: id, oldestFirst: ascending)
-        guard let index = queue.firstIndex(where: { $0.shelfKey == item.shelfKey }) else {
+        guard let index = queue.firstIndex(where: { $0.reference.playbackKey == item.reference.playbackKey }) else {
             stop(reset: true)
             return
         }
-        guard playingKey == item.shelfKey,
+        guard playingKey == item.reference.playbackKey,
               let next = repeatMode.nextIndex(after: index, count: queue.count) else { return }
         if next == index { playback.restart() }
         else { start(queue[next], automatic: true) }
@@ -8080,31 +8553,32 @@ private struct ShelfDetail: View {
         guard item.shelfAudio else { return }
         loadTask?.cancel()
         let preferred = voice
-        if playingKey != item.shelfKey { resumeAt = 0 }
-        playingKey = item.shelfKey
+        if playingKey != item.reference.playbackKey { resumeAt = 0 }
+        playingKey = item.reference.playbackKey
         let preparation = playback.beginPreparing()
         let title = item.title.replacingOccurrences(of: "\n", with: "")
         loadTask = Task { @MainActor in
             @MainActor func valid() -> Bool {
-                !Task.isCancelled && playback.isPreparing(preparation) && playingKey == item.shelfKey &&
-                    voice == preferred && tracks.contains { $0.shelfKey == item.shelfKey }
+                !Task.isCancelled && playback.isPreparing(preparation) && playingKey == item.reference.playbackKey &&
+                    voice == preferred && tracks.contains { $0.reference.playbackKey == item.reference.playbackKey }
             }
             do {
                 guard let article = try await shelf.service.detail(item.reference),
-                      let text = article.narrationText else {
+                      let script = article.narration(mode: .article, fallbackLocale: shelf.language.code) else {
                     if valid() { playback.fail() }
                     return
                 }
                 guard valid() else { return }
-                let locale = article.item.contentLanguage ?? shelf.language.code
+                let (text, locale, edition) = script
                 var generated: URL?
                 if shelf.service.aiAllowed {
                     do {
-                        generated = try await shelf.service.narrationFile(text, locale: locale, voice: preferred, cached: nil) { part in
+                        generated = try await shelf.service.narrationFile(text, locale: locale, voice: preferred, edition: edition, cached: nil) { part in
                             guard valid(), resumeAt == 0 else { return }
                             playback.preview(part, title: title, allowBackground: automatic)
                         }
                     } catch AlphaAPIError.unauthorized { throw AlphaAPIError.unauthorized }
+                    catch let error as AlphaAPIError where edition != nil && !error.isTransient { throw error }
                     catch { /* The existing on-device renderer can read this article. */ }
                 }
                 guard valid() else {

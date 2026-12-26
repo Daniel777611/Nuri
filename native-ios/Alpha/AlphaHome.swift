@@ -574,6 +574,7 @@ private struct AlphaWorkspace: View {
     @State private var showSettings = false
     @State private var signOutError: String?
     @State private var homePush: AlphaHomePushDestination?
+    @State private var withdrawnVideoKeys: Set<String> = []
     @State private var post: AlphaHomeRecommendation?
     @State private var video: AlphaHomeRecommendation?
     @State private var homeDays = AlphaHomeDays()
@@ -680,7 +681,22 @@ private struct AlphaWorkspace: View {
         .onChange(of: tab) { destination in
             if destination != .updates { homePush = nil }
         }
+        .onChange(of: withdrawnVideoKeys) { keys in
+            if let card = video, keys.contains(card.videoKey) { video = nil }
+        }
+        .onChange(of: languageCode) { _ in
+            withdrawnVideoKeys.removeAll()
+            post = nil
+            video = nil
+            postStatus = .loading
+            homePush = nil
+            refreshID += 1
+        }
         .onChange(of: token) { _ in
+            withdrawnVideoKeys.removeAll()
+            post = nil
+            video = nil
+            postStatus = .loading
             homePush = nil
             refreshID += 1
             mainChat.clearDraft()
@@ -719,7 +735,8 @@ private struct AlphaWorkspace: View {
                 .navigationBarHidden(true)
         case .updates:
             AlphaForYou(userID: user.id, token: token, localeCode: languageCode,
-                        aiAllowed: aiAllowed, onUnauthorized: expireSession, homePush: $homePush)
+                        aiAllowed: aiAllowed, onUnauthorized: expireSession, homePush: $homePush,
+                        withdrawnVideoKeys: $withdrawnVideoKeys)
 #if NURI_PUBLIC
                 .overlay(alignment: .topTrailing) { profileButton.padding(.trailing, 18) }
 #endif
@@ -755,6 +772,7 @@ private struct AlphaWorkspace: View {
             async let conversation: Void = loadConversationPreview()
             if aiAllowed {
                 let days = AlphaHomeDays()
+                if homeDays.today != days.today { withdrawnVideoKeys.removeAll() }
                 homeDays = days
                 let feed = AlphaHomeFeed(userID: user.id, token: token, locale: languageCode, days: days)
                 async let dailyPost: Void = loadDaily(feed, isVideo: false)
@@ -1126,6 +1144,9 @@ private struct AlphaWorkspace: View {
         if let day = existing?.day, day != feed.days.today && day != feed.days.yesterday {
             if isVideo { video = nil } else { post = nil }
         }
+        // Preserve only the current account's visible, same-day edition during
+        // transport failures or generation. A withdrawal always takes priority.
+        let prior = isVideo ? video : post
         if !isVideo && post == nil { postStatus = .loading }
         var fallback: AlphaHomeRecommendation?
         // A generation claim can stay pending for 120 seconds. Allow one
@@ -1139,9 +1160,22 @@ private struct AlphaWorkspace: View {
                     response = try await feed.today(video: isVideo)
                 } catch AlphaAPIError.unauthorized { throw AlphaAPIError.unauthorized }
                 catch is CancellationError { return }
-                catch { response = .init(state: "unavailable", card: nil, retry: 5) }
+                catch let failure as AlphaAPIError where failure.isTransient {
+                    guard current(), !feed.canKeep(prior) else { return }
+                    response = .init(state: "unavailable", card: nil, retry: 5)
+                }
                 guard current() else { return }
                 let state = DailyStatus(rawValue: response.state) ?? .unavailable
+                // A failed or withdrawn video is not a request for a different one.
+                if isVideo && (state == .unavailable || (state == .ready && response.card == nil)) {
+                    video = nil
+                    return
+                }
+                if state == .pending, response.card == nil, feed.canKeep(prior) {
+                    guard attempt < lastPoll else { return }
+                    try await Task.sleep(nanoseconds: UInt64(response.retry) * 1_000_000_000)
+                    continue
+                }
                 // Resolve yesterday only once, not for every generation poll.
                 if attempt == 0, response.card == nil, state != .disabled {
                     do {
@@ -1155,6 +1189,10 @@ private struct AlphaWorkspace: View {
                 }
                 guard current() else { return }
                 let selected = state == .disabled ? nil : (response.card ?? fallback)
+                if isVideo, let selected, withdrawnVideoKeys.contains(selected.videoKey) {
+                    video = nil
+                    return
+                }
                 if let selected { feed.remember(selected) }
                 if isVideo {
                     video = selected
