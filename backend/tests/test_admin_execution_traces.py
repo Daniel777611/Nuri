@@ -174,3 +174,14 @@ def test_long_trace_and_inflight_checkpoint(capture):
     assert detail["status"] == "partial"
     assert detail["events"][-1]["status"] == "timeout"
     assert any(e["stage"] == "日志长度限制" for e in detail["events"])
+
+
+def test_admin_trace_real_app_denial_is_private(monkeypatch):
+    from backend import main
+    monkeypatch.setattr(main, "ADMIN_KEY", "synthetic-admin-only")
+    client = TestClient(main.app)
+    for suffix in ("?kind=chat", "/00000000-0000-4000-8000-000000000000?kind=push"):
+        res = client.get("/admin/execution-traces" + suffix)
+        assert res.status_code == 403
+        assert res.headers["cache-control"] == "private, no-store"
+        assert "x-admin-key" in res.headers["vary"].lower()

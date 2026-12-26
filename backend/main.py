@@ -436,6 +436,9 @@ async def _protect_personalized_feed_cache(request: Request, call_next):
         re.search(r"/feed/[^/]+/(?:detail|research)$", path)
     )
     is_private_chat = path.startswith(("/api/chat/", "/api/family-plans"))
+    if path == "/admin/execution-traces" or path.startswith("/admin/execution-traces/"):
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["Vary"] = "x-admin-key, X-Nuri-Dashboard-Source"
     # Apply on errors too: a gateway or browser must not reuse a signed-out
     # response after a login, nor a previous family's successful response.
     is_private_family = any(path == root or path.startswith(root + "/") for root in (
