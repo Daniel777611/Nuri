@@ -7,9 +7,11 @@ import { extname, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium, expect } from '@playwright/test';
+import { checkReader } from './admin-reader-checks.mjs';
 
 const dist = process.env.NURI_ADMIN_TEST_DIST || fileURLToPath(new URL('../dist/', import.meta.url));
 const key = 'synthetic-admin-key';
+const recordPath = '/admin/execution-traces/record';
 const day = '2026-12-01';
 const previousDay = '2026-11-30';
 const timestamp = (date) => `${date}T16:00:00Z`;
@@ -31,6 +33,7 @@ function conversationFixture(params) {
   const items = [...current, ...Array.from({ length: 268 }, (_, index) => ({
     ...earliest,
     id: 'old-' + index,
+    role: index === 0 ? 'ai' : 'user',
     text: 'Fixture old message ' + index,
     created_at: new Date(Date.parse(timestamp(day)) - (index + 1) * 60_000).toISOString(),
   })), earliest];
@@ -114,6 +117,23 @@ function historyFixture(params, source) {
   };
 }
 
+function recordLogs(params, trace) {
+  const id = params.get('record_id');
+  const session = { reply: 'review-session', 'parent-photo': 'review-session', 'old-0': 'legacy-session', earliest: 'legacy-session' }[id];
+  const kind = session ? 'chat' : 'push';
+  if (!session && !['story', 'early', 'failed'].includes(id)) return null;
+  assert.deepEqual(Object.fromEntries(params), {
+    kind, user_id: 'fixture-1', record_id: id, ...(session && { session_id: session }),
+  });
+  const history_events = [{ label: kind === 'push' ? '通知留存' : '消息留存',
+    detail: '历史时间未记录', at: null, private_text: 'not-for-display' }];
+  if (id !== 'reply' && id !== 'story') return { items: [], history_events, truncated: false };
+  const items = [trace];
+  if (id === 'reply') items.push({ ...trace, id: '3d077359-e8b6-47ad-8279-854aca51b050', operation: '重新生成回复',
+    status: 'ok', event_count: 1, events: [{ ...trace.events[0], stage: '备用模型完成' }] });
+  return { items, history_events, truncated: items.length > 1 };
+}
+
 const mockResponses = {
   '/admin/accounts': { accounts: [person(1)] },
   '/admin/session': {}, '/admin/style-rules': { rules: [] }, '/admin/fix-reviewers': { reviewers: [] },
@@ -144,12 +164,14 @@ async function serveFixture() {
           const row = { id, kind, actor: 'u-123456789abc', started_at: timestamp(day), event_count: 2,
             operation: push ? '派发单条通知' : '对话回答 · SSE', status: 'partial', elapsed_ms: 125,
             summary: source === 'testing' ? '测试用例' : '已用备用方案' };
-          result = pathname.endsWith('/' + id) ? { ...row, events: [
+          const trace = { ...row, events: [
             { seq: 1, at: timestamp(day), stage: push ? '通知派发' : '读取家庭档案', status: 'ok',
               reason: '', elapsed_ms: 45, details: { count: 2, token: 'not-for-display' } },
             { seq: 2, at: timestamp(day), stage: push ? '服务商请求' : '检索公开来源', status: 'timeout',
               reason: '连接超时', elapsed_ms: 80, details: { error: 'TimeoutError' } },
-          ] } : { items: [row], next_cursor: null };
+          ] };
+          result = pathname === recordPath ? recordLogs(searchParams, trace)
+            : pathname.endsWith('/' + id) ? trace : { items: [row], next_cursor: null };
         }
         if (pathname === '/admin/usage/overview') {
           result = overview(searchParams);
@@ -265,6 +287,14 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await expect(registration).toContainText('fixture-22@example.invalid');
     await shot(registrations, 'registrations');
     const history = page.getByTestId('push-history');
+    const pushLog = history.getByRole('button', { name: '查看推送日志', exact: true });
+    const recordCalls = () => fixture.calls.filter(call => call.pathname === recordPath);
+    const checkRecord = (id, source) => {
+      const last = recordCalls().at(-1);
+      assert.equal(last.params.record_id, id);
+      assert.equal(last.key, key);
+      assert.equal(last.source, source);
+    };
     await registration.getByRole('button', { name: '查看注册用户推送 Fixture 22' }).click();
     await expect(history).toContainText('该时段暂无推送记录');
     await page.getByTestId('user-detail-dashboard').getByRole('button', { name: '关闭' }).click();
@@ -343,16 +373,31 @@ for (const [name, viewport] of Object.entries(viewports)) {
     assert.ok(cardBox && cardBox.x >= 0 && cardBox.x + cardBox.width <= viewport.width + 1);
     await expect(linkedCard).toBeInViewport();
     await shot(detail, 'push-history');
+    assert.equal(recordCalls().length, 0, 'record logs are loaded only on demand');
+    await expect(history.getByRole('button', { name: '查看原文', exact: true })).toHaveCount(1);
+    await checkReader(page, history, 'user', shot);
+    await pushLog.click();
+    await expect(history.getByTestId('trace-terminal')).toContainText('通知派发');
+    await expect(history).toContainText('通知留存');
+    await expect(history).not.toContainText('not-for-display');
+    checkRecord('story', 'user');
     assert.ok(fixture.calls.some(({ pathname, params, key: auth, source }) => pathname.endsWith('/push-history')
       && params.user_id === 'fixture-1' && params.day === day && params.tz === 'America/Los_Angeles'
       && params.sent_only === 'true' && auth === key && source === 'user'));
     await dateSelect.selectOption(previousDay);
     await expect(history).toContainText('Earlier care');
     await expect(history).not.toContainText('Linked article');
+    await expect(history.getByTestId('trace-terminal')).toHaveCount(0);
+    await pushLog.click();
+    await expect(history).toContainText('仅有留存记录');
+    await expect(history).toContainText('历史时间未记录');
+    checkRecord('early', 'user');
     await history.getByRole('button', { name: '全部状态' }).click();
     await expect(history).toContainText('共 2 条，已发送 1 条');
+    await expect(history).not.toContainText('历史时间未记录');
     await history.getByRole('button', { name: '下一页' }).click();
     await expect(history).toContainText('发送失败');
+    await expect(pushLog).toHaveCount(1);
     await dateSelect.selectOption('');
     await expect(history).toContainText('Daily notification');
     await detail.getByRole('button', { name: '关闭' }).click();
@@ -366,8 +411,19 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await history.getByRole('button', { name: '重试' }).click();
     await expect(history).toContainText('已发送 2 条');
     await expect(dateSelect).toHaveValue('');
+    const delayedLog = Promise.withResolvers();
+    await page.route('**' + recordPath + '?*', route => delayedLog.resolve(route), { times: 1 });
+    await pushLog.click();
+    const delayedRequest = await delayedLog.promise;
+    assert.equal(new URL(delayedRequest.request().url()).searchParams.get('record_id'), 'story');
     await history.getByRole('button', { name: '下一页' }).click();
     await expect(history).toContainText('Earlier care');
+    await pushLog.click();
+    await expect(history).toContainText('历史时间未记录');
+    await delayedRequest.fulfill({ json: { items: [], truncated: false,
+      history_events: [{ label: '过期记录', detail: '迟到的上一页', at: timestamp(day) }] } });
+    await expect(history).not.toContainText('迟到的上一页');
+    await expect(history).toContainText('历史时间未记录');
     await detail.getByRole('button', { name: '关闭' }).click();
     await expect(dashboard.getByTestId('usage-review-user')).toHaveCount(1);
     assert.ok(!fixture.calls.some(({ pathname }) => pathname.startsWith('/admin/usage/conversations')));
@@ -408,8 +464,12 @@ for (const [name, viewport] of Object.entries(viewports)) {
     assert.match(dailyText, /家长 · 2026-11-30 08:00:00\nFixture earlier question\n中文 & <测试> 🌱/);
     assert.doesNotMatch(dailyText, /Fixture reply|Fixture old message|Fixture question/);
     await download(word, 'docx', previousDay);
+    await review.getByRole('button', { name: '查看对话日志', exact: true }).click();
+    await expect(review).toContainText('未留存当时的 AI 执行步骤');
+    checkRecord('earliest', 'user');
     await review.getByRole('button', { name: '查看全部对话' }).click();
     await expect(review.getByText('Fixture reply')).toBeVisible();
+    await expect(review).not.toContainText('历史时间未记录');
     await expect(exports).toContainText('导出全部对话');
     const start = fixture.calls.length;
     const allText = await download(txt, 'txt', '全部');
@@ -477,6 +537,37 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await expect(review.getByRole('button', { name: '查看原图 1' })).toBeVisible();
     const reviewPager = review.getByTestId('conversation-review-pager');
     const messages = review.getByTestId('conversation-review-messages');
+    const answers = messages.getByRole('button', { name: '查看生成日志', exact: true });
+    await expect(answers).toHaveCount(2);
+    await answers.nth(1).click();
+    await expect(messages).toContainText('未留存当时的 AI 执行步骤');
+    checkRecord('old-0', 'user');
+    await messages.getByRole('button', { name: '收起生成日志' }).click();
+    await page.route('**' + recordPath + '?*', route => route.fulfill({
+      status: 403, json: { detail: 'not-for-display' },
+    }), { times: 1 });
+    await answers.first().click();
+    await expect(messages.getByRole('alert')).toContainText('无查看权限');
+    await expect(messages).not.toContainText('not-for-display');
+    await expect(messages).not.toContainText('仅有留存记录');
+    await messages.getByRole('button', { name: '重试' }).click();
+    const inline = messages.getByTestId('trace-terminal');
+    await expect(inline).toContainText('读取家庭档案');
+    checkRecord('reply', 'user');
+    await expect(messages).toContainText('仅显示部分日志');
+    await inline.getByText(/定位异常/).click();
+    await expect(inline).toContainText('下一处异常');
+    await messages.getByRole('button', { name: /^执行 2/ }).click();
+    await expect(inline).toContainText('备用模型完成');
+    await expect(inline).not.toContainText('读取家庭档案');
+    await expect(messages).not.toContainText('not-for-display');
+    const inlineBox = await inline.boundingBox();
+    assert.ok(inlineBox && inlineBox.x >= 0 && inlineBox.x + inlineBox.width <= viewport.width + 1);
+    await shot(detail, 'answer-log');
+    await messages.getByRole('button', { name: '收起生成日志' }).click();
+    await messages.getByRole('button', { name: '查看对话日志', exact: true }).first().click();
+    await expect(messages).toContainText('消息留存');
+    checkRecord('parent-photo', 'user');
     const checkLastMessage = async () => {
       await messages.evaluate((node) => { node.scrollTop = node.scrollHeight; });
       await expect(review.getByText('Fixture earlier question')).toBeInViewport({ timeout: 500 });
@@ -484,6 +575,7 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await expect(reviewPager).toContainText('共 271 条');
     await reviewPager.getByRole('button', { name: '第 3 页' }).click();
     await expect(review.getByText('Fixture old message 58', { exact: true })).toBeVisible();
+    await expect(messages).not.toContainText('消息留存');
     await reviewPager.getByRole('button', { name: '每页条数' }).click();
     await reviewPager.getByRole('button', { name: '200 条/页', exact: true }).click();
     await expect(review.getByText('Fixture question')).toBeVisible();
@@ -543,13 +635,18 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await expect(dashboard.getByRole('button', { name: '查看问答 Testing fixture' })).toBeVisible();
     await dashboard.getByRole('button', { name: '查看推送 Testing fixture', exact: true }).click();
     await expect(history).toContainText('Testing notification');
-    await expect(history).toContainText('测试副库仅提供');
+    await expect(history).toContainText('测试库列表仅展示摘要，可点查看原文读取已保存的详情，不含邮件。');
+    await checkReader(page, history, 'testing', shot);
+    await pushLog.click();
+    await expect(history.getByTestId('trace-terminal')).toContainText('测试用例');
+    checkRecord('story', 'testing');
     await expect(history).not.toContainText('Full notification');
     await expect(linkedCard).toHaveCount(0);
     await detail.getByRole('button', { name: '关闭' }).click();
     await dashboard.getByRole('button', { name: '查看推送 Second tester', exact: true }).click();
     await expect(history).toContainText('该时段暂无推送记录');
     await expect(history).not.toContainText('Testing notification');
+    await expect(history.getByTestId('trace-terminal')).toHaveCount(0);
     await detail.getByRole('button', { name: '关闭' }).click();
     const usage = dashboard.getByTestId('usage-feature-frequencies');
     await expect(usage.getByRole('button', { name: 'Alpha 实验功能' })).toBeVisible();
@@ -621,6 +718,11 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await expect(dashboard.getByText('设为内部', { exact: true })).toHaveCount(0);
     await expect(page.getByTestId('usage-community-reports')).toHaveCount(0);
     await dashboard.getByRole('button', { name: '查看问答 Testing fixture' }).click();
+    await answers.first().click();
+    await expect(inline).toContainText('测试用例');
+    await expect(inline).not.toContainText('已用备用方案');
+    checkRecord('reply', 'testing');
+    await messages.getByRole('button', { name: '收起生成日志' }).click();
     await expect(review.getByRole('button', { name: '查看原图 1' })).toBeVisible();
     await review.getByRole('button', { name: '查看原图 1' }).click();
     await expect(viewer.getByLabel('会话照片原图')).toBeVisible();
@@ -643,6 +745,9 @@ for (const [name, viewport] of Object.entries(viewports)) {
     await accounts.getByRole('button', { name: '查看当前部署推送 Fixture 1' }).click();
     await expect(history).toContainText('Daily notification');
     await expect(linkedCard).toBeInViewport();
+    await pushLog.click();
+    await expect(history.getByTestId('trace-terminal')).toContainText('通知派发');
+    checkRecord('story', undefined);
     assert.ok(fixture.calls.some(({ pathname, params, source }) => pathname.endsWith('/push-history')
       && params.user_id === 'fixture-1' && !source && params.tz === 'America/Chicago'));
     await page.getByTestId('account-push-dialog').getByRole('button', { name: '关闭' }).click();

@@ -35,7 +35,43 @@ function goodSelection(table, selection) {
   return projection.split(",").every((column) => allowed.has(column));
 }
 
-function goodFilters(table, params) {
+// Only a single, already owned record can request expanded rows. Neither
+// project needs the other's signing key or a reusable alias-lookup endpoint.
+const exact = /^eq\.[A-Za-z0-9_-]{1,128}$/;
+function single(p, column) {
+  return p.getAll(column).length === 1 && exact.test(p.get(column));
+}
+
+async function recordScope(p, key) {
+  const actor = "facts->>actor", link = "facts->>link";
+  if (p.getAll(actor).length !== 1 || p.getAll(link).length !== 1 ||
+      !/^eq\.uid:[A-Za-z0-9_-]{1,128}$/.test(p.get(actor)) ||
+      !/^eq\.rid:[A-Za-z0-9_-]{1,128}$/.test(p.get(link)) ||
+      p.get("limit") !== "21" || p.get("order") !== "created_at.desc,id.desc" ||
+      p.has("id") || p.has("or") || p.has("facts->>status")) return null;
+  const enc = new TextEncoder();
+  const hmac = await crypto.subtle.importKey("raw", enc.encode(key),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const derive = async (field, prefix) => {
+    const input = enc.encode("trace:" + prefix + ":" + p.get(field).slice(7));
+    const bytes = new Uint8Array(await crypto.subtle.sign("HMAC", hmac, input));
+    const ref = prefix + Array.from(bytes.slice(0, 6), b => b.toString(16).padStart(2, "0")).join("");
+    p.set(field, "eq." + ref);
+    return ref;
+  };
+  return { actor: await derive(actor, "u-"), link: await derive(link, "r-") };
+}
+
+function readerSelection(table, value, p) {
+  const exactProjection = table === "notification_events"
+    ? "id,user_id,title,body,full_content,type,data,scheduled_at,status,created_at"
+    : ["daily_video_cards", "daily_post_cards"].includes(table)
+      ? "id,user_id,status,card,source_url,created_at,updated_at" : null;
+  return value === exactProjection && p.size === 4 && single(p, "user_id") &&
+    single(p, "id") && p.get("limit") === "1";
+}
+
+function goodFilters(table, params, scoped) {
   if (table === "nuri_turn_traces") {
     const patterns = {
       select: /^id,created_at,total_ms,facts(,contributions)?$/,
@@ -50,7 +86,7 @@ function goodFilters(table, params) {
       or: /^\(created_at\.lt\.([0-9T:+.-]{19,32}),and\(created_at\.eq\.\1,id\.lt\.[a-f0-9-]{36}\)\)$/,
     };
     if (!params.has("pipeline") || !params.has("pipeline_version") || !params.has("limit")) return false;
-    if (params.get("select")?.endsWith(",contributions") && (!params.has("id") || params.get("limit") !== "1")) return false;
+    if (!scoped && params.get("select")?.endsWith(",contributions") && (!params.has("id") || params.get("limit") !== "1")) return false;
     for (const [key, value] of params) {
       if (!Object.hasOwn(patterns, key) || params.getAll(key).length !== 1 || !patterns[key].test(value)) return false;
     }
@@ -88,8 +124,11 @@ export function createGateway({ expectedDigest, projectUrl, serviceKey, send = f
     if (select.length !== 1) return deny(400);
     const projection = select[0] === "*" && (table === "chat_sessions" || table === "chat_message_feedback")
       ? columns[table] : select[0];
-    if (!goodSelection(table, projection) || !goodFilters(table, url.searchParams)) return deny(400);
     if (!/^https:\/\/[a-z0-9]+\.supabase\.co\/?$/.test(projectUrl) || !serviceKey) return deny(503);
+    const scoped = table === "nuri_turn_traces" && projection.endsWith(",contributions")
+      ? await recordScope(url.searchParams, serviceKey) : null;
+    if (!readerSelection(table, projection, url.searchParams) &&
+        (!goodSelection(table, projection) || !goodFilters(table, url.searchParams, scoped))) return deny(400);
 
     const upstream = new URL(`/rest/v1/${table}`, projectUrl);
     upstream.search = url.search;
@@ -105,6 +144,12 @@ export function createGateway({ expectedDigest, projectUrl, serviceKey, send = f
       for (const name of ["Content-Type", "Content-Range", "Range-Unit"]) {
         const value = response.headers.get(name);
         if (value) headers.set(name, value);
+      }
+      if (scoped && request.method === "GET" && response.ok) {
+        const rows = await response.json();
+        if (!Array.isArray(rows) || rows.some(row => row?.facts?.actor !== scoped.actor ||
+            row?.facts?.link !== scoped.link)) return deny(502);
+        return new Response(JSON.stringify(rows), { status: response.status, headers });
       }
       return new Response(request.method === "HEAD" ? null : response.body, { status: response.status, headers });
     } catch {

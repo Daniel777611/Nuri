@@ -3,6 +3,8 @@ import { ActivityIndicator, Linking, Platform, Pressable, ScrollView, StyleSheet
 
 import { colors, radius, spacing } from "@/src/theme";
 import { externalSourceUrl } from "@/src/externalContent";
+import { RecordExecutionLog } from "./ExecutionTracePanel";
+import PushContentReader from "./PushContentReader";
 
 type Card = {
   title?: string; headline?: string; display_title?: string; source_label?: string;
@@ -68,7 +70,7 @@ function SavedCard({ card, label }: { card: Card; label: string }) {
   </View>;
 }
 
-function Notification({ entry, tz, limited }: { entry: Entry; tz: string; limited: boolean }) {
+function Notification({ entry, tz, limited, backend, headers, userId }: Props & { entry: Entry; limited: boolean }) {
   const mail = entry.status === "email";
   const sent = mail || entry.status === "sent" || entry.status === "partial";
   const clock = (value: string, date = false) => new Date(value).toLocaleString("zh-CN", {
@@ -99,6 +101,9 @@ function Notification({ entry, tz, limited }: { entry: Entry; tz: string; limite
         ? "系统通知点开 " + clock(entry.system_push_opened_at, true) + " · " : ""}
       {entry.opened_at ? "内容打开 " + clock(entry.opened_at, true) + (source ? "（" + source + "）" : "") : "暂无内容打开记录"}
     </Text> : null}
+    {!mail && <RecordExecutionLog kind="push" backend={backend} headers={headers} userId={userId} recordId={entry.id}>
+      <PushContentReader backend={backend} headers={headers} userId={userId} recordId={entry.id} tz={tz} />
+    </RecordExecutionLog>}
   </View>;
 }
 
@@ -162,14 +167,14 @@ export default function PushHistory({ userId, day: initialDay, tz, backend, head
       <Control label="重试" onPress={() => setReload((n) => n + 1)} />
     </View> : !result ? <ActivityIndicator color={colors.brand} accessibilityLabel="正在读取推送" /> : <>
       <Text style={s.meta}>{onlySent ? "已发送 " + count + " 条" : "共 " + count + " 条，已发送 " + result.sent_count + " 条"} · {tz} · 设备是否收到需另行确认。缺少发送时间时按排程归日。</Text>
-      {result.limited ? <Text style={s.notice}>测试副库仅提供通知标题、文案和状态，不含完整正文、卡片和邮件。</Text> : null}
+      {result.limited ? <Text style={s.notice}>测试库列表仅展示摘要，可点查看原文读取已保存的详情，不含邮件。</Text> : null}
       {result.warnings.length > 0 ? <Text style={s.notice}>部分历史或卡片未能读取，当前记录可能不完整。</Text> : null}
       <ScrollView key={day + ":" + onlySent + ":" + result.page} style={s.scroll} contentContainerStyle={s.stack}>
         {!result.items.length ? <Text style={s.meta}>{onlySent && result.total
           ? "没有已发送的推送。切换到“全部状态”可查看其他记录。" : "该时段暂无推送记录。"}</Text> : null}
         {result.items.map((entry, index) => <View key={entry.id} style={s.stack}>
           {entry.day !== result.items[index - 1]?.day ? <Text style={s.date}>{entry.day}</Text> : null}
-          <Notification entry={entry} tz={tz} limited={result.limited} />
+          <Notification entry={entry} tz={tz} limited={result.limited} backend={backend} headers={headers} userId={userId} />
         </View>)}
       </ScrollView>
       {result.pages > 1 ? <View style={s.controls}>

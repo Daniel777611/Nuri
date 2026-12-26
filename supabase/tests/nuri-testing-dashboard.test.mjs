@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { test } from "node:test";
 import { createGateway } from "../functions/nuri-testing-dashboard/gateway.mjs";
 
@@ -51,6 +51,28 @@ test("the test dashboard relays only permitted reads", async () => {
   const list = base + scope + "&limit=21&order=created_at.desc,id.desc";
   const detail = base + ",contributions" + scope + "&id=eq." + id + "&limit=1";
   assert.equal((await handle(request(list + cursor))).status, 200);
+  const scoped = base + ",contributions" + scope + "&limit=21&order=created_at.desc,id.desc" +
+    "&facts->>actor=eq.uid:user-1&facts->>link=eq.rid:record-1";
+  assert.equal((await handle(request(scoped))).status, 200);
+  const upstream = calls.at(-1).url;
+  for (const [field, prefix, value] of [["actor","u-","user-1"],["link","r-","record-1"]]) {
+    const digest = createHmac("sha256", "synthetic-test-project-key")
+      .update("trace:" + prefix + ":" + value).digest("hex").slice(0, 12);
+    assert.equal(upstream.searchParams.get("facts->>" + field), "eq." + prefix + digest);
+    assert.ok(!upstream.href.includes(value));
+  }
+  for (const bad of [scoped.split("&facts->>link")[0],scoped+"&limit=51", scoped+cursor,
+    scoped.replace("user-1","*"),scoped.replace("record-1","r,or"),scoped+"&facts->>link=eq.rid:x"]) {
+    assert.equal((await handle(request(bad))).status,400);
+  }
+  for (const path of ["notification_events?select=id,user_id,title,body,full_content,type,data,scheduled_at,status,created_at",
+    ...["daily_post_cards", "daily_video_cards"].map(name =>
+      name + "?select=id,user_id,status,card,source_url,created_at,updated_at")]) {
+    const query = path + "&user_id=eq.user-1&id=eq.r1&limit=1";
+    assert.equal((await handle(request(query))).status, 200);
+    for (const bad of [path, query.replace("eq.user-1", "neq.user-1"), query.replace("limit=1","limit=2"),
+      query + "&id=eq.r2",query + "&offset=1"]) assert.equal((await handle(request(bad))).status, 400);
+  }
   assert.equal((await handle(request(detail.replace("admin_chat", "admin_push")))).status, 200);
   for (const bad of [list.replace(scope, ""), list + "&pipeline=neq.x", list + "&or=(id.neq.x)",
     list.replace("admin_chat_v1", "four_model"), list.replace("total_ms", "user_id"),

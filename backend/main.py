@@ -7490,7 +7490,7 @@ def _get_dashboard_supabase(source: Optional[str], *, allow_secondary: bool = Tr
 
 from backend import admin_execution_traces
 
-app.include_router(admin_execution_traces.make_router(_require_admin, _get_dashboard_supabase))
+app.include_router(admin_execution_traces.make_router(_require_admin, _get_dashboard_supabase, _ai_message_id))
 
 
 @app.get("/api/internal/admin-dashboard/readiness")
@@ -8368,6 +8368,23 @@ async def admin_usage_overview(
         sources, days=days, tz=zone, now=now, include_internal=include_internal,
         test_emails=push_service.tester_emails(),
     )
+
+
+@app.get("/admin/usage/push-content")
+async def admin_push_content(
+    user_id: str = Query(min_length=1, max_length=128),
+    record_id: str = Query(min_length=1, max_length=128),
+    _: None = Depends(_require_admin),
+    source: DashboardSource = None,
+):
+    from backend.admin_push_reader import read_content
+    sb = _get_dashboard_supabase(source)
+    try:
+        return await anyio.to_thread.run_sync(read_content, sb, user_id, record_id)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "Push content unavailable") from None
 
 
 @app.get("/admin/usage/push-history")

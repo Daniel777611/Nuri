@@ -112,7 +112,7 @@ def _read(db, kind, *, item_id=None, status=None, search="", cursor=None, limit=
     )}
 
 
-def make_router(admin, resolve):
+def make_router(admin, resolve, reply_id=None):
     router = APIRouter(prefix="/admin/execution-traces", dependencies=[Depends(admin)])
 
     async def read(source, kind, **kw):
@@ -129,6 +129,25 @@ def make_router(admin, resolve):
                       limit: int = Query(20, ge=1, le=50), cursor: Optional[str] = Query(None, max_length=100),
                       source: Optional[Literal["user", "testing"]] = Header(None, alias="X-Nuri-Dashboard-Source")):
         return await read(source, kind, status=status, search=q.strip().lower(), limit=limit, cursor=cursor)
+
+    @router.get("/record")
+    async def record(kind: Kind, user_id: str = Query(..., min_length=1, max_length=128),
+                     record_id: str = Query(..., min_length=1, max_length=128),
+                     session_id: Optional[str] = Query(None, min_length=1, max_length=128),
+                     source: Optional[Literal["user", "testing"]] = Header(None, alias="X-Nuri-Dashboard-Source")):
+        from backend import admin_record_trace
+        try:
+            db = resolve(source)
+            secondary = source is not None and source != trace.runtime.admin_dashboard_sources()[0]
+            data = await anyio.to_thread.run_sync(
+                admin_record_trace.lookup, db, kind, user_id, record_id, session_id,
+                secondary, reply_id, _format,
+            )
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(503, "Trace store unavailable") from None
+        return JSONResponse(data, headers=_HEADERS)
 
     @router.get("/{item_id}")
     async def detail(item_id: UUID, kind: Kind,

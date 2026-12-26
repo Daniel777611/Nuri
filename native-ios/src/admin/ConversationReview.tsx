@@ -4,6 +4,7 @@ import { ActivityIndicator, FlatList, Image, Modal, Platform, Pressable, ScrollV
 
 import { colors, radius, spacing } from "@/src/theme";
 import ConversationPhotoViewer from "./ConversationPhotoViewer";
+import { RecordExecutionLog } from "./ExecutionTracePanel";
 import PushHistory from "./PushHistory";
 import {
   ConversationExportError, conversationParams, createConversationExport,
@@ -330,7 +331,7 @@ function ReviewPage({ headers, backend, userId, day, tz, formatTime, onOpenPhoto
         style={styles.scroll}
         testID="conversation-review-messages"
         data={items}
-        keyExtractor={(message) => message.id}
+        keyExtractor={(message) => JSON.stringify([message.session_id, message.id])}
         renderItem={({ item: message }) => (
           <View style={[styles.message, message.role === "user" && styles.parentMessage]}>
             <Text style={styles.label}>
@@ -343,6 +344,8 @@ function ReviewPage({ headers, backend, userId, day, tz, formatTime, onOpenPhoto
                 userId={userId} sessionId={message.session_id} messageId={message.id}
                 onOpen={(index) => onOpenPhoto({ sessionId: message.session_id, messageId: message.id, index })} />
             ) : null}
+            <RecordExecutionLog kind="chat" answer={message.role !== "user"} backend={backend} headers={headers}
+              userId={userId} sessionId={message.session_id} recordId={message.id} />
           </View>
         )}
         ListEmptyComponent={error ? (

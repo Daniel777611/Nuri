@@ -1,6 +1,6 @@
 // Admin-only diagnostics. The API projects safe operational metadata. Never render a
 // response object, a server exception or the original input/output of a conversation.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from "react-native";
 import * as Clipboard from "expo-clipboard";
 
@@ -22,6 +22,14 @@ type Step = {
 };
 type Page = { items: Entry[]; next_cursor: string | null };
 type Trace = Entry & { events: Step[] };
+type RecordLog = {
+  items: Trace[];
+  history_events: { label: string; detail: string; at: string | null }[];
+  truncated: boolean;
+};
+type RecordProps = {
+  backend: string; headers: Record<string, string>; userId: string; recordId: string;
+} & ({ kind: "chat"; sessionId: string; answer: boolean } | { kind: "push" });
 type Filters = { kind: Kind; status: State | ""; query: string };
 type Read = (suffix: string, signal: AbortSignal) => Promise<unknown>;
 
@@ -59,10 +67,10 @@ function isPage(data: unknown, kind: Kind): data is Page {
     && new Set(data.items.map(row => row.id)).size === data.items.length
     && (data.next_cursor === null || typeof data.next_cursor === "string");
 }
-function isTrace(data: unknown, row: Entry): data is Trace {
+function isTrace(data: unknown, kind: Kind, expectedId?: string): data is Trace {
   if (!record(data) || !Array.isArray(data.events)) return false;
   const events = data.events;
-  return isEntry(data, row.kind) && data.id === row.id
+  return isEntry(data, kind) && (expectedId === undefined || data.id === expectedId)
     && events.every(step => record(step) && nonnegative(step.seq) && Number.isInteger(step.seq)
       && typeof step.stage === "string" && typeof step.reason === "string" && timestamp(step.at)
       && typeof step.status === "string" && Object.hasOwn(steps, step.status) && record(step.details)
@@ -139,7 +147,7 @@ function Badge({ status }: { status: State }) {
   return <Text style={[s.badge, { backgroundColor, color }]}>{states[status]}</Text>;
 }
 
-function Terminal({ trace, follow, stop }: { trace: Trace; follow: boolean; stop: () => void }) {
+function Terminal({ trace, follow, stop }: { trace: Trace; follow?: boolean; stop?: () => void }) {
   const [copy, setCopy] = useState("");
   const [focus, setFocus] = useState<number | null>(null);
   const log = useRef<ScrollView>(null);
@@ -147,7 +155,7 @@ function Terminal({ trace, follow, stop }: { trace: Trace; follow: boolean; stop
   const problems = trace.events.filter(step => ["error", "timeout", "fallback"].includes(step.status));
   const position = problems.findIndex(step => step.seq === focus);
   const jump = () => {
-    stop();
+    stop?.();
     const step = problems[(position + 1) % problems.length];
     setFocus(step.seq);
     log.current?.scrollTo({ y: offsets.current.get(step.seq) ?? 0, animated: true });
@@ -201,6 +209,92 @@ function Terminal({ trace, follow, stop }: { trace: Trace; follow: boolean; stop
   </View>;
 }
 
+function isRecordLog(data: unknown, kind: Kind): data is RecordLog {
+  return record(data) && typeof data.truncated === "boolean" && Array.isArray(data.items)
+    && data.items.every(item => isTrace(item, kind))
+    && new Set(data.items.map(item => item.id)).size === data.items.length
+    && Array.isArray(data.history_events) && data.history_events.every(event =>
+      record(event) && typeof event.label === "string" && typeof event.detail === "string"
+      && (event.at === null || timestamp(event.at)));
+}
+
+async function readTrace(backend: string, headers: Record<string, string>, suffix: string, signal: AbortSignal): Promise<unknown> {
+  const response = await fetch(backend + "/admin/execution-traces" + suffix, {
+    signal, headers, cache: "no-store", redirect: "error",
+  });
+  if (!response.ok) throw response.status;
+  return response.json();
+}
+
+// A response is scoped to the exact message (including assistant messages) or
+// notification. Never infer an association from list order or a nearby timestamp.
+export function RecordExecutionLog({ children, ...props }: RecordProps & { children?: ReactNode }) {
+  const { kind, backend, headers, userId, recordId } = props;
+  const sessionId = props.kind === "chat" ? props.sessionId : undefined;
+  const title = props.kind === "push" ? "推送日志" : props.answer ? "生成日志" : "对话日志";
+  const [opened, setOpened] = useState<RecordProps | null>(null);
+  const expanded = opened?.headers === headers && opened.backend === backend && opened.userId === userId
+    && opened.recordId === recordId && opened.kind === kind
+    && (opened.kind === "push" || opened.sessionId === sessionId);
+  const missing = !userId?.trim() || !recordId?.trim() || (kind === "chat" && !sessionId?.trim());
+  return <View style={s.stack} testID="record-log">
+    <View style={s.row}>
+      {children}
+      <Pressable accessibilityRole="button" accessibilityState={{ expanded }}
+        onPress={() => setOpened(expanded ? null : props)} style={[s.button, expanded && s.active]}>
+        <Text style={[s.buttonText, expanded && s.white]}>{(expanded ? "收起" : "查看") + title}</Text>
+      </Pressable>
+    </View>
+    {expanded && (missing ? <Text style={s.meta}>记录标识不完整，无法准确关联日志。</Text>
+      : <RecordLogDetail {...props} />)}
+  </View>;
+}
+
+function RecordLogDetail(props: RecordProps) {
+  const { kind, backend, headers, userId, recordId } = props;
+  const sessionId = props.kind === "chat" ? props.sessionId : undefined;
+  const [log, setLog] = useState<RecordLog | null>(null);
+  const [index, select] = useState(0);
+  const [error, setError] = useState("");
+  const [attempt, retry] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const params = new URLSearchParams({ kind, user_id: userId, record_id: recordId });
+    if (sessionId) params.set("session_id", sessionId);
+    void readTrace(backend, headers, "/record?" + params, signal).then(data => {
+      if (signal.aborted) return;
+      if (!isRecordLog(data, kind)) throw new Error();
+      for (const item of data.items) item.events.sort((a, b) => a.seq - b.seq);
+      setLog(data);
+    }).catch(reason => { if (!signal.aborted) setError(failure(reason)); });
+    return () => controller.abort();
+  }, [backend, headers, kind, userId, recordId, sessionId, attempt]);
+
+  if (error) return <View style={s.row}>
+    <Text accessibilityRole="alert" style={s.error}>{error}</Text>
+    <Button label="重试" onPress={() => { setError(""); retry(n => n + 1); }} />
+  </View>;
+  if (!log) return <ActivityIndicator accessibilityLabel="正在读取执行日志" color={accent} />;
+  const trace = log.items[index];
+  return <View style={s.stack}>
+    {log.truncated && <Text style={s.meta}>记录较多，仅显示部分日志。</Text>}
+    {log.items.length > 1 && <View style={s.row}>
+      {log.items.map((item, i) => <Button key={item.id} active={index === i} onPress={() => select(i)}
+        label={"执行 " + (i + 1) + " · " + visible(item.operation) + " · " + time(item.started_at, true) + " · " + states[item.status]} />)}
+    </View>}
+    {trace ? <Terminal key={trace.id} trace={trace} /> : <Text style={s.meta}>
+      {log.history_events.length ? "仅有留存记录，未留存当时的 AI 执行步骤。" : "未找到留存记录或当时的 AI 执行步骤。"}
+    </Text>}
+    {log.history_events.length > 0 && <View style={s.history}>
+      <Text style={s.operation}>留存记录</Text>
+      {log.history_events.map((event, i) => <Text key={i} selectable style={s.meta}>
+        {event.at && time(event.at, true) + " · "}{visible(event.label)}　{visible(event.detail)}
+      </Text>)}
+    </View>}
+  </View>;
+}
+
 function Records({ read, filters, narrow }: { read: Read; filters: Filters; narrow: boolean }) {
   const { kind, status, query } = filters;
   const [pages, setPages] = useState([""]);
@@ -250,7 +344,7 @@ function Records({ read, filters, narrow }: { read: Read; filters: Filters; narr
     setStepError("");
     void read("/" + encodeURIComponent(active.id) + "?kind=" + kind, signal).then(data => {
       if (signal.aborted) return;
-      if (!isTrace(data, active)) throw new Error();
+      if (!isTrace(data, active.kind, active.id)) throw new Error();
       setTrace({ ...data, events: [...data.events].sort((a, b) => a.seq - b.seq) });
     }).catch(error => {
       if (signal.aborted) return;
@@ -346,11 +440,7 @@ function Console({ adminKey, backend, source }: Props) {
   const read = useCallback<Read>(async (suffix, signal) => {
     const headers: Record<string, string> = { "x-admin-key": adminKey };
     if (source) headers["x-nuri-dashboard-source"] = source;
-    const response = await fetch(backend + "/admin/execution-traces" + suffix, {
-      signal, headers, cache: "no-store", redirect: "error",
-    });
-    if (!response.ok) throw response.status;
-    return response.json();
+    return readTrace(backend, headers, suffix, signal);
   }, [adminKey, backend, source]);
 
   return <View style={[s.stack, narrow && s.compact]} testID="trace-console">
@@ -389,12 +479,13 @@ export default function ExecutionTracePanel(props: Props) {
 
 const s = StyleSheet.create({
   stack: { gap: 10 },
+  history: { padding: 10, gap: 4, borderRadius: radius.sm, backgroundColor: "#F6FAFB" },
   compact: { marginHorizontal: -12, gap: 8 },
   row: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", maxWidth: "100%", gap: 6 },
   between: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", justifyContent: "space-between", gap: 8 },
   flex: { flexGrow: 1, flexShrink: 1, minWidth: 0 },
   button: { borderWidth: 1, borderColor: line, backgroundColor: "#FFFFFF", borderRadius: radius.sm,
-    minHeight: 36, paddingHorizontal: 9, paddingVertical: 6, justifyContent: "center" },
+    minHeight: 36, maxWidth: "100%", paddingHorizontal: 9, paddingVertical: 6, justifyContent: "center" },
   buttonText: { fontSize: 13, color: ink, fontWeight: "600" },
   active: { backgroundColor: accent, borderColor: accent },
   disabled: { opacity: 0.45 },
