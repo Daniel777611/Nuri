@@ -1,0 +1,96 @@
+import Foundation
+
+// ROUTE
+
+// Stand-ins for iOS objects. Only the delegate methods and queue under test
+// are extracted from the application, with no network, UIKit, or Keychain use.
+struct UNUserNotificationCenter {}
+struct UNNotification {
+    struct Content { let userInfo: [AnyHashable: Any] }
+    struct Request { let content: Content }
+    let request: Request
+    init(_ payload: [AnyHashable: Any]) { request = Request(content: Content(userInfo: payload)) }
+}
+let UNNotificationDefaultActionIdentifier = "open"
+struct UNNotificationResponse { let actionIdentifier: String; let notification: UNNotification }
+struct UNNotificationPresentationOptions: OptionSet, Sendable {
+    let rawValue: Int
+    static let banner = Self(rawValue: 1), list = Self(rawValue: 2), sound = Self(rawValue: 4)
+}
+@MainActor final class Delegate {
+// CALLBACK
+}
+@MainActor final class AlphaPush {
+    static let shared = AlphaPush()
+// TYPES
+    var suspendedToken: String?
+    private var account: Account?
+    private var pendingRoute: PendingRoute?
+    private var lastRoute: (route: AlphaPushRoute, instant: Date)?
+    var routeRevision = 0
+    var mayDisplay = false
+    func mayShowForeground(_ route: AlphaPushRoute) async -> Bool { mayDisplay }
+    func bind(_ user: String) { account = Account(userID: user, token: "local", locale: "en") }
+// QUEUE
+}
+final class Calls: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values = [Int]()
+    func add(_ n: Int) { lock.lock(); defer { lock.unlock() }; values.append(n) }
+    func read() -> [Int] { lock.lock(); defer { lock.unlock() }; return values }
+}
+@main struct Tests {
+    @MainActor static func main() async throws {
+        let id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        let a = AlphaPushRoute.notification(UUID(uuidString: id)!)
+        let route = "/notifications/" + id
+        precondition(AlphaPushRoute.read(["notification_id": id.uppercased()]) == a)
+        precondition(AlphaPushRoute.read(["route": route]) == a)
+        precondition(AlphaPushRoute.read(["route":"/notifications/nearby-activities"]) == .nearby)
+        for invalid: [AnyHashable:Any] in [[:],["route": NSNull()],["route":false],["route":"/notifications/"],["notification_id": ["id":id]],["route":route+"/extra"],["route":"https://example.invalid"+route],["aps":["alert":id]]] {
+            precondition(AlphaPushRoute.read(invalid) == nil)
+        }
+        let d = Delegate(), push = AlphaPush.shared
+        let calls = Calls(), center = UNUserNotificationCenter()
+        await Task.detached {
+            for (action,payload) in [("dismiss",id),("open","bogus"),("open",id),("open",id)] {
+                let n = UNNotification(["notification_id":payload])
+                d.userNotificationCenter(center, didReceive: .init(actionIdentifier:action,notification:n)) {
+                    calls.add(1)
+                }
+            }
+        }.value
+        try await Task.sleep(nanoseconds: 150_000_000)
+        precondition(calls.read() == [1,1,1,1])
+        precondition(push.routeRevision == 1)
+        func take(_ revision: Int, _ user: String = "a", _ token: String = "local") -> AlphaPushRoute? {
+            push.takeRoute(revision:revision,userID:user,token:token)
+        }
+        precondition(take(1) == nil)
+        push.bind("a")
+        precondition(take(1,"other") == nil && take(1,"a","old") == nil)
+        precondition(push.pendingDestination(userID:"a",token:"local") == a)
+        push.suspendedToken = "local"
+        precondition(take(1) == nil)
+        push.receive(.nearby)
+        precondition(push.routeRevision == 1)
+        push.suspendedToken = nil
+        precondition(take(1) == a && take(1) == nil)
+        push.receive(.nearby)
+        let old = push.routeRevision
+        push.receive(a)
+        precondition(take(old) == nil)
+        push.bind("b")
+        precondition(take(push.routeRevision,"b") == nil)
+        push.bind("a")
+        precondition(take(push.routeRevision) == a)
+        for flag in [false, true] {
+            push.mayDisplay = flag
+            let foreground = Calls()
+            d.userNotificationCenter(center, willPresent: UNNotification(["notification_id":id])) { foreground.add($0.rawValue) }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            precondition(foreground.read() == [flag ? 7 : 0])
+        }
+        print("PASS routing, action filtering, completion counts, cold queue, duplicate taps, account and revision checks, foreground options")
+    }
+}

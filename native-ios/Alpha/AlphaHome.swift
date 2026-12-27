@@ -570,6 +570,7 @@ private struct AlphaWorkspace: View {
     @Environment(\.scenePhase) private var workspacePhase
     @State private var chatReturnTab: Tab = .landing
     @State private var selectedCheckinID: String?
+    @State private var notificationSessionID: String?
     @State private var aiAllowed = false
     @State private var showSettings = false
     @State private var signOutError: String?
@@ -693,6 +694,7 @@ private struct AlphaWorkspace: View {
             refreshID += 1
         }
         .onChange(of: token) { _ in
+            notificationSessionID = nil
             withdrawnVideoKeys.removeAll()
             post = nil
             video = nil
@@ -716,7 +718,8 @@ private struct AlphaWorkspace: View {
             ).id(user.id)
         }
         .alphaPushRouting(userID: user.id, token: token, aiAllowed: aiAllowed, chinese: chinese,
-                          languageCode: languageCode, showingSettings: showSettings, onUnauthorized: expireSession)
+                          languageCode: languageCode, showingSettings: showSettings,
+                          onOpenChat: openNotificationChat, onUnauthorized: expireSession)
         .alert(copy("登录状态未能更新", "登录狀態未能更新", "Could not update sign-in"),
                isPresented: Binding(get: { signOutError != nil }, set: { if !$0 { signOutError = nil } })) {
             Button(copy("好", "好", "OK")) { signOutError = nil }
@@ -729,8 +732,10 @@ private struct AlphaWorkspace: View {
         case .home:
             home.navigationBarHidden(true)
         case .chat:
-            AlphaChat(userID: user.id, token: token, checkinID: selectedCheckinID, cache: mainChat, onUnauthorized: expireSession,
+            AlphaChat(userID: user.id, token: token, notificationSessionID: notificationSessionID,
+                      checkinID: selectedCheckinID, cache: mainChat, onUnauthorized: expireSession,
                       aiAllowed: aiAllowed, onBack: returnFromChat, onRequestAI: { showSettings = true })
+                .id(notificationSessionID)
                 .environment(\.locale, Locale(identifier: languageCode))
                 .navigationBarHidden(true)
         case .updates:
@@ -1121,8 +1126,16 @@ private struct AlphaWorkspace: View {
         tab = .chat
     }
 
+    private func openNotificationChat(_ sessionID: String) {
+        if tab != .chat { chatReturnTab = tab }
+        selectedCheckinID = nil
+        notificationSessionID = sessionID
+        tab = .chat
+    }
+
     private func returnFromChat() {
         tab = chatReturnTab
+        notificationSessionID = nil
         selectedCheckinID = nil
     }
 

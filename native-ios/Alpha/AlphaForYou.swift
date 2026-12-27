@@ -1643,7 +1643,7 @@ private struct ForYouDetail: View {
             VStack(alignment: .leading, spacing: 6) {
                 Button { selectedFigure = figure } label: {
                     ReadingFigureView(figure: figure, fit: false)
-                        .aspectRatio(figure.cover ? 1.75 : (figure.chapter ? 338.0 / 251 : 1.5), contentMode: .fit)
+                        .aspectRatio(figure.inlineAspectRatio, contentMode: .fit)
                         .clipShape(RoundedRectangle(cornerRadius: 18))
                         .overlay(alignment: .bottomTrailing) {
                             Image(systemName: "arrow.up.right.and.arrow.down.left").font(.system(size: 13))
@@ -2987,6 +2987,12 @@ private struct ForYouArticle: Sendable {
         var privateRow: String?
         var sessionImage: Data?
         var chapter = false
+        // An intro may double as the feed cover. Its inline frame still
+        // follows the article illustration dimensions, not the carousel.
+        var inlineAspectRatio: CGFloat {
+            if chapter || (cover && privateRow != nil) { return 338.0 / 251 }
+            return cover ? 1.75 : 1.5
+        }
         var creditURL: URL?
         var designatedCover = false
     }
@@ -3416,7 +3422,10 @@ private struct ForYouService: Sendable {
         let required = article.figures.filter(\.required)
         let privateImages = required.filter { $0.privateRow != nil }
         if !privateImages.isEmpty {
-            guard privateImages.count <= 4, privateImages.contains(where: \.designatedCover) else {
+            // A chapter-only edition has no lead image. Fetch and validate its
+            // illustrations without promoting the first chapter to a cover.
+            guard privateImages.count <= 4,
+                  privateImages.contains(where: \.designatedCover) || privateImages.allSatisfy(\.chapter) else {
                 throw AlphaAPIError.invalidResponse
             }
             let images = try await withThrowingTaskGroup(of: (String, Data).self) { group in
@@ -3794,9 +3803,14 @@ private struct ForYouService: Sendable {
         }
         if structured {
             if let cover = card.cover_asset_id, !boundAssets.contains(cover) { return false }
-            if pieces.contains(where: { $0.figures.contains(where: { $0.privateRow != nil }) }) {
-                guard card.cover_asset_id != nil, (card.assets?.count ?? 0) <= 4,
-                      !(card.assets ?? []).contains(where: { $0.requires_auth == true && !boundAssets.contains($0.key ?? "") }) else { return false }
+            // Check declarations too. A malformed optional private asset must
+            // not silently turn into an image-free article.
+            let declared = card.assets ?? []
+            let restricted = declared.filter { $0.requires_auth == true || $0.role == "intro_illustration" }
+            if !restricted.isEmpty {
+                guard declared.count <= 4, restricted.allSatisfy({ asset in
+                    asset.requires_auth == true && boundAssets.contains(asset.key ?? "")
+                }) else { return false }
             }
             if !pieces.contains(where: { $0.role == "intro" }), let summary = clean(card.summary, limit: 1_500),
                !pieces.contains(where: { $0.body == summary }) {
@@ -3807,7 +3821,9 @@ private struct ForYouService: Sendable {
         result.sections = pieces
         result.orderedReading = true
         if structured {
-            let cover = pieces.flatMap(\.figures).first { $0.id == card.cover_asset_id || $0.cover }
+            let cover = pieces.flatMap(\.figures).first { figure in
+                card.cover_asset_id.map { figure.id == $0 } ?? figure.cover
+            }
             if let cover, cover.privateRow == nil, cover.crop == nil { result.item.image = cover.url }
         }
         return true
@@ -3823,7 +3839,7 @@ private struct ForYouService: Sendable {
             ["ai", "ai_generated", "ai_illustration"].contains(origin?.lowercased() ?? "")
         let label = language.copy("AI illustration", "AI 示意图", "AI 示意圖")
         let source = asset.sourceId ?? asset.source_id
-        let cover = type == "cover"
+        let cover = type == "cover" || type == "intro_illustration"
         let url: URL
         var ownerRow: String?
         var creditURL: URL?
@@ -3831,7 +3847,9 @@ private struct ForYouService: Sendable {
             guard structured, ref.kind == .dailyPost, ref.edition != nil, asset.block_id != nil,
                   asset.generated == true, origin == "ai_generated", asset.display_allowed == true,
                   asset.license == "nuri_generated", source == nil, asset.crop == nil, asset.xywh == nil,
-                  (type == "step_illustration" && role == "step") ||
+                  (type == "intro_illustration" && role == "intro" && card.cover_asset_id == id &&
+                    card.blocks?.first?.key == asset.block_id) ||
+                    (type == "step_illustration" && role == "step") ||
                     (type == "chapter_illustration" && role == "section"),
                   let canonical = AlphaAPI.readerAssetURL(row: ref.itemID, asset: id, supplied: rawURL)
             else { return nil }

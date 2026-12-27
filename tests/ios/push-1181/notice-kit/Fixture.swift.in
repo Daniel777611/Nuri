@@ -1,0 +1,49 @@
+
+// Only compiled in the isolated simulator application.
+final class NoticeFixture: URLProtocol {
+    static let uid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    static let sid = "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff"
+    static let auth = "fixture-only"
+    static var noAI: Bool { CommandLine.arguments.contains("-fixture-no-ai") }
+    private static let lock = NSLock()
+    private static var verified = false
+    private static var opened = false
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let result = Self.result(request)
+        let response = HTTPURLResponse(url: request.url!, statusCode: result.0,
+                                     httpVersion: "HTTP/1.1", headerFields: ["Content-Type":"application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: result.1))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    private static func result(_ request: URLRequest) -> (Int, [String: Any]) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let url = request.url, url.host == "offline.invalid",
+              request.value(forHTTPHeaderField: "Authorization") == "Bearer " + auth else { return (403, [:]) }
+        switch (request.httpMethod ?? "") + " " + url.path {
+        case "GET /api/auth/me":
+            return (200, ["id": "qa", "nickname": "Fixture", "email": "qa@example.invalid",
+                          "onboarding_completed": true, "language": "en"])
+        case "GET /api/notifications/" + uid:
+            verified = true
+            return (200, ["id": uid, "kind": "care", "title": "Notice QA", "content": "QA read only detail"])
+        case "POST /api/notifications/" + uid + "/open":
+            precondition(verified && !noAI && !opened, "Unexpected open in isolated fixture")
+            opened = true
+            return (200, ["session_id": sid])
+        case "GET /api/chat/sessions/" + sid + "/messages":
+            guard opened && !noAI else { return (404, [:]) }
+            return (200, ["messages": [["id": "ffffffff-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+                                        "role": "ai", "text": "QA correct notice session"]]])
+        default:
+            // No default main session, prefetch, or real backend fallback.
+            return (404, [:])
+        }
+    }
+}

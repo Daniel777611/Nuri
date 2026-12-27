@@ -98,7 +98,7 @@ struct AlphaChat: View {
         self.userID = userID
         self.push = push
         // Only the main tab receives the signed-in workspace's text. Article
-        // branches and notification sheets always get their own local editor.
+        // branches and notification sessions always get their own local editor.
         _composerText = StateObject(wrappedValue:
             (push == nil && notificationSessionID == nil ? cache?.unsentText : nil) ?? AlphaComposerText())
         _model = StateObject(wrappedValue: AlphaChatModel(userID: userID, token: token, pushID: push?.id, pushContent: push?.content, notificationSessionID: notificationSessionID,
@@ -128,14 +128,22 @@ struct AlphaChat: View {
                     // Start opening before the first TextEditor/font layout. Local typing
                     // can overlap the request, but sending still needs a verified session.
                     if model.sessionID != nil || (push == nil && aiAllowed && (model.loading || model.error != nil)) {
-                        composer(width: chat.size.width, height: chat.size.height, safeBottom: chat.safeAreaInsets.bottom)
+                        let showDone = editorFocused && (!expandedEditor || mainTextExpanded)
+                        composer(width: chat.size.width, height: max(0, chat.size.height - (showDone ? doneHeight : 0)),
+                                 safeBottom: chat.safeAreaInsets.bottom)
+                        if showDone { keyboardDone }
                     }
                 }
             }
             .accessibilityHidden((expandedEditor && !mainTextExpanded) || selectingAttachments || attachmentPreview != nil || presentingLiveVoice)
             .onPreferenceChange(AlphaChatAttachAnchor.self) { attachmentAnchor = $0 }
             .overlay {
-                if expandedEditor && !mainTextExpanded { fullComposer }
+                if expandedEditor && !mainTextExpanded {
+                    VStack(spacing: 0) {
+                        fullComposer
+                        if expandedEditorFocused { keyboardDone }
+                    }
+                }
             }
             .overlay {
                 if selectingAttachments { attachmentMenu(width: chat.size.width) }
@@ -439,7 +447,7 @@ struct AlphaChat: View {
                     Spacer()
                     Button(t("Done", "完成")) { editorFocused = false }
                         .font(.body.weight(.medium))
-                        .foregroundColor(NuriTheme.ink)
+                        .foregroundColor(ChatStyle.coral)
                         .padding(.horizontal, 16).frame(minHeight: NuriMetrics.hitSize)
                         .background(.thinMaterial, in: Capsule())
                         .buttonStyle(StableButtonStyle())
@@ -1220,9 +1228,29 @@ struct AlphaChat: View {
         push == nil && expandedEditor && attachments.isEmpty
     }
 
+    // The system resizes the chat for the keyboard. Keep the input and its
+    // dismissal control in that same layout, including when the IME changes height.
+    private var doneHeight: CGFloat { max(44, ceil(composerLineHeight) + 12) }
+
+    private var keyboardDone: some View {
+        Button {
+            editorFocused = false
+            closeExpandedEditor()
+        } label: {
+            Text(t("Done", "完成"))
+                .font(.body.weight(.semibold))
+                .foregroundColor(ChatStyle.coral)
+                .frame(minWidth: 44, minHeight: doneHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("alpha-chat-keyboard-done")
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.horizontal, 24)
+    }
+
     private func composer(width: CGFloat, height: CGFloat, safeBottom: CGFloat) -> some View {
-        let editing = editorFocused || expandedEditorFocused || safeBottom > 60
-        let bottom: CGFloat = editing || mainTextExpanded ? 12 : (voiceBusy ? max(8, 42 - safeBottom) : max(-8, 27 - safeBottom))
+        let bottom: CGFloat = editorFocused ? 0 : (mainTextExpanded ? 12 : (voiceBusy ? max(8, 42 - safeBottom) : max(-8, 27 - safeBottom)))
         let available = height - (onBack == nil ? 0 : 60)
         return VStack(alignment: .leading, spacing: 12) {
             if attachmentWork != nil && attachmentSource == nil {
@@ -1261,26 +1289,6 @@ struct AlphaChat: View {
         .padding(.horizontal, attachments.isEmpty || voiceBusy ? 24 : 18)
         .padding(.top, mainTextExpanded ? 0 : 12)
         .padding(.bottom, bottom)
-        .toolbar {
-            ToolbarItemGroup(placement: .keyboard) {
-                if editorFocused || expandedEditorFocused {
-                    Menu {
-                        ForEach(["🙂", "😊", "🥰", "😂", "😢", "❤️", "🙏", "👍"], id: \.self) { emoji in
-                            Button(emoji) { draft += emoji }
-                        }
-                    } label: {
-                        Image(systemName: "face.smiling")
-                    }
-                    .accessibilityLabel(t("Emoji", "表情"))
-                    Spacer()
-                    Button(t("Done", "完成")) {
-                        editorFocused = false
-                        closeExpandedEditor()
-                    }
-                    .accessibilityIdentifier("alpha-chat-keyboard-done")
-                }
-            }
-        }
         .overlay(alignment: .top) {
             if copiedReply {
                 Text(t("Copied", "已复制", "已複製")).font(.footnote)
@@ -1499,7 +1507,7 @@ struct AlphaChat: View {
         .background { material(RoundedRectangle(cornerRadius: 24)) }
         .frame(maxWidth: 600)
         .padding(.horizontal, 24)
-        .padding(.bottom, 12)
+        .padding(.bottom, expandedEditorFocused ? 0 : 12)
         .task { expandedEditorFocused = true }
         .accessibilityAction(.escape, closeExpandedEditor)
     }

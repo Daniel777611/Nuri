@@ -11,11 +11,12 @@ extension View {
         chinese: Bool,
         languageCode: String,
         showingSettings: Bool = false,
+        onOpenChat: @escaping (String) -> Void,
         onUnauthorized: @escaping () -> Void
     ) -> some View {
         modifier(AlphaPushRouting(userID: userID, token: token, aiAllowed: aiAllowed,
                                   chinese: chinese, languageCode: languageCode,
-                                  showingSettings: showingSettings, onUnauthorized: onUnauthorized))
+                                  showingSettings: showingSettings, onOpenChat: onOpenChat, onUnauthorized: onUnauthorized))
     }
 }
 
@@ -58,6 +59,7 @@ private struct AlphaPushRouting: ViewModifier {
     let chinese: Bool
     let languageCode: String
     let showingSettings: Bool
+    let onOpenChat: (String) -> Void
     let onUnauthorized: () -> Void
 
     @ObservedObject private var push = AlphaPush.shared
@@ -104,14 +106,18 @@ private struct AlphaPushRouting: ViewModifier {
             }
             .onChange(of: token) { _ in destination = nil }
             .onChange(of: userID) { _ in destination = nil }
-            .sheet(item: $destination) { route in
-                NavigationView {
-                    AlphaPushDestination(route: route, userID: userID, token: token, aiAllowed: aiAllowed, chinese: chinese,
-                                         onUnauthorized: onUnauthorized, onExit: { destination = nil })
+            .overlay {
+                if let route = destination {
+                    AlphaPushDestination(route: route, userID: userID, token: token,
+                                         aiAllowed: aiAllowed, chinese: chinese, onUnauthorized: onUnauthorized,
+                                         onOpenChat: { sessionID in
+                                             guard destination == route else { return }
+                                             destination = nil
+                                             onOpenChat(sessionID)
+                                         }, onExit: { destination = nil })
                         .id(route.id)
                         .environment(\.locale, Locale(identifier: languageCode))
                 }
-                .navigationViewStyle(.stack)
             }
     }
 }
@@ -125,7 +131,10 @@ private struct AlphaPushDestination: View {
     let chinese: Bool
     let onUnauthorized: () -> Void
 
+    let onOpenChat: (String) -> Void
     let onExit: () -> Void
+    @State private var showingNotice = false
+    @State private var attempt = 0
     @Environment(\.locale) private var locale
     @State private var state = Destination.loading
 #if !NURI_PUBLIC
@@ -136,7 +145,6 @@ private struct AlphaPushDestination: View {
     private enum Destination {
         case loading
         case details(Notice)
-        case chat(String)
 #if !NURI_PUBLIC
         case community(Notice, Target)
 #endif
@@ -146,13 +154,30 @@ private struct AlphaPushDestination: View {
         case error(String, retry: Bool)
     }
 
+    // Resolve ownership and the canonical session before choosing a presentation.
+    // Chat belongs to the workspace. Only notices and recoverable errors use a sheet.
     var body: some View {
+        ZStack {
+            if !showingNotice, case .loading = state {
+                ProgressView().padding(12).background(.regularMaterial, in: Circle())
+            }
+        }
+        .sheet(isPresented: $showingNotice, onDismiss: onExit) {
+            NavigationView { noticePage }.navigationViewStyle(.stack)
+        }
+        .task(id: attempt) {
+            await load()
+            guard !Task.isCancelled else { return }
+            if case .loading = state { return }
+            showingNotice = true
+        }
+    }
+
+    private var noticePage: some View {
         Group {
             switch state {
             case .loading: ProgressView()
             case .details(let notice): noticeBody(notice)
-            case .chat(let sessionID):
-                AlphaChat(userID: userID, token: token, notificationSessionID: sessionID, onUnauthorized: onUnauthorized, aiAllowed: aiAllowed)
 #if !NURI_PUBLIC
             case .community(let notice, let target):
                 communityBody(notice, target: target)
@@ -166,7 +191,7 @@ private struct AlphaPushDestination: View {
                 VStack(spacing: 16) {
                     Text(message).multilineTextAlignment(.center)
                     if retry {
-                        Button(t("重试", "Try again")) { Task { await load() } }
+                        Button(t("重试", "Try again")) { attempt += 1 }
                             .buttonStyle(.bordered)
                     }
                 }
@@ -179,13 +204,8 @@ private struct AlphaPushDestination: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button(t("关闭", "Close")) { onExit() }.accessibilityIdentifier("notification-exit")
+                Button(t("关闭", "Close")) { showingNotice = false }.accessibilityIdentifier("notification-exit")
             }
-        }
-        .task(id: route) {
-            // A nested sheet or navigation push can make this view reappear.
-            // Do not open an already resolved notice a second time.
-            if case .loading = state { await load() }
         }
     }
 
@@ -307,9 +327,10 @@ private struct AlphaPushDestination: View {
                 }
                 try Task.checkCancellation()
                 guard let sessionID = UUID(uuidString: opened.sessionID) else { throw AlphaAPIError.invalidResponse }
-                state = .chat(sessionID.uuidString.lowercased())
+                onOpenChat(sessionID.uuidString.lowercased())
             }
         } catch AlphaAPIError.unauthorized {
+            guard !Task.isCancelled else { return }
             onUnauthorized()
             onExit()
         } catch is CancellationError {
