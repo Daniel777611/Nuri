@@ -198,7 +198,7 @@ struct AlphaHomeFeed: Sendable {
             catch { return nil } // A missing or failed detail must not mask a different delivery.
         }
         if let cached, let row = try await resolve(cached) { return row }
-        for item in candidates where item.reference.kind == kind {
+        for item in candidates where !item.isBundled && item.reference.kind == kind {
             guard item.publicationDay == days.yesterday ||
                     days.previousDay.contains(item.published ?? item.seenAt) else { continue }
             if let row = try await resolve(item.reference.itemID) { return row }
@@ -436,7 +436,7 @@ private struct PushEditorialTopic: Sendable {
               question: ("Besides words, what else should I notice?", "除了会说几个词，还可以观察什么？", "除了會說幾個詞，還可以觀察什麼？"),
               original: "语言发展不只包括会说多少词，也包括是否会看向交流对象、使用手势、理解简单指令和轮流互动。你可以记录孩子自然表达的方式，并在日常活动中跟随他的注意点，用短句描述正在发生的事，留出回应时间。\n\n里程碑是帮助家长及时行动的观察工具，不是给孩子贴标签。如果孩子出现已掌握能力倒退、对声音反应很少，或你持续担心，请和儿科医生讨论听力与发展筛查。",
               english: "Notice how your child looks toward a speaker, uses gestures, follows simple directions and takes turns. Write down how they communicate naturally. Follow their attention in daily activities, describe what’s happening in short phrases and pause for a response.\n\nMilestones help families decide when to act. If your child loses a skill, rarely responds to sounds, or you have ongoing concerns, talk with a pediatrician about hearing and developmental screening."),
-        .init(id: "learn_home_safety", cover: "PushP01Cover2",
+        .init(id: "learn_home_safety", cover: "PushShelfCover0",
               heading: ("Safer spaces", "居家安全", "居家安全"),
               question: ("What changes once my child starts climbing?", "孩子会爬了，家里要检查哪里？", "孩子會爬了，家裡要檢查哪裡？"),
               original: "孩子会爬、会走或开始攀爬后，原本够不到的地方会很快变得可达。可以蹲到孩子的高度逐个房间查看：药品和清洁剂是否上锁，纽扣电池和小物是否收好，家具是否固定，热水、窗户和水域是否有保护。\n\n安全措施要随着能力变化定期更新。如果怀疑误食、中毒、窒息或出现呼吸困难，应立即联系当地急救或毒物控制服务，不要等待普通线上建议。",
@@ -481,6 +481,91 @@ private struct PushEditorialTopic: Sendable {
         item.hasNarration = true
         let paragraphs = text.components(separatedBy: "\n\n").map { ForYouArticle.Section(body: $0) }
         return ForYouArticle(item: item, sections: paragraphs, links: links)
+    }
+}
+
+// P01 is one layout shared by all five filters. Data from the API always
+// retains its own identity. Bundled artwork is never copied to a wire card.
+private struct P01Topic: Identifiable {
+    let id: String
+    let title: String
+    let subtitle: String?
+    let item: ForYouItem?
+    let url: URL?
+    var coverAsset: String
+
+    static func key(_ text: String) -> String {
+        text.lowercased().unicodeScalars.filter(CharacterSet.alphanumerics.contains).map(String.init).joined()
+    }
+
+    init(item: ForYouItem) {
+        self.item = item
+        id = item.id
+        title = item.topicTitle ?? item.title
+        subtitle = item.topicQuestion ?? (item.topicTitle == nil ? item.summary : item.title)
+        coverAsset = item.p01CoverAsset
+        url = nil
+    }
+    init(guide: ForYouPublicGuide) {
+        id = guide.url.absoluteString
+        title = guide.title
+        subtitle = guide.subtitle ?? guide.url.host
+        item = nil
+        url = guide.url
+        coverAsset = P01Art.match(guide.title, summary: guide.subtitle)
+    }
+}
+
+private enum P01Art {
+    private static let themes: [([String], [String])] = [
+        (["辅食", "輔食", "solid food", "挑食", "进餐", "進餐", "feeding", "eating", "nutrition", "食物", "吃饭", "吃飯"], ["PushP01Topic0", "PushShelfCover1", "PushShelfCover5"]),
+        (["故事", "阅读", "閱讀", "story", "book", "绘本", "繪本"], ["PushP01Cover1", "PushP01Topic1", "PushShelfCover7"]),
+        (["睡", "bedtime", "sleep", "night", "午休"], ["PushShelfCover3", "PushP01Topic1", "PushP01Cover1"]),
+        (["手工", "craft", "origami", "折纸", "折紙", "风车", "風車"], ["PushP01Cover2", "PushShelfCover4", "PushShelfCover0"]),
+        (["情绪", "情緒", "发脾气", "哭", "动画片", "動畫片", "tantrum", "feelings", "upset"], ["PushP01Topic2", "PushShelfCover7", "PushShelfCover6"]),
+        (["语言", "語言", "说话", "說話", "发音", "發音", "speech", "talk", "communication", "words", "咿呀"], ["PushP01Cover0", "PushP01Topic2", "PushShelfCover6"]),
+        (["舞蹈", "跳舞", "dance", "music", "rhythm", "音乐", "音樂"], ["PushShelfCover2", "PushShelfCover4", "PushShelfCover0"]),
+        (["户外", "戶外", "公园", "公園", "park", "outdoor", "nature"], ["PushShelfCover5", "PushShelfCover8", "PushShelfCover4"]),
+        (["幼儿园", "幼兒園", "上学", "上學", "school", "daycare", "分离", "分離"], ["PushShelfCover6", "PushShelfCover7", "PushShelfCover0"])
+    ]
+
+    static func match(_ title: String, summary: String?, event: Bool = false) -> String {
+        for text in [title, String((summary ?? "").prefix(160))] where !text.isEmpty {
+            let normalized = text.lowercased()
+            for (terms, images) in themes where terms.contains(where: { normalized.contains($0) }) {
+                // Venue photographs must come from the venue. Only use
+                // illustrations for missing event art.
+                if let name = images.first(where: { !event || $0.hasPrefix("PushShelf") }) { return name }
+            }
+        }
+        return event ? "PushShelfCover5" : "PushShelfCover0"
+    }
+
+    static func alternates(for asset: String) -> [String] {
+        let related = themes.first { $0.1.contains(asset) }?.1 ?? []
+        return related + ["PushShelfCover0", "PushShelfCover4", "PushShelfCover7", "PushShelfCover6", "PushShelfCover2", "PushShelfCover5"]
+    }
+}
+
+private extension ForYouItem {
+    var p01CoverAsset: String {
+        if let pick = localPick { return pick.coverAsset }
+        if let reading = p01Reading { return reading.cover }
+        if let article = reference.editorial { return article.cover }
+        if let p01StandIn { return p01StandIn }
+        return P01Art.match(title, summary: summary, event: reference.kind == .localActivity)
+    }
+
+    var isBundled: Bool { localPick != nil || p01Reading != nil }
+}
+
+private extension PushLocalPick {
+    func preview(_ l: ForYouLanguage) -> ForYouItem {
+        let kind: ForYouKind = isFilm ? .dailyVideo : (isAudio ? .personalized : .localActivity)
+        let ref = ForYouReference(kind: kind, itemID: "local_" + rawValue,
+                                  template: isAudio ? "U3" : nil)
+        return ForYouItem(reference: ref, title: title(l), topicTitle: heading(l), topicQuestion: title(l),
+                          contentLanguage: l.code, localPick: self)
     }
 }
 
@@ -574,17 +659,6 @@ private struct ForYouPage: View {
                   excluded.insert(item.reference.itemID).inserted else { continue }
             rows.append(item)
         }
-        // Only All and Articles include the curated reading list. Never refill a
-        // media filter with unrelated articles or use the user's reading history.
-        if rows.isEmpty && (filter == .all || filter == .articles) {
-            // The offline editorial index is discovery only. Never mix it into
-            // today's deliveries, or pad a real server selection with local rows.
-            var covers = Set(picks.compactMap { $0.reference.editorial?.cover })
-            for topic in PushEditorialTopic.discovery(on: feedDay) where rows.count < 3 {
-                guard !excluded.contains(topic.id), covers.insert(topic.cover).inserted else { continue }
-                rows.append(topic.preview(language))
-            }
-        }
         return rows
     }
 
@@ -638,7 +712,7 @@ private struct ForYouPage: View {
         let blocked = withdrawnVideoKeys.union(excludedEditions)
         let available = rows.filter { item in
             let ref = item.reference
-            guard !blocked.contains(ref.playbackKey), ref.template != "U7", ref.publicTopic != true,
+            guard !item.isBundled, !blocked.contains(ref.playbackKey), ref.template != "U7", ref.publicTopic != true,
                   !muted.contains(ref.kind.rawValue + ":" + ref.itemID),
                   ForYouReference.validID(ref.itemID), !item.hasEnded(at: activityClock),
                   item.contentLanguage == nil || item.contentLanguage == language.code else { return false }
@@ -743,45 +817,113 @@ private struct ForYouPage: View {
     }
 
     private var offlinePicks: [ForYouItem] {
-        let local: PushLocalPick
         switch filter {
         case .all, .articles:
-            let choices = PushEditorialTopic.discovery(on: feedDay).map { $0.preview(language) }
-            let visibleIDs = Set(visibleToday.map { $0.reference.itemID })
-            let muted = (history.hiddenKeys ?? []) + Array(history.disliked ?? [])
-            let available = choices.filter { item in
-                !visibleIDs.contains(item.reference.itemID) &&
-                !excludedEditions.contains(item.reference.playbackKey) &&
-                !muted.contains { $0.hasPrefix("learning_card:" + item.reference.itemID + ":") }
-            }
-            var covers = Set<String>()
-            let unique = available.filter { covers.insert($0.reference.editorial?.cover ?? "").inserted }
-            if !unique.isEmpty { return Array(unique.prefix(2)) }
-            // All public topics dismissed. Offer a distinct, readable activity.
-            local = .activity
-        case .podcasts: local = .audio
-        case .videos: local = .film
-        case .events: local = .activity
+            return P01Reading.allCases.map { $0.preview(language) }
+        case .podcasts, .videos, .events:
+            return PushLocalPick.library(filter).map { $0.preview(language) }
         }
-        let kind: ForYouKind = local == .film ? .dailyVideo :
-            (local == .activity && filter == .events ? .localActivity : .personalized)
-        let ref = ForYouReference(kind: kind, itemID: "local_" + local.rawValue,
-                                  template: local == .audio ? "U3" : nil)
-        return [ForYouItem(reference: ref, title: local.title(language), localPick: local)]
     }
 
     private enum PickSource { case current, previous, library }
+
+    // A starter is a presentation choice, never a delivery, a new date on an
+    // old issue or an ID to send back to the recommendation service.
     private var selection: (rows: [ForYouItem], source: PickSource) {
-        let live = currentPicks
-        if !live.isEmpty { return (live, .current) }
-        let prior = previousPicks
-        if !prior.isEmpty { return (prior, .previous) }
-        let featured = visibleToday.filter { $0.topicSelected == true && filter.includes($0) }
-        if !featured.isEmpty { return (featured, .library) }
-        return (offlinePicks, .library)
+        var rows = currentPicks
+        var source = PickSource.current
+        if rows.isEmpty {
+            rows = previousPicks
+            source = .previous
+        }
+        if rows.isEmpty {
+            rows = visibleToday.filter { $0.topicSelected == true && filter.includes($0) }
+            source = .library
+        }
+        var ids = Set(rows.map(\.id))
+        var names = Set(rows.map { P01Topic.key($0.title) })
+        var images = Set<String>()
+        for n in rows.indices {
+            let cover = rows[n].p01CoverAsset
+            let event = rows[n].reference.kind == .localActivity
+            if images.contains(cover) {
+                let alternatives = P01Art.alternates(for: cover)
+                rows[n].p01StandIn = alternatives.first {
+                    !images.contains($0) && (!event || $0.hasPrefix("PushShelf"))
+                }
+            }
+            images.insert(rows[n].p01CoverAsset)
+        }
+        let options = offlinePicks
+        for item in options where rows.count < 3 {
+            guard !images.contains(item.p01CoverAsset), ids.insert(item.id).inserted,
+                  names.insert(P01Topic.key(item.title)).inserted else { continue }
+            images.insert(item.p01CoverAsset)
+            rows.append(item)
+        }
+        return (rows, source)
     }
 
     private var picks: [ForYouItem] { selection.rows }
+
+    // A reviewed guide opens its own public URL. Live topics preserve their
+    // complete authorization context. Only missing slots use on-device material.
+    private func visibleTopics(excluding cards: [ForYouItem]) -> [P01Topic] {
+        var topics = [P01Topic]()
+        var ids = Set(cards.map(\.id))
+        var names = Set(cards.map { P01Topic.key($0.title) })
+        var artwork = Set(cards.prefix(3).map(\.p01CoverAsset))
+        func add(_ topic: P01Topic) {
+            let title = P01Topic.key(topic.title)
+            let subtitle = topic.subtitle.map(P01Topic.key) ?? ""
+            guard topics.count < 3, !title.isEmpty, !names.contains(title),
+                  subtitle.isEmpty || !names.contains(subtitle), !ids.contains(topic.id) else { return }
+            var choice = topic
+            // Distinct illustrations are local stand-ins only. Never replace
+            // the artwork authenticated for a live edition.
+            if artwork.contains(choice.coverAsset) {
+                let candidates = P01Art.alternates(for: choice.coverAsset)
+                if let unused = candidates.first(where: { !artwork.contains($0) }) { choice.coverAsset = unused }
+            }
+            ids.insert(choice.id)
+            names.insert(title)
+            if !subtitle.isEmpty { names.insert(subtitle) }
+            artwork.insert(choice.coverAsset)
+            topics.append(choice)
+        }
+        for item in highlights(excluding: cards) where topics.count < 3 {
+            add(P01Topic(item: item))
+        }
+        if filter == .all || filter == .articles {
+            for guide in publicGuides where topics.count < 3 && !cards.contains(where: { $0.previewPage == guide.url }) {
+                add(P01Topic(guide: guide))
+            }
+        }
+        // Keep the daily rotation for returning readers. The P01 starter set
+        // is the first visit and empty-library fallback, not a daily delivery.
+        if (filter == .all || filter == .articles) && !history.recent.isEmpty {
+            let muted = (history.hiddenKeys ?? []) + Array(history.disliked ?? [])
+            let known = Set((cards + today).map { $0.reference.itemID })
+            for topic in PushEditorialTopic.discovery(on: feedDay) where topics.count < 3 {
+                let item = topic.preview(language)
+                guard !known.contains(topic.id), !excludedEditions.contains(item.reference.playbackKey),
+                      !muted.contains(where: { $0.hasPrefix("learning_card:" + topic.id + ":") })
+                else { continue }
+                add(P01Topic(item: item))
+            }
+        }
+        let options = offlinePicks
+        let candidates = Array(options.dropFirst(3)) + Array(options.prefix(3))
+        // Keep an illustration paired with its own starter when a public
+        // guide happens to use the same fallback thumbnail.
+        for item in candidates where topics.count < 3 && !artwork.contains(item.p01CoverAsset) {
+            add(P01Topic(item: item))
+        }
+        for item in candidates where topics.count < 3 {
+            add(P01Topic(item: item))
+        }
+        return topics
+    }
 
     private func receiveHomePush() {
         guard let destination = homePush else { return }
@@ -833,8 +975,10 @@ private struct ForYouPage: View {
             PushShelf(userID: userID, service: service, onUnauthorized: onUnauthorized)
         }
         .fullScreenCover(item: $selected) { route in
-            if let pick = route.item.localPick {
-                PushLocalReader(pick: pick, language: language, onExit: { selected = nil })
+            if let reading = route.item.p01Reading {
+                P01ReadingView(reading: reading, language: language, autoplay: route.listen, onExit: { selected = nil })
+            } else if let pick = route.item.localPick {
+                PushLocalReader(pick: pick, language: language, autoplay: route.listen, onExit: { selected = nil })
             } else {
                 detail(route)
             }
@@ -932,11 +1076,8 @@ private struct ForYouPage: View {
 
     private var content: some View {
         let (cards, origin) = selection
-        let guides = (filter == .all || filter == .articles) ? publicGuides.filter { guide in
-            !cards.contains { $0.previewPage == guide.url || $0.title == guide.title }
-        } : []
-        let topics = guides.isEmpty ? highlights(excluding: cards) : []
-        let mixedDates = origin != .current || (focusedItem != nil && homeFocus?.day != AlphaHomeDays().today)
+        let topics = visibleTopics(excluding: cards)
+        let mixedDates = origin == .previous || (focusedItem != nil && homeFocus?.day != AlphaHomeDays().today)
         let heading = origin == .previous ? language.copy("Recent picks", "近期推荐", "近期推薦")
             : mixedDates ? language.copy("For you", "推荐给您", "推薦給您")
             : language.copy("Today’s picks", "今日推荐", "今日推薦")
@@ -959,36 +1100,31 @@ private struct ForYouPage: View {
                     }
                 }.padding(.horizontal, 20).padding(.top, 4).padding(.bottom, 10)
             }.id(filter)
-            if !guides.isEmpty || !topics.isEmpty {
-                // This source is ordered by review date, not by the number of readers.
-                Text(!guides.isEmpty ? language.copy("Editor’s picks", "编辑精选", "編輯精選")
-                    : topics.first?.topicSelected == true ? language.copy("Hot topics", "热门话题", "熱門話題")
-                    : language.copy("Explore topics", "话题探索", "話題探索"))
-                    .font(NuriTheme.font(24, bold: true)).frame(minHeight: 34)
-                    .accessibilityAddTraits(.isHeader).padding(.leading, 22).padding(.top, 14).padding(.bottom, 12)
-                VStack(spacing: 7) {
-                    ForEach(guides.prefix(3), id: \.url) { guide in
-                        Link(destination: guide.url) {
-                            topicRow(guide.title, subtitle: guide.subtitle,
-                                     artwork: PushArtwork(primary: nil, page: guide.url, purpose: .citation))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityHint(language.copy("Open original article", "打开原文", "開啟原文"))
+            Text(language.copy("Hot topics", "热门话题", "熱門話題"))
+                .font(NuriTheme.font(24, bold: true)).frame(minHeight: 34)
+                .accessibilityAddTraits(.isHeader).padding(.leading, 22).padding(.top, 14).padding(.bottom, 13)
+            VStack(spacing: 7) {
+                ForEach(Array(topics.enumerated()), id: \.element.id) { index, topic in
+                    let art = PushArtwork(primary: topic.item?.image, page: topic.item?.previewPage ?? topic.url,
+                                          purpose: topic.item?.artworkPurpose ?? .cover,
+                                          edition: topic.item?.reference.edition,
+                                          sessionCover: topic.item?.sessionCover, fallbackAsset: topic.coverAsset)
+                    if let url = topic.url {
+                        Link(destination: url) { topicRow(topic.title, subtitle: topic.subtitle, artwork: art) }
+                            .buttonStyle(.plain)
+                            .accessibilityHint(language.copy("Open original article", "打开原文", "開啟原文"))
+                            .accessibilityIdentifier("push-topic-\(index)")
+                    } else if let item = topic.item {
+                        Button {
+                            selected = ReaderRoute(item: item, listen: item.localPick?.isAudio == true,
+                                                   bundledReading: item.reference.editorial != nil)
+                        } label: { topicRow(topic.title, subtitle: topic.subtitle, artwork: art) }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel([topic.title, topic.subtitle].compactMap { $0 }.joined(separator: ", "))
+                            .accessibilityIdentifier("push-topic-\(index)")
                     }
-                    ForEach(Array(topics.enumerated()), id: \.element.id) { index, item in
-                        Button { selected = ReaderRoute(item: item, listen: false) } label: {
-                            topicRow(item.topicTitle ?? item.title,
-                                     subtitle: item.topicQuestion ?? (item.topicTitle == nil ? item.summary : item.title),
-                                     artwork: PushArtwork(primary: item.image, page: item.previewPage,
-                                         purpose: item.artworkPurpose, edition: item.reference.edition,
-                                         sessionCover: item.sessionCover, fallbackAsset: item.reference.editorial?.cover))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel([item.topicTitle, item.topicQuestion ?? item.title].compactMap { $0 }.joined(separator: ", "))
-                        .accessibilityIdentifier("push-topic-\(index)")
-                    }
-                }.padding(.horizontal, 18)
-            }
+                }
+            }.padding(.horizontal, 18)
         }
         .foregroundStyle(NuriTheme.title)
         .padding(.bottom, 18)
@@ -996,6 +1132,7 @@ private struct ForYouPage: View {
 
 
     private func caption(_ item: ForYouItem, previous: Bool) -> String {
+        if let reading = item.p01Reading { return reading.caption(language) }
         if let local = item.localPick { return local.label(language) }
         var label = filter == .podcasts && item.hasPodcast == true
             ? language.copy("Podcast", "播客", "播客") : item.displayLabel(language)
@@ -1026,8 +1163,14 @@ private struct ForYouPage: View {
         } else {
             PushArtwork(primary: item.image, page: item.previewPage, purpose: item.artworkPurpose,
                         edition: item.reference.edition, sessionCover: item.sessionCover,
-                        fallbackAsset: item.reference.editorial?.cover)
+                        fallbackAsset: item.p01CoverAsset)
         }
+    }
+
+    private func pillTitle(_ item: ForYouItem, podcast: Bool) -> String {
+        if item.localPick?.isFilm == true { return language.copy("Play", "播放", "播放") }
+        if podcast || item.localPick?.isAudio == true { return language.copy("Podcast", "听播客", "聽播客") }
+        return language.copy("Listen", "听全文", "聽全文")
     }
 
     private func todayCard(_ item: ForYouItem, index: Int, previous: Bool) -> some View {
@@ -1070,11 +1213,15 @@ private struct ForYouPage: View {
             .accessibilityIdentifier("push-today-item-\(index)")
 
             HStack(spacing: 0) {
-                if (item.canListen || podcast) && service.aiAllowed {
+                if item.isBundled || ((item.canListen || podcast) && service.aiAllowed) {
                     Button { selected = ReaderRoute(item: item, listen: true, podcast: podcast, prior: previous) } label: {
                         HStack(spacing: 5) {
-                            Image("PushP01Listen").resizable().frame(width: 14.28, height: 13.68).frame(width: 16, height: 16)
-                            Text(podcast ? language.copy("Podcast", "听播客", "聽播客") : language.copy("Listen", "听全文", "聽全文")).font(NuriTheme.font(14).weight(.medium))
+                            if item.localPick?.isFilm == true {
+                                Image(systemName: "play.fill").font(.system(size: 12))
+                            } else {
+                                Image("PushP01Listen").resizable().frame(width: 14.28, height: 13.68).frame(width: 16, height: 16)
+                            }
+                            Text(pillTitle(item, podcast: podcast)).font(NuriTheme.font(14).weight(.medium))
                                 .lineLimit(1).minimumScaleFactor(0.8)
                         }
                         .foregroundStyle(Color(red: 65/255, green: 44/255, blue: 57/255))
@@ -1086,19 +1233,17 @@ private struct ForYouPage: View {
                 }
                 Spacer(minLength: 0)
 #if !NURI_PUBLIC
-                if item.localPick == nil {
-                    Button { bookmark = item } label: {
-                        Group {
-                            if saved { NuriIcon(name: "bookmark.fill", size: 24).foregroundColor(NuriTheme.title) }
-                            else { Image("PushP01Save").resizable().frame(width: 13.92, height: 18.72) }
-                        }.frame(width: 40, height: 40).background(.white.opacity(0.82), in: Circle())
-                            .shadow(color: ForYouColor.plum.opacity(0.07), radius: 7, y: 5)
-                            .frame(width: 44, height: 44).contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                        .accessibilityLabel(saved ? language.copy("Manage bookmark", "管理收藏", "管理收藏") : language.saved)
-                        .accessibilityAddTraits(saved ? .isSelected : [])
-                        .accessibilityIdentifier("push-today-bookmark-\(index)")
-                }
+                Button { bookmark = item } label: {
+                    Group {
+                        if saved { NuriIcon(name: "bookmark.fill", size: 24).foregroundColor(NuriTheme.title) }
+                        else { Image("PushP01Save").resizable().frame(width: 13.92, height: 18.72) }
+                    }.frame(width: 40, height: 40).background(.white.opacity(0.82), in: Circle())
+                        .shadow(color: ForYouColor.plum.opacity(0.07), radius: 7, y: 5)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .accessibilityLabel(saved ? language.copy("Manage bookmark", "管理收藏", "管理收藏") : language.saved)
+                    .accessibilityAddTraits(saved ? .isSelected : [])
+                    .accessibilityIdentifier("push-today-bookmark-\(index)")
 #endif
             }
             .padding(.leading, index == 1 ? 82 : 16).padding(.trailing, 10).padding(.top, 10)
@@ -2797,7 +2942,7 @@ private enum ForYouFont {
 private struct ForYouCover: View {
     let item: ForYouItem
     var body: some View {
-        PushArtwork(primary: item.image, page: item.previewPage, purpose: item.artworkPurpose, edition: item.reference.edition, sessionCover: item.sessionCover)
+        PushArtwork(primary: item.image, page: item.previewPage, purpose: item.artworkPurpose, edition: item.reference.edition, sessionCover: item.sessionCover, fallbackAsset: item.isBundled ? item.p01CoverAsset : nil)
             .saturation(item.hasEnded() ? 0 : 1)
     }
 }
@@ -2974,6 +3119,9 @@ private struct ForYouItem: Identifiable, Codable, Sendable {
     var hasPodcast: Bool?
     // On-device suggestions are never addresses on the server or history entries.
     var localPick: PushLocalPick?
+    var p01Reading: P01Reading?
+    // Display only. A change of category must not change a saved image.
+    var p01StandIn: String?
     var seenAt: Date = .now
     var deliveryID: String?
     var contentFingerprint: String?
@@ -2983,6 +3131,7 @@ private struct ForYouItem: Identifiable, Codable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case reference, title, summary, fullLength, topicSelected, topicTitle, topicQuestion, image, source, published
         case publicationDay, hasPublicationTime, recommendedAt, contentLanguage, hasNarration, hasPodcast, seenAt
+        case localPick, p01Reading
         case deliveryID, contentFingerprint, lastRecommendedAt, previewPage, activityEnd, endedByServer
 #if !NURI_PUBLIC
         case eventSource, shelfMinutes
@@ -3190,6 +3339,24 @@ private struct ForYouHistory: Codable {
     var revisions: [String: Int]?
     var reasonSets: [String: Set<String>]?
 #if !NURI_PUBLIC
+    // Only an explicit save places an offline pick on this account’s shelf.
+    // It can never appear in deliveries or create a server feedback record.
+    mutating func setBundled(_ item: ForYouItem, album: String?) {
+        guard item.isBundled else { return }
+        let key = item.shelfKey
+        var metadata = shelf ?? ShelfMetadata()
+        if let album {
+            guard metadata.contains(album) else { return }
+            if !saved.contains(where: { $0.shelfKey == key }) { saved.insert(item, at: 0) }
+            if metadata.savedAt[key] == nil { metadata.savedAt[key] = .now }
+            metadata.membership[key] = album
+        } else {
+            saved.removeAll { $0.shelfKey == key }
+            metadata.clear(key)
+        }
+        shelf = metadata
+    }
+
     // Old v1 rows decode without these optional fields. Never infer a delivery
     // or a bookmark time from a card fetch, article opening or migration.
     var shelf: ShelfMetadata?
@@ -7773,10 +7940,10 @@ private extension ForYouItem {
     var shelfKey: String { reference.link().key }
     var shelfAudio: Bool {
         // A feedback-only row can lack a synopsis. Resolve its text on demand.
-        reference.kind != .localActivity && reference.template != "U7" &&
+        !isBundled && reference.kind != .localActivity && reference.template != "U7" &&
             reference.template != "U6" && (hasNarration != false || canListen)
     }
-    var hasArt: Bool { sessionCover != nil || image != nil || previewPage != nil }
+    var hasArt: Bool { isBundled || sessionCover != nil || image != nil || previewPage != nil }
     var shelfTemplate: String {
         if let template = reference.template { return template }
         switch reference.kind {
@@ -7914,7 +8081,7 @@ private struct ShelfState {
             let key = saved.shelfKey
             guard keys.insert(key).inserted else { return nil }
             var item = saved
-            if let other = known[key] {
+            if !item.isBundled, let other = known[key] {
                 item = item.supplementing(from: other)
             }
             let id = metadata.membership[key].flatMap { metadata.contains($0) ? $0 : nil } ?? ShelfAlbum.inbox.id
@@ -8126,6 +8293,12 @@ private struct ShelfState {
                         return
                     }
                 }
+                if item.isBundled {
+                    var latest = current
+                    latest.setBundled(item, album: target)
+                    latest.persist(userID: userID)
+                    continue
+                }
                 let action = saving ? "save" : "unsave"
                 let request: PushFeedbackRequest
                 if let prior = previousRequest, prior.action == action, prior.link.key == link.key, prior.revision == revision {
@@ -8207,10 +8380,16 @@ private struct PushShelf: View {
         .tint(NuriTheme.accent)
         .fullScreenCover(item: $shelf.reader, onDismiss: { shelf.reload() }) { route in
             let queue = route.album.map { shelf.state.tracks(in: $0, oldestFirst: route.ascending) } ?? []
-            ForYouDetail(userID: shelf.userID, item: route.item, service: shelf.service, today: queue,
-                         albumID: route.album, albumOldestFirst: route.ascending,
-                         onHistoryChanged: { shelf.reload() }, onExit: { shelf.reader = nil },
-                         onUnauthorized: shelf.onUnauthorized)
+            if let reading = route.item.p01Reading {
+                P01ReadingView(reading: reading, language: shelf.language, autoplay: false, onExit: { shelf.reader = nil })
+            } else if let pick = route.item.localPick {
+                PushLocalReader(pick: pick, language: shelf.language, autoplay: false, onExit: { shelf.reader = nil })
+            } else {
+                ForYouDetail(userID: shelf.userID, item: route.item, service: shelf.service, today: queue,
+                             albumID: route.album, albumOldestFirst: route.ascending,
+                             onHistoryChanged: { shelf.reload() }, onExit: { shelf.reader = nil },
+                             onUnauthorized: shelf.onUnauthorized)
+            }
         }
         .task { await shelf.refreshFeedback() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in shelf.reload() }
@@ -9340,23 +9519,319 @@ private struct ShelfScrubber: View {
 }
 #endif
 
-// Self-contained activities. These never acquire server IDs, delivery dates or feedback records.
-private enum PushLocalPick: String, Sendable {
-    case activity, film, audio
+// Device-only editions. Their identifiers are scoped to the local shelf and
+// never act as URLs or authorized content IDs on the recommendation service.
+private enum P01Reading: String, Codable, CaseIterable, Sendable {
+    case conversation, story, pinwheel, firstBite, reread, cartoons
+
+    var cover: String {
+        switch self {
+        case .conversation: return "PushP01Cover0"
+        case .story: return "PushP01Cover1"
+        case .pinwheel: return "PushP01Cover2"
+        case .firstBite: return "PushP01Topic0"
+        case .reread: return "PushP01Topic1"
+        case .cartoons: return "PushP01Topic2"
+        }
+    }
+
+    func title(_ l: ForYouLanguage) -> String {
+        switch self {
+        case .conversation: return l.copy("Your baby babbles. What can you say back?", "宝宝咿呀学语时，怎么接话？", "寶寶咿呀學語時，怎麼接話？")
+        case .story: return l.copy("Just one more bedtime story?", "睡前故事，一定要再讲一遍吗？", "睡前故事，一定要再講一遍嗎？")
+        case .pinwheel: return l.copy("Make a spinning pinwheel together", "和孩子一起，做个会转的小风车", "和孩子一起，做個會轉的小風車")
+        case .firstBite: return l.copy("How do we prepare a first taste?", "第一口辅食怎么做？", "第一口輔食怎麼做？")
+        case .reread: return l.copy("How many times should we read it?", "睡前故事要讲几遍？", "睡前故事要講幾遍？")
+        case .cartoons: return l.copy("Tears when the cartoon ends?", "关掉动画片，孩子就哭？", "關掉動畫片，孩子就哭？")
+        }
+    }
+    func heading(_ l: ForYouLanguage) -> String {
+        switch self {
+        case .conversation: return l.copy("First sounds", "咿呀学语", "咿呀學語")
+        case .story: return l.copy("Reading together", "亲子共读", "親子共讀")
+        case .pinwheel: return l.copy("Crafts", "亲子手工", "親子手工")
+        case .firstBite: return l.copy("First foods", "宝宝辅食", "寶寶輔食")
+        case .reread: return l.copy("Bedtime", "睡前时光", "睡前時光")
+        case .cartoons: return l.copy("Big feelings", "情绪与沟通", "情緒與溝通")
+        }
+    }
+    func preview(_ l: ForYouLanguage) -> ForYouItem {
+        let ref = ForYouReference(kind: .personalized, itemID: "p01_" + rawValue,
+                                  template: self == .conversation ? "U2" : "U1")
+        return ForYouItem(reference: ref, title: title(l), fullLength: self == .conversation,
+                          topicTitle: heading(l), topicQuestion: title(l), contentLanguage: l.code,
+                          hasNarration: true, p01Reading: self)
+    }
+    func caption(_ l: ForYouLanguage) -> String {
+        if self == .conversation { return l.copy("Deep read · 6 min", "深度图文 · 6 分钟", "深度圖文 · 6 分鐘") }
+        if self == .story { return l.copy("Audio story · 2 min", "播客导读 · 2 分钟", "播客導讀 · 2 分鐘") }
+        let count = self == .pinwheel ? 2 : 1
+        return l.copy("Quick read · \(count) min", "快速短读 · \(count) 分钟", "快速短讀 · \(count) 分鐘")
+    }
+
+    func paragraphs(_ l: ForYouLanguage) -> [String] {
+        let en = l.code == "en"
+        let paragraphs: [String]
+        switch self {
+        case .conversation:
+            paragraphs = en ? P01Conversation.en : P01Conversation.zh
+        case .story:
+            paragraphs = en ? [
+                "The book closes. A small hand slides into the gap before the cover comes down. “Read it again.” Maybe you still have a little time. Maybe your eyes have already closed twice during the last page.",
+                "Try leaving the book shut for a moment. Ask, “Is there a bit you’d like to hear again?” Your child may point to a single picture. In our story, it’s the little bear peering through a window at night.",
+                "If there’s time, go back to that page and follow the picture. “The light is still on. Who do you think is awake?” Wait for a sound or a gesture. Let your child be the storyteller for a moment. Try saying the bear’s last line together in a whisper.",
+                "When you’re out of time, keep the part they love and shorten the ending. “I can’t read the whole book again tonight. Let’s tell the bear goodnight.” Tuck the closed book by the bed and let your child choose a word for the bear.",
+                "Here’s a little ending to try aloud. “One light in the window. One bear in the chair. One small yawn. The light goes out. Goodnight, little bear. The chair will still be there tomorrow.” Pause between the lines. Let the last line get a little quieter each time.",
+                "Tomorrow, start with the picture they picked. A bookmark can turn that last request of the evening into the first invitation of the next one."
+            ] : [
+                "书刚合上，一只小手就伸进了封面和扉页之间。“再讲一遍。”你看了一眼时间，刚才读到最后一页时，自己已经打了两个哈欠。",
+                "先别急着翻回第一页。把书放在膝盖上，轻声问一句：“刚才哪儿最好听？”孩子可能把书翻到中间，指着窗边那只穿条纹睡衣的小熊。原来最想等的，是小熊探出脑袋，看一眼月亮的那一刻。",
+                "如果还有一点时间，就从那扇窗开始。指着画面问：“灯还亮着，谁还没睡呀？”孩子学了一声小熊，你也跟着学一声。让他翻页，你来配音。轮到那句熟悉的话时，留出最后一个字，让他用声音、手势，或一个笑来接。",
+                "如果今天确实读不动了，也可以告诉他：“今晚读完了。你还想陪小熊一会儿，我们跟它说声晚安吧。”把大半本书留到明天，只再看一眼最喜欢的画面。孩子要是有些失望，就陪他坐一会儿。",
+                "现在可以试试这样收尾。读到每一行的末尾，稍微停一下，让自己的声音一点点轻下来。\n\n窗里有一盏小灯。\n椅子上有一只小熊。\n小熊打了一个小小的哈欠。\n月亮看见了，也打了一个哈欠。\n小灯熄了。晚安，小熊。\n明天醒来，椅子还在窗边。",
+                "最后，和孩子一起把书签夹在那一页，让他挑一个明天还想看的细节。第二天再翻开时，可以从这里开始：“昨晚小熊把拖鞋放在哪里了？”昨晚没读完的那一点期待，就有了着落。"
+            ]
+        case .pinwheel:
+            paragraphs = en ? [
+                "Set out a square of light paper, crayons and an age-appropriate pinwheel kit with an enclosed, snap-on hub. Pick a kit that fits your paper and follow its instructions. Keep cutting and assembly with an adult. If you don’t have the hub, try the paper wind game at the end instead.",
+                "Invite your child to choose two colors. Color opposite corners the same shade. Leave a little room in the middle for the hub. Ask, “Which color do you think we’ll see first when it turns?”",
+                "Fold one corner across to its opposite and open the paper again. Repeat with the other two corners. The creases cross in the middle. Have your child trace each road from a corner to the center with a finger.",
+                "The adult cuts along the creases from each corner toward the middle, stopping at the marks on the kit template. Keep the center intact. Put the scissors away and point out the four triangles.",
+                "Choose the same side of each triangle and gently curve that tip toward the middle. Keep the loops round. Following the kit directions, the adult fits the enclosed hub to the handle and checks that all parts are secured. Keep small parts and the assembly out of little hands.",
+                "Hold the handle yourself and move the wheel through the air, away from faces. Ask your child to call out a color and watch for it when the wheel stops. Try a slower sweep. What changes?",
+                "No kit? Hold a wide strip of paper by one end. Your child can wave a sheet of paper nearby as a fan. Take turns making a soft breeze, a gust and a quiet pause. Watch the strip together."
+            ] : [
+                "准备一张轻薄的正方形彩纸、彩笔，以及适龄、带封闭式卡扣转轴的儿童风车套件。先对照套件模板选好纸张大小。剪裁和组装都交给大人。手边没有转轴，可以直接玩最后的纸条风力游戏。",
+                "请孩子选两支喜欢的彩笔，在一对对角画上蓝色的小点，另一对对角画黄色的条纹。中间留一块空白，等一下要装转轴。猜猜看，风车转起来，哪种颜色最显眼？",
+                "把正方形对角折成三角形，用手掌压平，打开。再换另外两个角，对折，打开。纸上现在有两条交叉的折痕。让孩子伸出手指，顺着四条小路从角落走一走，看它们在哪里碰头。",
+                "请大人按套件模板，从四个角沿着折痕剪向中心。剪到模板的停止线就停下，留出完整的中心。收好剪刀，跟孩子一起数一数，现在纸上有几片三角形？",
+                "从最上面那片三角形开始，每片都取同一侧的尖角，轻轻弯向纸中间。让纸自然拱起，留出圆圆的弧度。孩子可以帮忙指一指，顺着同一个方向，下一个该找哪个角？",
+                "大人按套件说明把四个尖角和中心装到封闭转轴上，扣紧手柄，再检查各个部件有没有松动。小零件和正在组装的风车都放在幼儿够不到的地方。",
+                "大人拿稳手柄，让风车离脸远一些，在空气里轻轻划过。让孩子喊出一种颜色，等风车停下来再找它。下次把动作放慢一点，看看蓝点和黄条纹在什么时候能分得最清楚。",
+                "没有转轴也可以玩风。大人捏住一张宽纸条的一端，孩子拿另一张纸在旁边扇风。轮流试试小风、大风、一下子停住。听一听，纸条什么时候沙沙响，什么时候又安静地垂下来？"
+            ]
+        case .firstBite:
+            paragraphs = en ? [
+                "Around six months, look for readiness together with age. Can your baby sit upright with support, hold their head steady, open their mouth for food and swallow a soft taste? Ask your child’s clinician if you’re unsure.",
+                "For a carrot purée, wash and peel the carrot, cook it until very soft and blend it smooth. Add a little water if needed. Check the temperature. Start with a small taste of a single ingredient.",
+                "Keep your baby seated upright and stay with them as they eat. Offer the spoon and wait. If they turn away, pause. Save another taste for another day."
+            ] : [
+                "通常在宝宝约六个月时，可以结合这些表现考虑开始添加辅食。宝宝能在支撑下坐直、稳住头颈，看到食物愿意张嘴，也能把软糊咽下去。拿不准时，先和儿科医生聊聊。",
+                "以胡萝卜泥为例。洗净去皮，煮到能轻松压烂，再打成细腻的泥。太稠可以加少量水调匀。确认温度合适，第一次先给一点点单一食材的泥。",
+                "让宝宝坐直，大人全程在旁边看护。把勺子送到嘴边，停一下，等宝宝自己张嘴。宝宝转头了就停一停，改天再试也可以。"
+            ]
+        case .reread:
+            paragraphs = en ? [
+                "Try reading the same page three ways. First, read it straight through. Then let your child find a tiny detail you missed. Finally, switch roles and let them tell you what happens.",
+                "You don’t have to do all three tonight. Pick the version that fits the time you have. Mark the page so the next reading starts with something your child chose."
+            ] : [
+                "一本书可以有好几种读法。第一遍跟着故事走。再翻开时，请孩子找一个你没看到的小细节。比如，月亮出来以后，窗台上的小猫去哪儿了？第三次换孩子来讲，你负责给小猫配音。",
+                "不用一晚讲完三遍。睡前时间短，就挑一种读法，最后请孩子选一页夹上书签。明晚从他选的地方开始。"
+            ]
+        case .cartoons:
+            paragraphs = en ? [
+                "Before the episode starts, agree on the stopping point and turn off autoplay. As the credits approach, offer one small job. “Can you wave goodbye to the bear?”",
+                "If there are tears, sit close. “You wanted to see what happens next. It’s hard to stop.” Keep the screen off. When your child is ready, offer two ways to carry the story on. Walk like the bear or draw its house together."
+            ] : [
+                "开播前先约好停在哪一集，关掉自动连播。快到片尾时，给孩子一个可以参与的收尾动作：“小熊要回家了，你想跟它挥挥手吗？”",
+                "孩子哭了，先靠近一点。“你还想知道小熊后来怎么了，现在停下来真舍不得。”屏幕先保持关闭。等孩子愿意，再给两个选择，学小熊走去洗手，或者一起画一画它住的小房子。"
+            ]
+        }
+        guard l.code == "zh-TW" else { return paragraphs }
+        return paragraphs.map { $0.applyingTransform(.init("Simplified-Traditional"), reverse: false) ?? $0 }
+    }
+}
+
+private enum P01Conversation {
+    static let zh = [
+        "早上拉开窗帘，宝宝望着窗户，嘴里冒出一声“啊”。你也轻轻回一声“啊”，顺着他的目光看过去。“亮起来啦。”说到这里，先停一停。要是他又拖长了声音“啊——”，你也可以跟着拖长一点。“啊——好亮呀。”\n\n也许你刚说完，宝宝就扭过头，盯着你拉窗帘的那只手。他看得入神的，可能是那几根动来动去的手指。你把手摊开，朝他挥一挥。“你在看我的手呀？”他伸出小手来够，你就把手送过去。“给你，抓住了。”窗外有什么，等一会儿再聊也可以。\n\n有时候我们听见一声“啊”，很想立刻猜对宝宝要说什么。是想看看外面吗？想让我抱吗？是不是还困？几个问题问完，自己也有点着急。下次可以试着少猜一点，就把眼前两个人都看得见的事说出来。比如“你的小手伸过来了”，说完看看他接下来做什么。这时你要是也想说话，试着先听完他嘴里那串有高有低、还没说完的小声音。\n\n如果宝宝只是握着你的手，安安静静地看了一会儿，就陪他看一会儿。等他松开手，你要去洗漱了，照常告诉他“我去洗脸啦”。这段早安的话，到这里就很圆满。",
+        "给宝宝穿袜子，一只脚刚套进去，另一只脚一蹬，袜子又掉了。宝宝咧开嘴，发出一串“哒哒哒”。你捡起袜子，也学着他的节奏说“哒哒哒，掉啦”。他低头去找，你把袜子举到他看得见的地方。“在这儿呢。”\n\n这一回，你可以把刚才的小插曲变成一个两个人都熟悉的小游戏。把袜子放到脚趾边，轻轻说“这只小脚……”，把后半句留一留。他要是正好蹬了一下腿，你就顺势接上“跑掉啦”。要是他把脚往前送了送，那就换一句“来啦，穿进去啦”。要是两只脚都不动，你就用手里的袜子轻轻碰一下他的脚心，“你好呀，小脚丫”。\n\n同样的开头，宝宝每次接的都可能不一样。上一回他笑得直蹬腿，这回却伸手去摸袜口。你可以捏住袜子的一边，让他摸摸另一边。“你摸到这条边了。软软的。”等他摸够了，再接着穿。没必要为了逗出刚才那声笑，把袜子脱下来重演一遍。\n\n赶着出门的时候，哪有工夫等一只小脚慢慢做决定。你照样可以一边穿一边接话。他哼一声，你应一声“嗯，听见啦，还差一只”。穿好后拍拍两只小脚，“齐啦，咱们走”。有时，忙里腾出来的这一句话，已经够你们聊上一小轮了。",
+        "吃过饭，你坐在宝宝身边擦桌子。抹布从左边擦到右边，宝宝的眼睛也跟着挪，忽然来了声“呜”。你一边擦一边跟他说“呜——，开过去了”。再往回擦时说“又开回来啦”。擦到他面前，你的手停住，听听他还有没有下半句。\n\n如果他又“呜”了一声，你可以把抹布当成一辆小车，再开一趟。要是他垂下眼睛，伸手拍了两下桌面，就把话头交给这两下响声。你也用指尖轻轻敲两下，“咚，咚”。然后把手放平，等等看。他敲一下，你回一下。他敲得很轻，你的声音也放轻一点。要是你们俩恰好同时敲了一下，你还可以笑着接上一句“这回咱俩敲到一块儿啦”。\n\n玩到这里，很容易顺口说出“再来一个，给我听听”。试试把这句话换成“刚才那一下好响呀”。宝宝抬头看你，你就笑着和他对视一会儿。下一声也许是从嘴里发出来的，也许还是从手底下传来的。都能接。\n\n桌子擦好了，宝宝却还在兴头上，你也该去收拾碗筷了。可以把这一轮说完，“咚咚，我也听到了。桌子擦干净了，我去放碗。”走了两步，身后又传来一声“呜”，你隔着几步应一句“呜，小车回家喽”。",
+        "傍晚出门走一圈，一辆蓝色的车从面前慢慢开过去。宝宝转过头，冲着车尾的方向连喊了两声“巴，巴”。你也朝那边看看。“巴，巴。那辆蓝车开过去了。”你们一起望着车子拐过街角，等它看不见了，再轻轻说一声“转弯了”。\n\n这时身边的人也许会笑着说“听，他在叫爸爸呢”。你也觉得很像。先把这份高兴留着，看看宝宝正把脸转向谁。如果他回头看爸爸，爸爸就应一句“哎，我在这儿”。如果他仍然望着街角，爸爸也可以和他一起找找，“你还在看那边呀”。\n\n同一串声音，放在不同的时刻，你接的话可以完全不同。等车的时候，听见“巴巴”，你说“咱们等下一辆”。走到树下，他仰起脸又来了一串“巴巴”，这次你可以抬起头，“上面有片叶子在动呢”。风停了，叶子静下来。你们仰着头等一小会儿，风一来，你又有话说了。“看，又动了！”不用把整段散步都花在确认刚才那个音上。\n\n有一天你很累，实在想不出还能说点什么。那就顺着他看的方向，也安静地看一眼。他回头找你，你点点头，“嗯，我也看见了”。等到下一辆车真的出现，兴许你会比他还早一点开口，“哎，又来了一辆”。",
+        "睡前翻一本你们看过好多遍的图画书。翻到小猫躲在椅子底下那一页，宝宝伸手按住书，嘴里轻轻念着“咪咪咪”。你凑近一点，也小声说“咪咪。你找到小猫啦”。先让书停在这一页，看看他的小手接下来会落在哪儿。\n\n他摸摸猫耳朵，你就说“尖尖的耳朵”。他把手掌盖在小猫脸上，你压低声音，“咦，小猫呢？”等小手移开，再笑着说“在这里呀”。要是他又盖住，照着刚才的话再来一次也很好。你已经知道答案了，他却可能还很喜欢两个人一起等小猫露面的那一刻。\n\n也有些晚上，他对小猫没什么兴趣，只想把这页翻过去，又翻回来。你可以跟着翻页的动作说“走啦，回来啦”。翻到第三回，试着只说前半句。你说“走啦”，他翻回来，望着你笑。那你就把后半句补上，“回来啦”。一个人说了话，另一个人动了动手，你们把这句话一起说完了。\n\n合上书，宝宝靠在你怀里，没头没尾地又来了一声“咪”。你知道刚才你们一起看过什么，可以轻轻回他一句“小猫也要睡了”。如果他接着还在咿咿呀呀，就再听一小会儿。最后那一声，留给他也很好。"
+    ]
+
+    static let en = [
+        "You open the curtains in the morning. Your baby looks toward the window and gives you a little “Ah.” Try a soft “Ah” of your own. Look over there together. “It’s bright in here.” Pause for a moment. If you hear a longer “Aaaaah,” you can stretch yours out, too. “Aaaaah. So bright.”\n\nThen your baby turns to look at the hand you used to pull the curtain. Maybe those wiggling fingers were the interesting part all along. Open your hand and give a little wave. “Are you watching my hand?” When a small hand reaches for yours, bring yours a little closer. “Here you go. You got me.” The view outside can wait.\n\nIt’s tempting to try to solve that first “Ah” on the spot. Do you want to look outside? Do you want me to pick you up? Are you still sleepy? Three questions in, you might feel a little rushed yourself. Try saying one thing you can both see. “You’re reaching for me.” Then see what your baby does next.\n\nIf your baby just holds your hand and gazes at it for a while, spend a minute looking together. When those fingers let go and you’re ready to get washed up, say what you usually say. “I’m going to wash my face.” That’s a lovely place to finish your morning chat.",
+        "You’ve just pulled a sock over one little foot when the other foot kicks it right off. Your baby grins and lets out a string of “Da da da.” Pick up the sock and borrow that rhythm. “Da da da. Off it goes!” Your baby looks down to find it. Hold it up where it’s easy to see. “Here it is.”\n\nYou could turn that tiny mishap into a game. Bring the sock up to your baby’s toes. Start with “This little foot…” and leave the end of the sentence open. If the foot kicks away, finish with “Got away!” If it nudges forward, try “Here it comes. Right into the sock.”\n\nThe beginning can stay the same even when the rest of the game changes. A minute ago your baby was laughing and kicking. Now a finger is exploring the cuff. Hold one side and leave the other within reach. “You found the edge. It’s soft.” When your baby is done feeling it, pull the sock on. There’s no need to pull it off again just to get another laugh.\n\nSome mornings you’re already late. Keep getting dressed. When your baby makes a sound, answer with “Mm, I hear you. One more sock.” Give those two feet a pat. “All set. Let’s go.” You’ve managed a little back and forth on the way out the door.",
+        "After lunch, you sit beside your baby to wipe the table. A pair of eyes follows the cloth all the way across. Then you hear an “Ooooo.” Give the cloth a voice as it travels. “Ooooo, off it goes.” On the way back, try “Here it comes again.” Stop your hand in front of your baby and listen for the rest.\n\nIf you hear another “Ooooo,” pretend the cloth is a little car and take it for one more spin. Or your baby might look down and pat the table twice. Pick up those two beats instead. Tap twice with your fingertips. “Tap, tap.” Rest your hand on the table and wait. One tap from your baby, one from you. If the next one is very quiet, you can make yours quiet, too.\n\nIt’s easy to slip into “Do that again for me!” Try “That was a loud one!” If your baby looks up, smile and meet those eyes for a moment. The next sound might come from a mouth or from a hand on the table. You can answer either one.\n\nThe table is clean, your baby is still having fun, and the dishes need to go back to the kitchen. Finish the round. “Tap, tap. I heard that. Time to put the bowls away.” If you hear an “Ooooo” behind you, call back over your shoulder. “Ooooo, the car’s heading home.”",
+        "On an evening walk, a blue car rolls slowly past you. Your baby turns toward the back of the car and calls out twice. “Ba! Ba!” Look that way, too. “Ba, ba. There goes the blue car.” Watch it together until it disappears around the corner. “It turned.”\n\nSomeone beside you might say, “Listen, I think that was Papa!” It sounded a lot like that to you, too. Enjoy the moment and see where your baby turns next. A glance back at Papa could be his cue to say, “Hi, I’m right here.” If those eyes are still on the corner, Papa can look down the street, too. “You’re still looking over there.”\n\nThe same sounds can get quite different answers as you walk along. While you’re watching traffic, you hear “Ba ba” and say, “Let’s wait for the next one.” Under a tree, your baby tips their head back and starts up again. “Ba ba ba.” Look up. “There’s a leaf moving up there.” The breeze dies down. Wait together for it to pick up again. “Look, there it goes!” You can spend the walk enjoying what catches your eye together and leave the mystery of that first sound for another day.\n\nOn a tired day, you might be out of things to say. Just look where your baby is looking. When your baby turns back, nod. “Mm, I saw it, too.” By the time the next car appears, you might be the first to speak. “Oh, here comes another one.”",
+        "At bedtime you open a picture book you’ve read together a hundred times. On the page where a kitten hides under a chair, your baby presses a hand against the book and murmurs, “Mee mee mee.” Lean in and whisper, “Mee mee. You found the kitten.” Stay on that page and see where that little hand lands next.\n\nA finger brushes the kitten’s ear. “Pointy ears.” A palm covers the kitten’s face. Lower your voice. “Oh, where’s the kitten?” When the hand lifts, smile. “There you are!” If the kitten disappears again, you can use the very same words. You know how it ends. Your baby may still love the moment when you’re both waiting for the kitten to peek out.\n\nTonight your baby might just want to turn the page and flip it back. Give those movements a few words. “Gone. Back again.” The third time, try saying only the first part. You say “Gone.” Your baby turns the page back and grins at you. You finish with “Back again.” Between your voice and that little hand, you’ve made a sentence together.\n\nYou close the book. Snuggled against you, your baby offers one last “Mee.” You know what you’ve just been looking at together. “The kitten’s going to sleep, too.” If there’s more to say, listen for a little while. Your baby can have the last word."
+    ]
+}
+
+private struct P01ReadingView: View {
+    let reading: P01Reading
+    let language: ForYouLanguage
+    let autoplay: Bool
+    let onExit: () -> Void
+    @Environment(\.scenePhase) private var phase
+    @StateObject private var voice = PushLocalVoice()
+    @State private var started = false
+
+    private func play() {
+        voice.play(reading.paragraphs(language).flatMap { $0.components(separatedBy: "\n\n") }, language: language)
+    }
+    private func beginIfNeeded() {
+        guard autoplay, !started, phase == .active else { return }
+        started = true
+        play()
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            PushNavigationRow(title: language.pageTitle, label: language.copy("Back", "返回", "返回"),
+                              identifier: "push-local-back") {
+                voice.stop()
+                onExit()
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack {
+                        Text(reading.caption(language))
+                            .font(NuriTheme.font(13)).foregroundStyle(NuriTheme.secondary)
+                        Spacer()
+                        Button {
+                            if voice.speaking { voice.stop() } else { play() }
+                        } label: {
+                            Label(voice.speaking ? language.copy("Stop", "停止", "停止")
+                                  : language.copy("Listen", "听全文", "聽全文"),
+                                  systemImage: voice.speaking ? "stop.fill" : "headphones")
+                                .font(NuriTheme.font(14)).padding(.horizontal, 12).padding(.vertical, 8)
+                                .background(.white.opacity(0.75), in: Capsule())
+                                .frame(minHeight: 44)
+                        }.buttonStyle(.plain).accessibilityIdentifier("p01-local-listen")
+                    }
+                    if voice.unavailable {
+                        Text(language.copy("No voice installed for this language.", "设备上没有此语言的语音。", "裝置上沒有此語言的語音。"))
+                    }
+                    Text(language.copy("Nuri collection", "Nuri 常备内容", "Nuri 常備內容"))
+                        .font(NuriTheme.font(13)).foregroundStyle(NuriTheme.secondary)
+                    Text(reading.title(language)).font(NuriTheme.font(30, bold: true, serif: true))
+                        .foregroundStyle(NuriTheme.title).accessibilityAddTraits(.isHeader)
+                    Color.clear.aspectRatio(7.0/4.0, contentMode: .fit)
+                        .overlay { Image(reading.cover).resizable().scaledToFill() }
+                        .clipShape(RoundedRectangle(cornerRadius: 20)).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 20) {
+                        ForEach(Array(reading.paragraphs(language).enumerated()), id: \.offset) { index, paragraph in
+                            if index != 0 && reading == .conversation { Divider() }
+                            Text(paragraph).lineSpacing(6).fixedSize(horizontal: false, vertical: true)
+                        }
+                        if reading == .firstBite,
+                           let url = URL(string: "https://www.cdc.gov/infant-toddler-nutrition/foods-and-drinks/when-what-and-how-to-introduce-solid-foods.html") {
+                            Link(language.copy("CDC · Introducing solid foods", "CDC · 如何添加辅食", "CDC · 如何添加副食品"), destination: url)
+                                .font(NuriTheme.font(14)).foregroundStyle(NuriTheme.accent)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(18)
+                        .background { ForYouSurface(radius: 24) }
+                }.padding(20)
+            }
+        }
+        .font(NuriTheme.font(16)).foregroundColor(NuriTheme.ink)
+        .background { ForYouBackdrop(asset: "PushUnifiedBackdrop") }
+        .onAppear { beginIfNeeded() }
+        .onDisappear { voice.stop() }
+        .onChange(of: phase) { state in
+            if state == .active { beginIfNeeded() } else { voice.stop() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
+            if (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue {
+                voice.stop()
+            }
+        }
+    }
+}
+
+private enum PushLocalPick: String, Sendable, CaseIterable, Codable {
+    case audio, echo, bearStory, picnic, hello, soup
+    case film, stack, wind, slide, sprout, bear
+    case activity, mirror, pattern, picture, goodbye, colors
+
+    static func library(_ filter: PushFilter) -> [Self] {
+        // Hero cards first, followed by three topic rows.
+        switch filter {
+        case .podcasts: return [.audio, .echo, .bearStory, .picnic, .hello, .soup]
+        case .videos: return [.film, .stack, .wind, .slide, .sprout, .bear]
+        case .events: return [.activity, .mirror, .pattern, .picture, .goodbye, .colors]
+        case .all, .articles: return []
+        }
+    }
+
+    var isAudio: Bool { Self.library(.podcasts).contains(self) }
+    var isFilm: Bool { Self.library(.videos).contains(self) }
+
+    var coverAsset: String {
+        switch self {
+        case .audio: return "PushP01Cover1"
+        case .echo: return "PushShelfCover2"
+        case .bearStory: return "PushShelfCover7"
+        case .picnic: return "PushShelfCover5"
+        case .hello: return "PushShelfCover6"
+        case .soup: return "PushShelfCover1"
+        case .film: return "PushShelfCover3"
+        case .stack: return "PushShelfCover0"
+        case .wind: return "PushShelfCover4"
+        case .slide: return "PushShelfCover8"
+        case .sprout: return "PushShelfCover5"
+        case .bear: return "PushShelfCover7"
+        case .activity: return "PushShelfCover1"
+        case .mirror: return "PushShelfCover2"
+        case .pattern: return "PushShelfCover0"
+        case .picture: return "PushP01Topic1"
+        case .goodbye: return "PushShelfCover6"
+        case .colors: return "PushShelfCover4"
+        }
+    }
+
+    func heading(_ l: ForYouLanguage) -> String {
+        switch self {
+        case .audio: return l.copy("Rain sounds", "听见雨声", "聽見雨聲")
+        case .echo: return l.copy("Rhythm", "节奏游戏", "節奏遊戲")
+        case .bearStory: return l.copy("Bedtime story", "睡前故事", "睡前故事")
+        case .picnic: return l.copy("Guess the sound", "听声猜猜", "聽聲猜猜")
+        case .hello: return l.copy("First words", "开口表达", "開口表達")
+        case .soup: return l.copy("Pretend play", "想象厨房", "想像廚房")
+        case .film: return l.copy("Peekaboo", "躲猫猫", "躲貓貓")
+        case .stack: return l.copy("Counting", "一起数数", "一起數數")
+        case .wind: return l.copy("Fast and slow", "快与慢", "快與慢")
+        case .slide: return l.copy("Motion", "追踪运动", "追蹤運動")
+        case .sprout: return l.copy("Growing things", "观察自然", "觀察自然")
+        case .bear: return l.copy("Feelings", "看懂表情", "看懂表情")
+        case .activity: return l.copy("Shape hunt", "寻找形状", "尋找形狀")
+        case .mirror: return l.copy("Mirror game", "镜子游戏", "鏡子遊戲")
+        case .pattern: return l.copy("Patterns", "寻找规律", "尋找規律")
+        case .picture: return l.copy("Shared reading", "亲子共读", "親子共讀")
+        case .goodbye: return l.copy("Goodbye ritual", "告别练习", "告別練習")
+        case .colors: return l.copy("Color search", "寻找颜色", "尋找顏色")
+        }
+    }
+
+    func label(_ l: ForYouLanguage) -> String {
+        if isFilm { return l.copy("Animated short", "亲子短片", "親子短片") }
+        if isAudio { return l.copy("Family audio", "亲子音频", "親子音訊") }
+        return l.copy("Family activity", "居家亲子活动", "居家親子活動")
+    }
 
     func title(_ l: ForYouLanguage) -> String {
         switch self {
         case .activity: return l.copy("A shape hunt at home", "在家找一找，哪里藏着圆？", "在家找一找，哪裡藏著圓？")
         case .film: return l.copy("Where did the star hide?", "小星星躲在哪朵云里？", "小星星躲在哪朵雲裡？")
         case .audio: return l.copy("Make a tiny rainstorm", "听一听，小雨变大雨", "聽一聽，小雨變大雨")
-        }
-    }
-
-    func label(_ l: ForYouLanguage) -> String {
-        switch self {
-        case .activity: return l.copy("Family activity", "居家亲子活动", "居家親子活動")
-        case .film: return l.copy("Animated short", "亲子短片", "親子短片")
-        case .audio: return l.copy("Listening game", "亲子音频", "親子音訊")
+        case .echo: return l.copy("Can you echo my claps?", "谁来接住我的拍手声？", "誰來接住我的拍手聲？")
+        case .bearStory: return l.copy("A pillow for Bear", "小熊的枕头去哪儿了？", "小熊的枕頭去哪裡了？")
+        case .picnic: return l.copy("Who came to our picnic?", "野餐垫旁来了谁？", "野餐墊旁來了誰？")
+        case .hello: return l.copy("Three ways to say hello", "三种不一样的你好", "三種不一樣的你好")
+        case .soup: return l.copy("Stir a pot of pumpkin soup", "一起煮一锅南瓜汤", "一起煮一鍋南瓜湯")
+        case .stack: return l.copy("How tall can our tower grow?", "积木塔能搭多高？", "積木塔能搭多高？")
+        case .wind: return l.copy("What makes the pinwheel turn?", "风车什么时候转得快？", "風車什麼時候轉得快？")
+        case .slide: return l.copy("Where will the ball roll?", "小球会滚到哪里？", "小球會滾到哪裡？")
+        case .sprout: return l.copy("What grows after the rain?", "下过雨，什么冒出来了？", "下過雨，什麼冒出來了？")
+        case .bear: return l.copy("How does Bear feel?", "小熊的表情变了吗？", "小熊的表情變了嗎？")
+        case .mirror: return l.copy("Can you copy my moves?", "你能变成我的镜子吗？", "你能變成我的鏡子嗎？")
+        case .pattern: return l.copy("What comes after the blue block?", "蓝积木后面该放哪一块？", "藍積木後面該放哪一塊？")
+        case .picture: return l.copy("Make up a new ending", "给绘本换个结局", "給繪本換個結局")
+        case .goodbye: return l.copy("Invent a secret goodbye", "一起设计告别暗号", "一起設計告別暗號")
+        case .colors: return l.copy("How many colors can you find?", "房间里藏着几种颜色？", "房間裡藏著幾種顏色？")
         }
     }
 
@@ -9383,105 +9858,338 @@ private enum PushLocalPick: String, Sendable {
                 l.copy("Behind the right cloud!", "在右边这朵云后面！", "在右邊這朵雲後面！"),
                 l.copy("Behind the middle cloud!", "在中间这朵云后面！", "在中間這朵雲後面！")
             ]
+        case .echo:
+            return [
+                l.copy("Clap once, then leave a little space for an echo.", "拍一下手，留一点空白，等一等回声。", "拍一下手，留一點空白，等一等回聲。"),
+                l.copy("Your turn. Can you make that one clap come back?", "换你啦。能把刚才那一下拍手声送回来吗？", "換你啦。能把剛才那一下拍手聲送回來嗎？"),
+                l.copy("Now try a pair. Clap, clap. Let the echo answer.", "再试试两下，啪，啪。听听回声怎么答。", "再試試兩下，啪，啪。聽聽回聲怎麼答。"),
+                l.copy("Make up a rhythm of your own. This time, your grown-up is the echo.", "现在你来编一段节奏，这次让大人当你的回声。", "現在你來編一段節奏，這次讓大人當你的回聲。")
+            ]
+        case .bearStory:
+            return [
+                l.copy("Bear put on his pajamas. But where was his little blue pillow?", "小熊换上睡衣。咦，蓝色的小枕头呢？", "小熊換上睡衣。咦，藍色的小枕頭呢？"),
+                l.copy("He peeked under the bed. A pair of slippers peeked back.", "他往床底下一瞧，一双小拖鞋也在瞧他。", "他往床底下一瞧，一雙小拖鞋也在瞧他。"),
+                l.copy("A blue corner poked out from under his blanket. What could it be?", "被子底下露出一个蓝色的小角。你猜那是什么？", "被子底下露出一個藍色的小角。你猜那是什麼？"),
+                l.copy("His pillow! Bear tucked it under his cheek and whispered, good night.", "是枕头！小熊把脸轻轻贴上去，小声说，晚安。", "是枕頭！小熊把臉輕輕貼上去，小聲說，晚安。")
+            ]
+        case .picnic:
+            return [
+                l.copy("We spread out our picnic blanket. Something chirps in the tree. Who is it?", "我们铺好了野餐垫。树上传来叽叽喳喳的声音，谁来了？", "我們鋪好了野餐墊。樹上傳來嘰嘰喳喳的聲音，誰來了？"),
+                l.copy("A bird! Now listen by the pond. Ribbit, ribbit.", "是小鸟！再听听池塘边，呱，呱。", "是小鳥！再聽聽池塘邊，呱，呱。"),
+                l.copy("A frog! A soft buzz passes over the flowers. What could that be?", "是青蛙！花丛上方传来轻轻的嗡嗡声，又是谁呢？", "是青蛙！花叢上方傳來輕輕的嗡嗡聲，又是誰呢？"),
+                l.copy("A bee. Now you make a sound, and we will guess who else came along.", "是蜜蜂。现在你来学个声音，让我们猜猜还有谁来野餐。", "是蜜蜂。現在你來學個聲音，讓我們猜猜還有誰來野餐。")
+            ]
+        case .hello:
+            return [
+                l.copy("Imagine a friend at the door. Say hello in a tiny mouse voice.", "想象朋友站在门口。用小老鼠细细的声音说，你好。", "想像朋友站在門口。用小老鼠細細的聲音說，你好。"),
+                l.copy("Now say hello slowly, like a sleepy bear.", "现在学学刚睡醒的小熊，慢慢地说，你好。", "現在學學剛睡醒的小熊，慢慢地說，你好。"),
+                l.copy("Can you say hello without making a sound?", "如果不出声，你会怎么打招呼？", "如果不出聲，你會怎麼打招呼？"),
+                l.copy("A wave works too. Which hello will you use next time?", "挥挥手也可以。下次见面，你想用哪种方式打招呼？", "揮揮手也可以。下次見面，你想用哪種方式打招呼？")
+            ]
+        case .soup:
+            return [
+                l.copy("Imagine a big orange pumpkin. Draw its round belly in the air.", "想象一个橙色的大南瓜，在空中画出它圆滚滚的肚子。", "想像一個橙色的大南瓜，在空中畫出它圓滾滾的肚子。"),
+                l.copy("Our pretend pot is bubbling. Can you make a bubbling sound?", "想象中的小锅开始冒泡了。你能学学咕嘟咕嘟的声音吗？", "想像中的小鍋開始冒泡了。你能學學咕嘟咕嘟的聲音嗎？"),
+                l.copy("Pick up an imaginary spoon. Stir slowly, one circle, two circles.", "拿起想象中的勺子，慢慢搅，一圈，两圈。", "拿起想像中的湯匙，慢慢攪，一圈，兩圈。"),
+                l.copy("Who gets the first bowl? Tell them what you made.", "第一碗想送给谁？告诉他，你今天煮了什么。", "第一碗想送給誰？告訴他，你今天煮了什麼。")
+            ]
+        case .stack:
+            return [
+                l.copy("One red block lands on the ground.", "红积木落地，一块。", "紅積木落地，一塊。"),
+                l.copy("A yellow block on top makes two.", "黄色叠上去，两块。", "黃色疊上去，兩塊。"),
+                l.copy("Here comes the third! Point to the top block.", "第三块来了！指一指，哪一块在最上面？", "第三塊來了！指一指，哪一塊在最上面？")
+            ]
+        case .wind:
+            return [
+                l.copy("A breeze turns the pinwheel slowly.", "微风吹来，风车慢慢转。", "微風吹來，風車慢慢轉。"),
+                l.copy("The wind picks up. Watch the yellow blade speed up!", "风变大了。看，黄色叶片转得好快！", "風變大了。看，黃色葉片轉得好快！"),
+                l.copy("The wind fades. Where does the yellow blade stop?", "风渐渐停了。黄色叶片停在哪儿了？", "風漸漸停了。黃色葉片停在哪裡了？")
+            ]
+        case .slide:
+            return [
+                l.copy("A ball waits at the top of the slide.", "小球停在滑梯顶上。", "小球停在溜滑梯頂上。"),
+                l.copy("Follow the ball as it rolls downhill.", "跟着小球，看它往下滚。", "跟著小球，看它往下滾。"),
+                l.copy("It rolls into the grass and slows to a stop.", "小球滚到草地上，慢慢停住了。", "小球滾到草地上，慢慢停住了。")
+            ]
+        case .sprout:
+            return [
+                l.copy("Raindrops patter on the soil.", "小雨点落在泥土上。", "小雨點落在泥土上。"),
+                l.copy("A green shoot reaches up.", "绿色的小芽向上长。", "綠色的小芽向上長。"),
+                l.copy("Two leaves open. Can you see the flower?", "两片叶子打开了。看见花朵了吗？", "兩片葉子打開了。看見花朵了嗎？")
+            ]
+        case .bear:
+            return [
+                l.copy("Bear looks sad. Look at the corners of his mouth.", "小熊有点难过。看看他的嘴角。", "小熊有點難過。看看他的嘴角。"),
+                l.copy("A heart floats closer. Bear opens his eyes wide.", "一颗爱心飘过来，小熊睁大了眼睛。", "一顆愛心飄過來，小熊睜大了眼睛。"),
+                l.copy("Bear smiles. Can you copy his smile?", "小熊笑了。你能学学他的笑脸吗？", "小熊笑了。你能學學他的笑臉嗎？")
+            ]
+        case .mirror:
+            return [
+                l.copy("Sit facing each other. Raise one hand slowly.", "面对面坐好，慢慢举起一只手。", "面對面坐好，慢慢舉起一隻手。"),
+                l.copy("Let your child mirror you. Try a wave and a funny face.", "请孩子当镜子，跟你挥挥手，做个鬼脸。", "請孩子當鏡子，跟你揮揮手，做個鬼臉。"),
+                l.copy("Trade places. Let your child lead while you copy.", "交换角色。孩子带头做动作，你跟着学。", "交換角色。孩子帶頭做動作，你跟著學。")
+            ]
+        case .pattern:
+            return [
+                l.copy("Draw a red square and a blue square side by side.", "在纸上并排画一块红积木和一块蓝积木。", "在紙上並排畫一塊紅積木和一塊藍積木。"),
+                l.copy("Repeat the pair and leave a space. Ask what color comes next.", "再照样画一组，留个空位。下一块是什么颜色？", "再照樣畫一組，留個空位。下一塊是什麼顏色？"),
+                l.copy("Fill the gap together. Let your child choose two new colors.", "一起补上空位，再请孩子选两种新颜色接着画。", "一起補上空位，再請孩子選兩種新顏色接著畫。")
+            ]
+        case .picture:
+            return [
+                l.copy("Choose a familiar picture book. Stop before the last page.", "选一本熟悉的绘本，读到最后一页之前停下来。", "選一本熟悉的繪本，讀到最後一頁之前停下來。"),
+                l.copy("Point to a character. Ask where they might go next.", "指指画里的角色，问问孩子，接下来他会去哪儿？", "指指畫裡的角色，問問孩子，接下來他會去哪裡？"),
+                l.copy("Tell the ending together, then turn the page and compare.", "一起编完故事，再翻开最后一页，看看哪里不一样。", "一起編完故事，再翻開最後一頁，看看哪裡不一樣。")
+            ]
+        case .goodbye:
+            return [
+                l.copy("Pretend one of you is heading out. Choose a goodbye gesture.", "假装有一个人要出门，一起选个告别手势。", "假裝有一個人要出門，一起選個告別手勢。"),
+                l.copy("Pair it with a short phrase, like see you after snack time.", "配上一句简短的话，比如，点心时间过后见。", "配上一句簡短的話，比如，點心時間過後見。"),
+                l.copy("Swap roles. Let your child add one move to your goodbye.", "交换角色，让孩子给这个暗号再加一个动作。", "交換角色，讓孩子給這個暗號再加一個動作。")
+            ]
+        case .colors:
+            return [
+                l.copy("Pick one color on the pinwheel. Name it together.", "在风车上选一种颜色，一起说出它的名字。", "在風車上選一種顏色，一起說出它的名字。"),
+                l.copy("Point to something in the room that matches.", "请孩子在房间里指一指，哪样东西也是这个颜色？", "請孩子在房間裡指一指，哪樣東西也是這個顏色？"),
+                l.copy("Find a lighter or darker shade. Which do you like best?", "再找找更浅或更深的颜色，你们最喜欢哪一种？", "再找找更淺或更深的顏色，你們最喜歡哪一種？")
+            ]
         }
     }
 }
 
+// Thumbnails use the curated artwork. Playback is a vector scene driven by monotonic time.
 private struct PushLocalCover: View {
     let pick: PushLocalPick
     var time: Double? = nil
     private var shades: [Color] {
         switch pick {
-        case .activity: return [Color(red: 0.99, green: 0.81, blue: 0.62), Color(red: 0.79, green: 0.38, blue: 0.42)]
         case .film: return [Color(red: 0.28, green: 0.25, blue: 0.52), Color(red: 0.91, green: 0.65, blue: 0.79)]
-        case .audio: return [Color(red: 0.33, green: 0.51, blue: 0.63), Color(red: 0.65, green: 0.84, blue: 0.85)]
+        case .bear, .stack: return [Color(red: 1, green: 0.92, blue: 0.78), Color(red: 0.97, green: 0.76, blue: 0.73)]
+        default: return [Color(red: 0.67, green: 0.83, blue: 0.96), Color(red: 0.95, green: 0.97, blue: 0.84)]
         }
     }
     var body: some View {
-        Canvas { context, size in
-            let scale = min(size.width / 300, size.height / 180)
-            context.translateBy(x: size.width / 2, y: time == nil ? size.height * 0.39 : size.height / 2)
-            context.scaleBy(x: scale, y: scale)
-            context.translateBy(x: -150, y: -90)
-            let t = time ?? 0
-            let gold = Color(red: 1, green: 0.83, blue: 0.38)
-            let rose = Color(red: 0.94, green: 0.43, blue: 0.52)
-            func oval(_ x: CGFloat, _ y: CGFloat, _ r: CGFloat, _ h: CGFloat, _ color: Color) {
-                context.fill(Path(ellipseIn: CGRect(x: x-r, y: y-h, width: 2*r, height: 2*h)), with: .color(color))
+        if let time, pick.isFilm {
+            Canvas { context, size in
+                let scale = min(size.width / 300, size.height / 180)
+                context.translateBy(x: size.width / 2, y: size.height / 2)
+                context.scaleBy(x: scale, y: scale)
+                context.translateBy(x: -150, y: -90)
+                PushShortScene(context: context, t: time).draw(pick)
             }
-            func cloud(_ x: CGFloat, _ y: CGFloat, _ r: CGFloat, _ color: Color) {
-                oval(x, y, r, r * 0.4, color)
-                oval(x-r*0.5, y-r*0.18, r*0.42, r*0.42, color)
-                oval(x+r*0.1, y-r*0.38, r*0.55, r*0.55, color)
-                oval(x+r*0.63, y-r*0.12, r*0.33, r*0.33, color)
-            }
-            func face(_ x: CGFloat, _ y: CGFloat) {
-                for s: CGFloat in [-1, 1] {
-                    oval(x+s*11, y+5, 3, 2, rose)
-                    oval(x+s*8, y, 1.9, 2.7, NuriTheme.title)
-                }
-                var path = Path()
-                path.move(to: CGPoint(x: x-3, y: y+3))
-                path.addQuadCurve(to: CGPoint(x: x+3, y: y+3), control: CGPoint(x: x, y: y+8))
-                context.stroke(path, with: .color(NuriTheme.title), lineWidth: 1.8)
-            }
-            for i in 0..<25 {
-                let x = Double(i*73 % 300) + sin(t*0.4 + Double(i))*5
-                let y = Double(i*31 % 180)
-                oval(x, y, i%3 == 0 ? 2 : 1, i%3 == 0 ? 2 : 1, .white.opacity(0.6))
-            }
-            switch pick {
-            case .activity:
-                context.fill(Path(roundedRect: CGRect(x: 54, y: 88, width: 66, height: 66), cornerRadius: 10), with: .color(.white))
-                var triangle = Path()
-                triangle.move(to: CGPoint(x: 177, y: 151))
-                triangle.addLine(to: CGPoint(x: 216, y: 76))
-                triangle.addLine(to: CGPoint(x: 255, y: 151))
-                triangle.closeSubpath()
-                context.fill(triangle, with: .color(NuriTheme.accent))
-                oval(143, 79, 50, 50, .white.opacity(0.4))
-                oval(143, 79, 44, 44, gold)
-                face(143, 77)
-            case .audio:
-                cloud(150, 85, 65, .white)
-                face(150, 63)
-                for i in 0..<7 {
-                    let x = CGFloat(96 + i*18)
-                    oval(x, i%2 == 0 ? 129 : 145, 4, 9, i%2 == 0 ? gold : .white)
-                }
-            case .film:
-                cloud(34 + sin(t*0.53)*15, 65, 35, .white.opacity(0.1))
-                cloud(257 - sin(t*0.48)*18, 42, 41, .white.opacity(0.1))
-                let round = min(Int(t/7), 2)
-                let phase = t - Double(round)*7
-                func ramp(_ start: Double, _ length: Double) -> Double {
-                    let u = min(1, max(0, (phase-start)/length))
-                    return u*u*(3-2*u)
-                }
-                let goal = [57.0, 243.0, 150.0][round]
-                let x = 150 + (goal-150)*(ramp(0.2, 1.7)-ramp(5.9, 1.1)) + sin(phase * .pi)*12*(1-ramp(0, 2))
-                let hide = ramp(1.8, 0.75) - ramp(4.5, 0.85)
-                let y = 57 + hide*81 + 4*sin(t*2 * .pi / 3)
-                let r = 37 - hide*19
-                oval(x, y, r+10, r+10, .white.opacity(0.12))
-                var star = Path()
-                for i in 0..<10 {
-                    let a = Double(i)*Double.pi/5 - Double.pi/2 + 0.14*sin(t*2)
-                    let d = i%2 == 0 ? r : r*0.59
-                    let point = CGPoint(x: x+cos(a)*d, y: y+sin(a)*d)
-                    if i == 0 { star.move(to: point) } else { star.addLine(to: point) }
-                }
-                star.closeSubpath()
-                context.stroke(star, with: .color(gold), style: StrokeStyle(lineWidth: 6, lineJoin: .round))
-                context.fill(star, with: .color(gold))
-                face(x, y)
-                for center in [57.0, 150.0, 243.0] {
-                    cloud(center, 144 + 2*sin(t+center), 45, .white)
-                }
-            }
+            .background(LinearGradient(colors: shades, startPoint: .topLeading, endPoint: .bottomTrailing))
+            .clipped().accessibilityHidden(true)
+        } else {
+            Color.clear.overlay { Image(pick.coverAsset).resizable().scaledToFill() }
+                .clipped().accessibilityHidden(true)
         }
-        .background(LinearGradient(colors: shades, startPoint: .topLeading, endPoint: .bottomTrailing))
-        .clipped().accessibilityHidden(true)
+    }
+}
+
+private struct PushShortScene {
+    let context: GraphicsContext
+    let t: Double
+    private let gold = Color(red: 1, green: 0.83, blue: 0.38)
+    private let rose = Color(red: 0.94, green: 0.43, blue: 0.52)
+    private let green = Color(red: 0.27, green: 0.64, blue: 0.44)
+    private let blue = Color(red: 0.38, green: 0.59, blue: 0.89)
+
+    func draw(_ pick: PushLocalPick) {
+        switch pick {
+        case .film: star()
+        case .stack: tower()
+        case .wind: pinwheel()
+        case .slide: hill()
+        case .sprout: garden()
+        case .bear: teddy()
+        default: break
+        }
+    }
+
+    private func progress(_ start: Double, _ seconds: Double) -> Double {
+        min(1, max(0, (t - start) / seconds))
+    }
+
+    private func line(_ x: Double, _ y: Double, _ u: Double, _ v: Double, _ width: Double, _ color: Color) {
+        var path = Path()
+        path.move(to: CGPoint(x: x, y: y))
+        path.addLine(to: CGPoint(x: u, y: v))
+        context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: width, lineCap: .round))
+    }
+
+    func oval(_ x: Double, _ y: Double, _ r: Double, _ h: Double, _ color: Color) {
+        context.fill(Path(ellipseIn: CGRect(x: x-r, y: y-h, width: 2*r, height: 2*h)), with: .color(color))
+    }
+    func cloud(_ x: Double, _ y: Double, _ r: Double, _ color: Color) {
+        oval(x, y, r, r * 0.4, color)
+        oval(x-r*0.5, y-r*0.18, r*0.42, r*0.42, color)
+        oval(x+r*0.1, y-r*0.38, r*0.55, r*0.55, color)
+        oval(x+r*0.63, y-r*0.12, r*0.33, r*0.33, color)
+    }
+    func face(_ x: Double, _ y: Double) {
+        for s: Double in [-1, 1] {
+            oval(x+s*11, y+5, 3, 2, rose)
+            oval(x+s*8, y, 1.9, 2.7, NuriTheme.title)
+        }
+        var path = Path()
+        path.move(to: CGPoint(x: x-3, y: y+3))
+        path.addQuadCurve(to: CGPoint(x: x+3, y: y+3), control: CGPoint(x: x, y: y+8))
+        context.stroke(path, with: .color(NuriTheme.title), lineWidth: 1.8)
+    }
+
+    private func star() {
+        for i in 0..<25 {
+            let x = Double(i * 73 % 300) + sin(t * 0.4 + Double(i)) * 5
+            let y = Double(i * 31 % 180)
+            let r: Double = i % 3 == 0 ? 2 : 1
+            oval(x, y, r, r, .white.opacity(0.6))
+        }
+        cloud(34 + sin(t*0.53)*15, 65, 35, .white.opacity(0.1))
+        cloud(257 - sin(t*0.48)*18, 42, 41, .white.opacity(0.1))
+        let round = min(Int(t/7), 2)
+        let phase = t - Double(round)*7
+        func ramp(_ start: Double, _ length: Double) -> Double {
+            let u = min(1, max(0, (phase-start)/length))
+            return u*u*(3-2*u)
+        }
+        let goal = [57.0, 243.0, 150.0][round]
+        let x = 150 + (goal-150)*(ramp(0.2, 1.7)-ramp(5.9, 1.1)) + sin(phase * .pi)*12*(1-ramp(0, 2))
+        let hide = ramp(1.8, 0.75) - ramp(4.5, 0.85)
+        let y = 57 + hide*81 + 4*sin(t*2 * .pi / 3)
+        let r = 37 - hide*19
+        oval(x, y, r+10, r+10, .white.opacity(0.12))
+        var star = Path()
+        for i in 0..<10 {
+            let a = Double(i)*Double.pi/5 - Double.pi/2 + 0.14*sin(t*2)
+            let d = i%2 == 0 ? r : r*0.59
+            let point = CGPoint(x: x+cos(a)*d, y: y+sin(a)*d)
+            if i == 0 { star.move(to: point) } else { star.addLine(to: point) }
+        }
+        star.closeSubpath()
+        context.stroke(star, with: .color(gold), style: StrokeStyle(lineWidth: 6, lineJoin: .round))
+        context.fill(star, with: .color(gold))
+        face(x, y)
+        for center in [57.0, 150.0, 243.0] {
+            cloud(center, 144 + 2*sin(t+center), 45, .white)
+        }
+    }
+
+    private func tower() {
+        oval(150, 155, 100, 10, NuriTheme.title.opacity(0.1))
+        let colors = [rose, gold, blue]
+        for i in 0..<3 {
+            let start = Double(i) * 7
+            guard t >= start else { continue }
+            let approach = progress(start, 2.4)
+            let drop = progress(start + 2.4, 0.95)
+            let bottom = 114.0 - Double(i) * 42
+            let x = 129 + (i == 1 ? 85.0 : -85.0) * (1 - approach) * (1 - approach)
+            let y = 7 + (bottom - 7) * drop * drop
+            let rect = CGRect(x: x, y: y, width: 42, height: 42)
+            context.fill(Path(roundedRect: rect, cornerRadius: 6), with: .color(colors[i]))
+            line(x + 7, y + 6, x + 34, y + 6, 2, .white.opacity(0.45))
+            face(x + 21, y + 21)
+        }
+    }
+
+    private func pinwheel() {
+        cloud(36 + t * 2, 63, 30, .white.opacity(0.8))
+        cloud(258 - t, 36, 27, .white.opacity(0.6))
+        line(150, 82, 150, 179, 6, .brown)
+        let a = min(7, t)
+        let b = min(7, max(0, t - 7))
+        let c = min(5, max(0, t - 14))
+        let theta = 0.55 * a + 0.55 * b + 0.16 * b * b + 2.79 * c * (1 - c / 10)
+        let colors = [gold, rose, blue, green]
+        for i in 0..<4 {
+            let angle = theta + Double(i) * .pi / 2
+            func point(_ u: Double, _ v: Double) -> CGPoint {
+                CGPoint(x: 150 + cos(angle) * u - sin(angle) * v,
+                        y: 82 + sin(angle) * u + cos(angle) * v)
+            }
+            var blade = Path()
+            blade.move(to: point(0, 0))
+            blade.addLine(to: point(63, -12))
+            blade.addQuadCurve(to: point(0, 0), control: point(42, 56))
+            context.fill(blade, with: .color(colors[i]))
+            line(point(7, 0).x, point(7, 0).y, point(54, -8).x, point(54, -8).y, 2, .white.opacity(0.4))
+        }
+        oval(150, 82, 8, 8, .white)
+    }
+
+    private func hill() {
+        cloud(210 - t, 52, 40, .white.opacity(0.75))
+        oval(150, 193, 280, 58, green)
+        line(35, 55, 35, 143, 8, .white)
+        line(14, 55, 50, 55, 10, gold)
+        line(50, 55, 180, 143, 10, gold)
+        let down = progress(7, 7)
+        let flat = progress(14, 4.5)
+        let x = 50 + 130 * down * down + 85 * flat * (2 - flat)
+        let y = 34 + 88 * down * down + 4 * flat
+        oval(x, y, 16, 16, rose)
+        let angle = (x - 50) / 16
+        oval(x + cos(angle) * 9, y + sin(angle) * 9, 4, 4, .white)
+    }
+
+    private func garden() {
+        oval(150, 188, 185, 49, green.opacity(0.7))
+        if t < 7 {
+            cloud(150, 49, 53, .white)
+            for i in 0..<9 {
+                let phase = (t * 0.75 + Double(i) * 0.23).truncatingRemainder(dividingBy: 1)
+                let y = 78 + 55 * phase * phase
+                oval(94 + Double(i) * 14, y, 2, 5, blue)
+            }
+        } else {
+            oval(239, 37, 22, 22, gold)
+            let y = 145 - 89 * progress(7, 7)
+            line(150, 145, 150, y, 7, green)
+            let leaf = progress(14, 2)
+            for sign in [-1.0, 1.0] {
+                oval(150 + sign * leaf * 22, y + 23, 22 * leaf, 10 * leaf, green)
+            }
+            let bloom = progress(16, 2)
+            for i in 0..<6 {
+                let angle = Double(i) * .pi / 3
+                oval(150 + cos(angle) * bloom * 18, y + sin(angle) * bloom * 18, bloom * 12, bloom * 12, rose)
+            }
+            oval(150, y, 10 * bloom, 10 * bloom, gold)
+        }
+    }
+
+    private func teddy() {
+        let fur = Color(red: 0.81, green: 0.55, blue: 0.31)
+        let look = progress(7, 3) - progress(14, 2)
+        let smile = progress(14, 2)
+        for sign in [-1.0, 1.0] {
+            oval(132 + sign * 43, 49, 23, 23, fur)
+            oval(132 + sign * 43, 49, 14, 14, rose.opacity(0.7))
+        }
+        oval(132, 96, 67, 61, fur)
+        oval(132, 115, 33, 25, .white.opacity(0.78))
+        for sign in [-1.0, 1.0] {
+            oval(132 + sign * 25, 85, 5, 6 + look * 4, NuriTheme.title)
+            oval(132 + sign * 42, 103, 10, 6, rose)
+        }
+        oval(132, 104, 8, 5, NuriTheme.title)
+        var mouth = Path()
+        mouth.move(to: CGPoint(x: 119, y: 123))
+        mouth.addQuadCurve(to: CGPoint(x: 145, y: 123), control: CGPoint(x: 132, y: 112 + 25 * smile))
+        context.stroke(mouth, with: .color(NuriTheme.title), lineWidth: 3)
+        if t >= 7 {
+            let p = progress(7, 6)
+            let x = 308 - 77 * p
+            let y = 123 - 63 * p + 4 * sin(t * 2)
+            var heart = Path()
+            heart.move(to: CGPoint(x: x, y: y + 20))
+            for sign in [1.0, -1.0] {
+                heart.addCurve(to: CGPoint(x: x, y: sign > 0 ? y : y + 20),
+                               control1: CGPoint(x: x + sign * (sign > 0 ? 38 : 18), y: sign > 0 ? y - 5 : y - 26),
+                               control2: CGPoint(x: x + sign * (sign > 0 ? 18 : 38), y: sign > 0 ? y - 26 : y - 5))
+            }
+            context.fill(heart, with: .color(rose))
+        }
     }
 }
 
@@ -9515,10 +10223,11 @@ private final class PushLocalVoice: NSObject, ObservableObject, AVSpeechSynthesi
             let sentence = AVSpeechUtterance(string: line)
             sentence.voice = voice
             sentence.rate = AVSpeechUtteranceDefaultSpeechRate * 0.88
-            sentence.postUtteranceDelay = 2
+            sentence.postUtteranceDelay = 1.6
             return sentence
         }
         last = queue.last
+        last?.postUtteranceDelay = 0
         for sentence in queue { speaker.speak(sentence) }
     }
 
@@ -9541,10 +10250,13 @@ private final class PushLocalVoice: NSObject, ObservableObject, AVSpeechSynthesi
 private struct PushLocalReader: View {
     let pick: PushLocalPick
     let language: ForYouLanguage
+    let autoplay: Bool
     let onExit: () -> Void
     @Environment(\.scenePhase) private var phase
     @StateObject private var voice = PushLocalVoice()
     @State private var elapsed = 0.0
+    @State private var opened = false
+    @State private var completed: Set<Int> = []
     @State private var started: TimeInterval?
     private let duration = 21.0
 
@@ -9558,6 +10270,16 @@ private struct PushLocalReader: View {
         started = nil
     }
 
+    private func openOnce() {
+        guard !opened, phase == .active else { return }
+        opened = true
+        if pick.isAudio || (autoplay && !pick.isFilm) {
+            voice.play(pick.lines(language), language: language)
+        } else if pick.isFilm && autoplay {
+            started = ProcessInfo.processInfo.systemUptime
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             PushNavigationRow(title: pick.label(language), label: language.copy("Back", "返回", "返回"),
@@ -9569,26 +10291,33 @@ private struct PushLocalReader: View {
                 VStack(alignment: .leading, spacing: 18) {
                     Text(pick.title(language)).font(NuriTheme.font(28, bold: true, serif: true))
                         .foregroundStyle(NuriTheme.title).accessibilityAddTraits(.isHeader)
-                    if pick == .film {
+                    if pick.isFilm {
                         filmPlayer
                     } else {
                         PushLocalCover(pick: pick).frame(height: 200).clipShape(RoundedRectangle(cornerRadius: 24))
-                        if pick == .audio {
-                            control(voice.speaking, voice.finished, audio: true) {
-                                if voice.speaking { voice.stop() }
-                                else { voice.play(pick.lines(language), language: language) }
-                            }
-                            if voice.unavailable {
-                                Text(language.copy("No voice installed for this language. Read the lines together.",
-                                                   "设备缺少此语言的语音，试着一起读下面的文字。", "裝置缺少此語言的語音，試著一起讀下面的文字。"))
-                            }
+                        control(voice.speaking, voice.finished, audio: true) {
+                            if voice.speaking { voice.stop() }
+                            else { voice.play(pick.lines(language), language: language) }
+                        }
+                        if voice.unavailable {
+                            Text(language.copy("No voice installed for this language. Read the lines together.",
+                                               "设备缺少此语言的语音，试着一起读下面的文字。", "裝置缺少此語言的語音，試著一起讀下面的文字。"))
                         }
                         VStack(alignment: .leading, spacing: 20) {
                             ForEach(Array(pick.lines(language).enumerated()), id: \.offset) { index, text in
-                                HStack(alignment: .top, spacing: 12) {
-                                    Text("0\(index + 1)").font(NuriTheme.font(12, bold: true))
-                                        .frame(width: 28, height: 28).background(NuriTheme.accent.opacity(0.16), in: Circle())
-                                    Text(text).lineSpacing(5).fixedSize(horizontal: false, vertical: true)
+                                if pick.isAudio {
+                                    step(index, text)
+                                } else {
+                                    Button {
+                                        if !completed.insert(index).inserted { completed.remove(index) }
+                                    } label: {
+                                        step(index, text)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityValue(completed.contains(index)
+                                        ? language.copy("Done", "已完成", "已完成")
+                                        : language.copy("Not done", "未完成", "未完成"))
+                                    .accessibilityIdentifier("push-activity-step-\(index)")
                                 }
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(18)
@@ -9599,11 +10328,33 @@ private struct PushLocalReader: View {
         }
         .font(NuriTheme.font(16)).foregroundColor(NuriTheme.ink)
         .background { ForYouBackdrop(asset: "PushUnifiedBackdrop") }
+        .onAppear { openOnce() }
         .onDisappear { stop() }
-        .onChange(of: phase) { if $0 != .active { stop() } }
+        .onChange(of: phase) { state in
+            if state == .active { openOnce() } else { stop() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
             if (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue { stop() }
         }
+    }
+
+    private func step(_ index: Int, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            ZStack {
+                Circle().fill(NuriTheme.accent.opacity(0.16))
+                Text("0\(index + 1)").font(NuriTheme.font(12, bold: true))
+            }.frame(width: 28, height: 28)
+            Text(text).lineSpacing(5).fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+            if !pick.isAudio {
+                Spacer(minLength: 0)
+                Image(systemName: completed.contains(index) ? "checkmark.circle.fill" : "circle")
+                    .foregroundColor(completed.contains(index) ? NuriTheme.accent : NuriTheme.secondary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
     }
 
     private var filmPlayer: some View {
@@ -9613,7 +10364,7 @@ private struct PushLocalReader: View {
                 let time = position
                 let round = min(2, Int(time/7))
                 let segment = time - Double(round)*7
-                let prompt = segment < 2.5 ? 0 : (segment < 5 ? 1 : round+2)
+                let prompt = pick == .film ? (segment < 2.5 ? 0 : (segment < 5 ? 1 : round + 2)) : round
                 VStack(spacing: 16) {
                     PushLocalCover(pick: pick, time: time).aspectRatio(5.0/3.0, contentMode: .fit)
                         .clipShape(RoundedRectangle(cornerRadius: 24))
@@ -9638,7 +10389,8 @@ private struct PushLocalReader: View {
 
     private func control(_ active: Bool, _ complete: Bool, audio: Bool, action: @escaping () -> Void) -> some View {
         let halt = audio ? language.copy("Stop", "停止", "停止") : language.copy("Pause", "暂停", "暫停")
-        let play = complete ? language.copy("Play again", "再播一次", "再播一次") : language.copy("Play", "播放", "播放")
+        let startLabel = audio && !pick.isAudio ? language.copy("Listen", "听全文", "聽全文") : language.copy("Play", "播放", "播放")
+        let play = complete ? language.copy("Play again", "再播一次", "再播一次") : startLabel
         let symbol = active ? (audio ? "stop.fill" : "pause.fill") : (complete ? "arrow.clockwise" : "play.fill")
         return Button(action: action) {
             Label(active ? halt : play, systemImage: symbol).font(NuriTheme.font(16, bold: true))
