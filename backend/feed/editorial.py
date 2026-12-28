@@ -40,6 +40,9 @@ def valid_edition(edition, sources):
             return False
     if len({s["url"] for s in sources}) != len(sources):
         return False
+    if edition.get("art_contract") == "context-v2" and (
+            edition.get("art_sources") != [[s["url"], s["source_version"]] for s in sources]):
+        return False
     blocks = edition.get("blocks")
     if not isinstance(blocks, list) or not blocks:
         return False
@@ -158,7 +161,7 @@ async def collect(plan, rows, locale, exclude, now, *, allow_web, minimum=2):
     return [sources[i] for i in picks], refs
 
 
-async def compile_card(plan, rows, locale, exclude, standing, now, *, allow_web, template):
+async def compile_card(plan, rows, locale, exclude, standing, now, *, allow_web, template, owner=None):
     sources, refs = await collect(plan, rows, locale, exclude, now, allow_web=allow_web,
                                   minimum=1 if template == "U2" else 2)
     # A single independently attributable account can support an experience,
@@ -222,8 +225,10 @@ async def compile_card(plan, rows, locale, exclude, standing, now, *, allow_web,
     edition = {**edition, "template": template}
     if not valid_edition(edition, card["sources"]):
         return None
-    edition["art"] = await editorial_art.attach(blocks, template, title=edition["title"])
-    edition["art_contract"] = "bound-v1"
+    edition.update(art_contract="context-v2", art_locale=locale,
+                   art_sources=[[s["url"], s["source_version"]] for s in card["sources"]])
+    edition["art"] = await editorial_art.attach(blocks, template, title=edition["title"],
+                                                 edition=edition, owner=owner)
     if editorial_art.checked(edition) is None:
         execution_trace.emit("核对必需配图", "skip", reason="missing_or_invalid_art")
         return None
@@ -251,7 +256,8 @@ async def history_available(row):
 
 def render(card, edition):
     """Project an owner-loaded, stored edition. Never expose private blobs in JSON."""
-    if not valid_edition(edition, card.get("sources")):
+    if (not valid_edition(edition, card.get("sources"))
+            or (edition.get("art_contract") == "context-v2" and edition.get("art_locale") != card["locale"])):
         raise HTTPException(409, "PUSH_CONTENT_UNAVAILABLE")
     result = reader_delivery.ProjectedCard(card)
     cid = content_id("daily_post", card["id"])
@@ -266,9 +272,17 @@ def render(card, edition):
         "visual_steps" if any(b["kind"] == "step" for b in edition["blocks"]) else "quick_tip")
     legacy = "subtype" not in edition
     label = "AI illustration" if card["locale"] == "en" else "AI 示意图"
+    if edition.get("art_contract") == "context-v2" and card["locale"] == "zh-TW":
+        label = "AI 示意圖"
     for block in edition["blocks"]:
         art = by_block.get(block["block_id"])
-        if art:
+        if art and art.get("origin") == "original":
+            idx = art["source_index"]
+            if idx not in block["source_indices"] or art["source_url"] != srcs[idx]["url"]:
+                raise HTTPException(409, "PUSH_CONTENT_UNAVAILABLE")
+            assets.append({k: value for k, value in art.items() if k not in {"context", "source_index"}} |
+                          dict(source_id=srcs[idx]["source_id"], caption=art["credit"]))
+        elif art:
             path = f"/api/feed/daily-post/{card['id']}/assets/{art['asset_id']}"
             assets.append({k: art[k] for k in ("asset_id", "width", "height", "block_id", "role")} | {
                 "url": "https://nuri-git-testing-backend-alpha-ordashtech.vercel.app" + path,
@@ -301,7 +315,9 @@ def render(card, edition):
             spoken.append(block["heading"])
         spoken.append(block["text"])
         previous = block["section_id"]
-    cover = next((a["asset_id"] for a in assets if a["role"] in {"intro_illustration", "step_illustration"}), None)
+    contextual = edition.get("art_contract") == "context-v2"
+    covers = {"intro_illustration", "cover"} if contextual else {"intro_illustration", "step_illustration"}
+    cover = next((a["asset_id"] for a in assets if a["role"] in covers), None)
     # Preserve the stored edition identity for existing links and narration.
     version = [cid, blocks, srcs, assets, edition["title"], edition["summary"], edition["podcast_script"]]
     if not legacy:
@@ -313,6 +329,18 @@ def render(card, edition):
                   citations=citations, cover_asset_id=cover, cover_aspect="7:4" if cover else None,
                   podcast_script=edition["podcast_script"],
                   read_aloud_text="\n".join(spoken))
+    if contextual:
+        for a in assets:
+            a["cache_key"] = digest(cid, result["content_version"], a["block_id"], a["role"], a["asset_id"])
+        # The thumbnail is a presentation of an authorized cover, not an extra model call.
+        # Never attach a bare private URL to legacy unauthenticated image loaders.
+        def variant(slot):
+            if not cover:
+                return None
+            art = next(a for a in assets if a["asset_id"] == cover)
+            return dict(art, slot=slot, cache_key=digest(cid, result["content_version"], slot, cover))
+        result.update(art_contract="context-v2", cover=variant("cover"), thumbnail=variant("thumbnail"),
+                      thumbnail_asset_id=cover, thumbnail_url=None, image_url=None)
     if card["locale"].startswith("zh"):
         result["reading_minutes"] = max(1, round(len(quality._HAN.findall(quality.body(edition))) / 300))
     return result

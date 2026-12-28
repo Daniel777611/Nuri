@@ -2072,9 +2072,10 @@ async def daily_video_event(row_id: str, body: DailyPostEventIn, uid: str = Depe
 
 
 @api.get("/feed/hot-topics")
-async def get_hot_topics(locale: Literal["en", "zh-CN", "zh-TW"] = "zh-CN",
+async def get_hot_topics(response: Response, locale: Literal["en", "zh-CN", "zh-TW"] = "zh-CN",
                          category: str = "all", limit: int = 10):
     from backend.feed import public_topics
+    response.headers["Cache-Control"] = "no-store"
     return await public_topics.topics(locale, category, max(1, min(limit, 20)))
 
 
@@ -8772,8 +8773,10 @@ async def health(request: Request):
             report["push_search_cache_days"] = feed_daily_post.search_pool.ttl_days()
             report["push_search_configured"] = bool(os.getenv("TAVILY_API_KEY"))
             report["push_writer_configured"] = bool(editorial.enabled() and runtime.aoai)
-            report["push_illustrator_configured"] = bool(editorial.enabled() and runtime.aoai
-                                                        and os.getenv("NURI_PUSH_ILLUSTRATOR", "gpt-image-1-mini"))
+            from backend.feed import editorial_art
+            report["push_illustrator_configured"] = bool(editorial.enabled() and runtime.aoai and editorial_art.model())
+            report["push_illustrator_model"] = editorial_art.public_model()
+            report["push_art_contract"] = "context-v2"
         report["alpha_feature_usage"] = runtime.alpha_features_available()
     return report
 

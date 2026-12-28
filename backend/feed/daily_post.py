@@ -1827,7 +1827,8 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
         kind = editorial.reader_template(choice)
         async with asyncio.timeout(85):
             card = await editorial.compile_card(choice, catalog, locale, exclude, standing, now,
-                                                allow_web=bool(personal and budget_left), template=kind)
+                                                allow_web=bool(personal and budget_left), template=kind,
+                                                owner=user_id)
         xt.emit("图文编排", "ok" if card else "skip", count=len((card or {}).get("_edition", {}).get("blocks", [])))
         return card, choice
     started = time.monotonic()

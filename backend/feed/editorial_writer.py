@@ -272,6 +272,12 @@ async def write_edition(*, sources: list[dict], locale: str, content_type: str, 
     try:
         prompt = SYSTEM.format(language=LOCALES[locale], content_type=content_type,
                                type_rule=TYPE_RULE[content_type])
+        if content_type in {"U1", "U2"}:
+            prompt += ("\nFor a visually explainable article, start with an intro that states the main idea "
+                       "and request its independent cover via image_requested, reserving space for all required "
+                       "steps first. Never use a chapter or a step as cover. Include a distinct concrete action "
+                       "in each illustrated passage. Leave abstract or text-only advice unillustrated. "
+                       "At most four requests total including mandatory steps. Do not invent images or credits.")
         if content_type == "U2":
             prompt += ("\nFor U2 image_requested is also allowed on the first paragraph of a chapter. "
                        "Request for concrete scenes a visual can explain; false for abstract text. "

@@ -169,6 +169,8 @@ def label_resource(card):
                     headline_source="article", reading_kind="resource_guide", full_length=False)
         if article.get("description"):
             card["summary"] = article["description"]
+        from backend.feed.public_selection import guide_art
+        card.update(guide_art(article, card.get("preferred_locale") or card.get("locale")))
 
 
 def receipt(card):

@@ -182,6 +182,10 @@ def world(monkeypatch):
     state = SimpleNamespace(db=db, picks=0, summaries=0)
     monkeypatch.setattr(runtime, "get_supabase", lambda: db)
     monkeypatch.setattr(dv, "enabled", lambda: True)
+    # This fixture verifies the daily lifecycle, not a live YouTube account.
+    # Only the known candidate has a synthetic positive provider response.
+    # test_push_video_availability exercises the real probe and negative cases.
+    monkeypatch.setattr(dv.video_availability, "probe", lambda video_id: video_id == VID)
 
     async def fake_parent(_uid):
         return {"nickname": "Linda", "parent_role": "mom", "top_concerns": ["emotion"]}

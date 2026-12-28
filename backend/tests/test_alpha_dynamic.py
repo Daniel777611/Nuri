@@ -128,7 +128,8 @@ def test_public_only_no_fake_rank(flow, monkeypatch):
                     valid_from=NOW - timedelta(days=20), valid_until=None,
                     age_min_months=None, age_max_months=None)
     monkeypatch.setattr(public_topics, "LEARNING_CONTENT_BY_ID", {"p": {"resources": [
-        dict(kind="article", title="Published", url=url) for url in (public, public+"2")]}})
+        dict(kind="article", title="Published", url=url, display_allowed=True,
+             public_display_allowed=True) for url in (public, public+"2")]}})
     monkeypatch.setattr(policy, "catalog", AsyncMock(return_value=[
         reviewed(public+"2", 4), reviewed("https://example.org/private", 1), reviewed(public, 3)]))
     path = "/api/feed/hot-topics"
