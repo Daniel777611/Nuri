@@ -5,6 +5,7 @@ import asyncio
 import base64
 import binascii
 import io
+import json
 import os
 import time
 from hashlib import sha256
@@ -82,6 +83,28 @@ def slot_for(template: str, block: dict, position: int) -> str | None:
     return None
 
 
+def _binding(title, block, asset):
+    fields = [title, block["block_id"], block.get("chapter_id"), block.get("heading"),
+              block.get("chapter_title"), block["text"], asset["asset_id"], asset["role"]]
+    return sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
+
+
+def _bound(title, block, asset, slot):
+    if (asset.get("binding") != _binding(title, block, asset)
+            or asset.get("display_allowed") is not True or asset.get("origin") != "ai_generated"
+            or asset.get("license") != "nuri_generated"):
+        return False
+    try:
+        with Image.open(io.BytesIO(decode(asset))) as im:
+            if im.format != "JPEG" or im.size != (asset["width"], asset["height"]) or (
+                    im.size != tuple(2 * n for n in FRAMES[slot])):
+                return False
+            im.verify()
+        return True
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return False
+
+
 def checked(edition: dict) -> dict | None:
     """Use one binding rule for generation, same-day reuse, delivery and private reads."""
     if not isinstance(edition, dict):
@@ -112,12 +135,15 @@ def checked(edition: dict) -> dict | None:
             slot = slot_for(template, b, pos)
             if not slot or art.get("role") != slot + "_illustration":
                 return None
+            if (edition.get("art_contract") or "binding" in art) and not _bound(
+                    edition.get("title", ""), b, art, slot):
+                return None
         elif b.get("image_required") or b["kind"] == "step":
             return None
     return by_block if ids.issuperset(by_block) else None
 
 
-async def attach(blocks: list[dict], template: str) -> list[dict] | None:
+async def attach(blocks: list[dict], template: str, *, title="") -> list[dict] | None:
     """None rejects a draft; [] is a valid, intentionally text-only edition."""
     required, optional = [], []
     for pos, block in enumerate(blocks):
@@ -127,13 +153,15 @@ async def attach(blocks: list[dict], template: str) -> list[dict] | None:
                 return None
             required.append((block, slot))
         elif slot and (block.get("image_requested") or (
-                "image_required" not in block and slot == "chapter"
-                and (not pos or blocks[pos - 1].get("chapter_id") != block.get("chapter_id")))):
+                "image_required" not in block and slot == "chapter")) and (
+                slot != "chapter" or not pos or blocks[pos - 1].get("chapter_id") != block.get("chapter_id")):
             optional.append((block, slot))
     if len(required) > MAX_IMAGES:
         return None
     slots = (required + optional)[:MAX_IMAGES]
-    images = await asyncio.gather(*(illustrate(b["text"], slot) for b, slot in slots))
+    def caption(b, slot):
+        return f"{slot}: {b.get('heading') or b.get('chapter_title') or ''}\n{b['text'][:215]}\nContext: {title}"
+    images = await asyncio.gather(*(illustrate(caption(b, slot), slot) for b, slot in slots))
     assets, seen = [], set()
     for i, ((block, slot), asset) in enumerate(zip(slots, images)):
         if not asset or not decode(asset) or asset["asset_id"] in seen:
@@ -141,5 +169,12 @@ async def attach(blocks: list[dict], template: str) -> list[dict] | None:
                 return None
             continue
         seen.add(asset["asset_id"])
-        assets.append({**asset, "role": slot + "_illustration", "block_id": block["block_id"]})
+        art = {**asset, "role": slot + "_illustration", "block_id": block["block_id"],
+               "display_allowed": True, "origin": "ai_generated", "license": "nuri_generated"}
+        art["binding"] = _binding(title, block, art)
+        if not _bound(title, block, art, slot):
+            if i < len(required):
+                return None
+            continue
+        assets.append(art)
     return assets

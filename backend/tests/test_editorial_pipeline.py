@@ -34,10 +34,10 @@ def test_admin_pool_mounted_on_real_app_without_any_database_access(monkeypatch)
     assert client.get(url).status_code == 404
 
 
-def image(color):
+def image(color, slot="step"):
     buf = io.BytesIO()
     Image.new("RGB", (768, 512), color).save(buf, "JPEG")
-    return art._encode(buf.getvalue(), "step")
+    return art._encode(buf.getvalue(), slot)
 
 
 @pytest.fixture
@@ -190,6 +190,7 @@ def test_video_guide_metadata_only_and_same_edition_on_home_and_detail(editorial
 
 
 def test_chapter_headings_spoken_once(editorial, monkeypatch):
+    monkeypatch.setattr(art, "illustrate", AsyncMock(return_value=image("blue", "chapter")))
     e = editorial
     chapter = dict(kind="section", chapter_id="language", chapter_title="Language", source_indices=[0])
     e.draft["blocks"] = [

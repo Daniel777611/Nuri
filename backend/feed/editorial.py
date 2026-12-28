@@ -8,12 +8,14 @@ from __future__ import annotations
 import json
 import os
 import time
+from dataclasses import replace
 from urllib.parse import urlsplit
 
 import anyio
 from fastapi import HTTPException
 
-from backend import llm_usage, runtime
+from backend import llm_usage, runtime, execution_trace
+from backend.feed import editorial_quality as quality
 from backend.feed import daily_summary as ds, editorial_art, editorial_writer, push_policy
 from backend.feed import daily_post as dp, reader_delivery
 from backend.feed.push_content import content_id, digest
@@ -139,8 +141,8 @@ async def collect(plan, rows, locale, exclude, now, *, allow_web, minimum=2):
             if offset >= len(batch):
                 continue
             src = batch[offset]
-            key = src.url.split("#")[0].rstrip("/")
-            if (key in seen or src.url in exclude or dp.is_blocked(src.url)
+            key = quality.work(src.url)
+            if (key in seen or key in getattr(exclude, "works", ()) or src.url in exclude or dp.is_blocked(src.url)
                     or not push_policy.eligible_text(plan, src.title + "\n" + src.text)
                     or not editorial_writer._clean_sources([{"url": src.url, "title": src.title, "text": src.text}])):
                 continue
@@ -161,13 +163,37 @@ async def compile_card(plan, rows, locale, exclude, standing, now, *, allow_web,
                                   minimum=1 if template == "U2" else 2)
     # A single independently attributable account can support an experience,
     # never a cross-source synthesis. Do not add an unrelated second work.
-    if not sources or (len(sources) < 2 and template != "U2"):
-        return None
-    edition = await editorial_writer.write_edition(
-        sources=[{"url": s.url, "title": s.title, "text": s.text} for s in sources],
-        locale=locale, content_type=template, topic=ds.topic_of(plan, locale))
-    if not edition:
-        return None
+    for attempt in range(2):
+        edition = None
+        problem = "insufficient_sources"
+        if sources and (len(sources) >= 2 or template == "U2"):
+            execution_trace.emit("启动图文写作", "start", count=len(sources), retry=bool(attempt),
+                                 long_read=template == "U2", web_allowed=allow_web)
+            edition = await editorial_writer.write_edition(
+                sources=[{"url": s.url, "title": s.title, "text": s.text} for s in sources],
+                locale=locale, content_type=template, topic=ds.topic_of(plan, locale))
+            problem = quality.problem(edition, template, locale, exclude)
+            if not problem and sum(b["kind"] == "step" for b in edition["blocks"]) > editorial_art.MAX_IMAGES:
+                problem = "step_capacity"
+            if not problem and template == "U2" and edition.get("subtype") != "experience" and len(
+                    {i for b in edition["blocks"] for i in b["source_indices"]}) < 2:
+                problem = "insufficient_sources"
+        if not problem:
+            break
+        execution_trace.emit("图文质量检查", "skip", reason=problem, count=len(sources))
+        if (attempt or not locale.startswith("zh") or not allow_web or not plan.shared_search
+                or rows is not None and push_policy.catalog_mode() != "dual"
+                or not await dp.has_search_budget("post")):
+            return None
+        # Only the original public topic, never a draft, profile or family text.
+        broadened = replace(plan, query_zh=plan.query_zh + " 具体情境 实践案例 适用条件")
+        additional, _ = await collect(broadened, None, locale, exclude, now, allow_web=True, minimum=1)
+        seen = {quality.work(s.url) for s in sources}
+        more = [s for s in additional if quality.work(s.url) not in seen]
+        if not more:
+            return None
+        sources = (more[:3] + sources)[:6]
+        execution_trace.emit("补采后重写", "ok", count=len(more))
     blocks = edition["blocks"]
     used = sorted({i for b in blocks for i in b["source_indices"]})
     if len(used) < 2 and (template != "U2" or edition.get("subtype") != "experience"):
@@ -196,12 +222,16 @@ async def compile_card(plan, rows, locale, exclude, standing, now, *, allow_web,
     edition = {**edition, "template": template}
     if not valid_edition(edition, card["sources"]):
         return None
-    edition["art"] = await editorial_art.attach(blocks, template)
+    edition["art"] = await editorial_art.attach(blocks, template, title=edition["title"])
+    edition["art_contract"] = "bound-v1"
     if editorial_art.checked(edition) is None:
+        execution_trace.emit("核对必需配图", "skip", reason="missing_or_invalid_art")
         return None
+    execution_trace.emit("核对图位和来源", "ok", count=len(edition["art"]), sources=len(selected),
+                         required=sum(b["kind"] == "step" for b in blocks))
     plan.review = tuple(refs[s.url] for s in selected if s.url in refs)
     plan.source = "reviewed" if len(plan.review) == len(selected) else "mixed" if plan.review else "search"
-    card.update(author_kind="nuri", _edition=edition)
+    card.update(author_kind="nuri", _edition=edition, _daily_text=quality.key(quality.body(edition)))
     return card
 
 
@@ -283,4 +313,6 @@ def render(card, edition):
                   citations=citations, cover_asset_id=cover, cover_aspect="7:4" if cover else None,
                   podcast_script=edition["podcast_script"],
                   read_aloud_text="\n".join(spoken))
+    if card["locale"].startswith("zh"):
+        result["reading_minutes"] = max(1, round(len(quality._HAN.findall(quality.body(edition))) / 300))
     return result

@@ -446,3 +446,16 @@ def test_local_cron_only_scans_opted_in_accounts_and_requires_auth(rig, monkeypa
         "ok": True, "candidates": 1, "queued": 1,
     }
     assert scanned == ["family-b"]
+
+
+def test_recent_category_read_only_expired_and_owner(recent_activity, monkeypatch):
+    from backend.feed import daily_post, push_policy as policy
+    from unittest.mock import AsyncMock
+    db, client, ended, active = recent_activity
+    monkeypatch.setattr(daily_post, "_now", lambda: NOW + timedelta(days=1))
+    monkeypatch.setattr(policy, "history", AsyncMock(return_value=policy.History()))
+    path = "/api/feed/recent-readable?category=activities&tz=UTC"
+    data = client.get(path, headers=PARENT_A).json()
+    assert [r["id"] for r in data["items"]] == [active["id"]], data
+    assert data["items"][0]["day"] == NOW.date().isoformat()
+    assert client.get(path, headers=PARENT_B).json()["items"] == []

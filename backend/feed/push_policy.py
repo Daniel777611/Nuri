@@ -333,11 +333,16 @@ async def current(uid, row, kind, day, now):
     from backend.feed import reader_delivery
 
     if kind == "daily_post" and "_edition" in (row.get("card") or {}):
-        from backend.feed import editorial, editorial_art
+        from backend.feed import editorial, editorial_art, editorial_quality
         edition = row["card"]["_edition"]
         if (not editorial.valid_edition(edition, row["card"].get("sources"))
+                or editorial_quality.problem(edition, edition.get("template"), row["card"].get("locale") or "zh-CN")
                 or editorial_art.checked(edition) is None
                 or any(dp.is_blocked(s["url"]) for s in row["card"].get("sources", []))):
+            return False
+    elif kind == "daily_post" and not (row.get("card") or {}).get("reader_ref"):
+        from backend.feed import editorial
+        if editorial.enabled() and (row.get("card") or {}).get("format") == "summary":
             return False
     if kind == "daily_post" and reader_delivery.enabled() and not (row.get("card") or {}).get("reader_ref"):
         return False  # legacy history stays readable; do not re-offer it as a new reviewed edition

@@ -429,7 +429,7 @@ async def _protect_personalized_feed_cache(request: Request, call_next):
     response = await call_next(request)
     path = request.url.path
     is_private_feed = path.startswith("/api/feed/local-activities") or path.endswith(
-        ("/feed/personalized", "/feed/daily-post", "/feed/daily-video")
+        ("/feed/personalized", "/feed/daily-post", "/feed/daily-video", "/feed/recent-readable")
     ) or bool(
         re.search(r"/feed/daily-(?:post|video)/", path)
     ) or bool(
@@ -2071,16 +2071,33 @@ async def daily_video_event(row_id: str, body: DailyPostEventIn, uid: str = Depe
     return {"recorded": recorded}
 
 
+@api.get("/feed/hot-topics")
+async def get_hot_topics(locale: Literal["en", "zh-CN", "zh-TW"] = "zh-CN",
+                         category: str = "all", limit: int = 10):
+    from backend.feed import public_topics
+    return await public_topics.topics(locale, category, max(1, min(limit, 20)))
+
+
+@api.get("/feed/recent-readable")
+async def get_recent_readable(category: Literal["all", "articles", "podcasts", "videos", "activities"] = "all",
+                              tz: Optional[str] = None, locale: Literal["en", "zh-CN", "zh-TW"] = "zh-CN",
+                              uid: str = Depends(_req_uid)):
+    from backend.feed import recent_readable
+    return await recent_readable.load(uid, category, tz, locale, _resolve_card_detail)
+
+
 @api.get("/feed/personalized")
 async def get_personalized_feed(
     count: int = 4,
     presentation: Literal["topic_cards", "category_cards"] = "topic_cards",
     client_refresh: str = "",
     uid: str = Depends(_req_uid),
+    tz: Optional[str] = None,
 ):
     """Return learning topics tied to this parent's real main conversation."""
 
     shelf = presentation == "category_cards" and runtime.alpha_features_available()
+    shelf_day = feed_daily_post.local_day(tz, feed_daily_post._now())[0] if shelf else None
     children = []
     context = await feed_signals.load_recent_main_chat(uid)
     # A failed privacy/history lookup must stay a generic feed. Do not fetch
@@ -2132,6 +2149,9 @@ async def get_personalized_feed(
         behavior_events=behavior_events,
     )
     if shelf:
+        context = dict(context, shelf_day=shelf_day)
+        initial_content_category = weighted_category_for_window(
+            uid, category_mix, now=datetime.combine(shelf_day, dt_time(), tzinfo=timezone.utc), window_hours=24)
         items = await alpha_shelf.select(
             uid, context, children, items, requested_count, initial_content_category,
         )
@@ -2248,7 +2268,7 @@ async def get_personalized_feed(
     else:
         await feed_delivery.attach_recommendation_snapshots(uid, items, context)
     if shelf:
-        items = alpha_shelf.final_cards(items, children)
+        items = await alpha_shelf.publish(uid, context, alpha_shelf.final_cards(items, children, shelf_day))
         if items:
             initial_content_category = items[0]["content_category"]
         for index, item in enumerate(items):
@@ -2279,6 +2299,7 @@ async def get_personalized_feed(
     return {
         "items": items,
         "feed_request_id": feed_request_id,
+        **({"day": shelf_day.isoformat()} if shelf else {}),
         "model_version": (
             alpha_shelf.VERSION if shelf else
             "questionnaire-behavior-category-pairs-v2"
@@ -3104,6 +3125,8 @@ async def _resolve_card_detail(
         feed_delivery.decorate_delivery_card(card, card["resources"])
         if isinstance(card, reader_delivery.ProjectedCard):
             card["delivery_title"] = card["title"]
+        elif runtime.alpha_features_available():
+            alpha_shelf.label_resource(card)
         return card
 
     gen_cards = await stores.get_gen_cards()
@@ -8743,6 +8766,14 @@ async def health(request: Request):
             from backend.feed import editorial
             report["push_catalog"] = push_policy.catalog_mode()
             report["push_editorial"] = "dual-reader-v2" if editorial.enabled() else "off"
+            report["push_shelf"] = alpha_shelf.VERSION
+            report["push_daily_enabled"] = bool(runtime.DAILY_PUSH_ENABLED)
+            report["push_daily_post_enabled"] = feed_daily_post.enabled()
+            report["push_search_cache_days"] = feed_daily_post.search_pool.ttl_days()
+            report["push_search_configured"] = bool(os.getenv("TAVILY_API_KEY"))
+            report["push_writer_configured"] = bool(editorial.enabled() and runtime.aoai)
+            report["push_illustrator_configured"] = bool(editorial.enabled() and runtime.aoai
+                                                        and os.getenv("NURI_PUSH_ILLUSTRATOR", "gpt-image-1-mini"))
         report["alpha_feature_usage"] = runtime.alpha_features_available()
     return report
 

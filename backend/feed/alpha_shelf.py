@@ -4,15 +4,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from itertools import combinations
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from backend import runtime
-from backend.feed import delivery, family_queries, push_policy as policy
+from backend.feed import daily_post, delivery, family_queries, push_policy as policy, shelf_history as ledger
 from backend.nuri_core import family_store
 
-VERSION = "family-topic-shelf-v1"
+VERSION = "family-topic-shelf-v2"
 # Learning-library topics and daily notifications use different vocabularies.
 _TOPICS = {
     "sleep": policy.SLEEP, "food": policy.FOOD, "behavior": {"tantrums"},
@@ -52,9 +52,9 @@ def _pair_keys(pair, topic, months):
     return keys
 
 
-def final_cards(items, children):
+def final_cards(items, children, day=None):
     """Snapshot restoration can replace the ranked pair. Check what will actually ship."""
-    months = family_store.age_in_months(children[0].get("birth_date")) if len(children) == 1 else None
+    months = family_store.age_in_months(children[0].get("birth_date"), on=day) if len(children) == 1 else None
     seen, kept = set(), []
     for item in items:
         keys = _pair_keys(item.get("resources") or [], item["topic"], months)
@@ -67,8 +67,8 @@ def final_cards(items, children):
 
 async def select(uid, context, children, ranked, limit, preferred):
     """Never turn the same topic into three headlines. No new research calls."""
-    now = datetime.now(timezone.utc)
-    day = now.date()
+    now = daily_post._now()
+    day = context.get("shelf_day") or now.date()
     state = context.get("state")
     if state == "unavailable" or delivery.context_requires_urgent_handoff(context):
         return []
@@ -76,6 +76,8 @@ async def select(uid, context, children, ranked, limit, preferred):
     personal = state == "ready"
     texts = policy.current_inputs(context, now) if personal else []
     try:
+        if state != "privacy_off":
+            context["_daily_receipts"] = await ledger.load(uid)
         history = policy.history(runtime.get_supabase(), uid, day, now, learn=False)
         if personal:
             hist, memories = await asyncio.gather(history, family_store.load_memory_snapshot(uid))
@@ -96,6 +98,12 @@ async def select(uid, context, children, ranked, limit, preferred):
     months = family_store.age_in_months(children[0].get("birth_date"), on=day) if len(children) == 1 else None
     offset = day.toordinal() % len(_GENERAL)
     general = _GENERAL[offset:] + _GENERAL[:offset]
+    prior = context.get("_daily_receipts", ({}, None))[0]
+    today = prior.get(day.isoformat(), [])
+    yesterday = prior.get((day - timedelta(days=1)).isoformat(), [])
+    blocked = {k for r in yesterday for k in r["keys"]}
+    positions = {(r["id"], r["category"]): i for i, r in enumerate(today)}
+    context["_blocked_sources"] = blocked
     candidates = []
     for card in ranked:
         topic = card.get("topic")
@@ -128,7 +136,18 @@ async def select(uid, context, children, ranked, limit, preferred):
             if not keys:
                 continue
             keys.update({("id", base["id"]), ("topic", base["topic"])})
+            if today and (base["id"], category) not in positions:
+                continue
+            if any(ledger.fingerprint(k) in blocked for k in keys):
+                continue
             options.append((base, category, keys))
+    if today:
+        options.sort(key=lambda o: positions[(o[0]["id"], o[1])])
+    elif "_daily_receipts" in context and runtime.get_supabase():
+        # Sparse catalogs should not serve every eligible general topic on
+        # the first launch only to return an empty shelf tomorrow.
+        if not yesterday and not any(o[0].get("is_conversation_match") for o in options):
+            limit = min(limit, max(1, len({o[0]["topic"] for o in options}) // 2))
     # The same reviewed source can be catalogued in two different topics.
     # Try alternative pairs instead of greedily using the only match of a
     # later topic. At most three picks from eight topics and three lanes.
@@ -139,3 +158,42 @@ async def select(uid, context, children, ranked, limit, preferred):
             return [delivery.category_feed_card(base, category, locale, context_state=state)
                     for base, category, _ in group]
     return []
+
+
+def label_resource(card):
+    """A source guide is not an original long read, even on an old U2 wire lane."""
+    article = next((r for r in card.get("resources") or [] if r.get("kind") == "article"), {})
+    title = (article.get("title") or "").strip()
+    if title and not card.get("content_version"):
+        card.update(title=title, display_title=title, delivery_title=title,
+                    headline_source="article", reading_kind="resource_guide", full_length=False)
+        if article.get("description"):
+            card["summary"] = article["description"]
+
+
+def receipt(card):
+    keys = {("id", card["id"]), ("topic", card["topic"])}
+    for r in card["resources"]:
+        keys.update(_source_keys(r))
+    return dict(id=card["id"], category=card["content_category"],
+                ref=card.get("recommendation_id"), prepared=card.get("prepared_content_set_id"),
+                version=card.get("content_version"), keys=sorted(map(ledger.fingerprint, keys)))
+
+
+async def publish(uid, context, cards):
+    clean = []
+    for card in cards:
+        label_resource(card)
+        card["day"] = context["shelf_day"].isoformat()
+        if not set(receipt(card)["keys"]).intersection(context.get("_blocked_sources", ())):
+            clean.append(card)
+    if not clean or "_daily_receipts" not in context:
+        return clean
+    try:
+        choices = [(receipt(c), c) for c in clean]
+        frozen = await ledger.freeze(uid, context["shelf_day"], [r for r, _ in choices],
+                                     context["_daily_receipts"])
+        return [card for pin in frozen for r, card in choices if r == pin]
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Shelf receipt unavailable: %s", type(exc).__name__)
+        return []

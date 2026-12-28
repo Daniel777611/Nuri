@@ -1518,6 +1518,7 @@ def local_day(tz_name: Optional[str], now: datetime) -> tuple[date, str]:
 def public_card(row: dict, *, audience: str, nickname: str, locale: Optional[str] = None) -> dict:
     card = localized_card(row.get("card") or {}, locale)
     edition = card.pop("_edition", None)
+    card.pop("_daily_text", None)
     card.pop("i18n", None)
     for key in ("thumbnail_url", "image_url"):
         if key in card:
@@ -1575,6 +1576,13 @@ class DailyPostStore:
 
     def recent_urls(self, user_id: str, now: datetime) -> set[str]:
         since = (now - timedelta(days=REPEAT_WINDOW_DAYS)).date().isoformat()
+        from backend.feed import editorial, editorial_quality
+        if editorial.enabled():
+            projection = ("source_url,evidence:card->sources,headline:card->>headline,"
+                          "daily_title:card->_edition->>title,daily_text:card->>_daily_text")
+            rows = self.sb.table(self.table).select(projection).eq("user_id", user_id) \
+                .gte("day", since).execute().data or []
+            return editorial_quality.Recent(rows)
         rows = self.sb.table(self.table).select("source_url").eq("user_id", user_id) \
             .gte("day", since).execute().data or []
         return {r["source_url"] for r in rows if r.get("source_url")}

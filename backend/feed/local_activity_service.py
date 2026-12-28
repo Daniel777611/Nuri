@@ -376,7 +376,8 @@ async def _recommendations(sb: Any, uid: str, *, locale: str, now: datetime,
                 if item["id"] not in ids and through is not None and day <= through:
                     retained.setdefault(item["id"], item)
         persisted = [
-            {**item, "_valid_through": (day + timedelta(days=2)).isoformat()} for item in items
+            {**item, "_selected_day": day.isoformat(),
+             "_valid_through": (day + timedelta(days=2)).isoformat()} for item in items
         ]
 
         def save():

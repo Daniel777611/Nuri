@@ -227,7 +227,10 @@ def test_u2_four_chapters_fourteen_blocks_and_optional_first_intro_cover(fake):
     client.data["blocks"][0]["image_requested"] = False
     assert _write(content_type="U2") is not None
     client.data["blocks"][1]["image_requested"] = True
+    assert _write(content_type="U2")["blocks"][1]["image_requested"] is True
+    client.data["blocks"][2]["image_requested"] = True  # continuation must not repeat an illustration
     assert _write(content_type="U2") is None
+    client.data["blocks"][2]["image_requested"] = False
     client.data["blocks"][1]["image_requested"] = False
     client.data["blocks"][2]["evidence_quotes"][0]["quote"] = "invented first person account"
     assert _write(content_type="U2") is None

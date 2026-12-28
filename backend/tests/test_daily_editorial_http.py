@@ -261,6 +261,10 @@ def test_chapter_only_is_never_a_cover(flow):
     card = home(flow, "experience", True)["card"]
     stored = flow.db.tables[dp.TABLE][0]["card"]["_edition"]
     stored["art"][0].update(role="chapter_illustration", block_id="b1")
+    assert flow.client.get(HOME + "/" + card["id"]).status_code == 409
+    # A legacy chapter pin is still readable. Current pins cannot be reassigned.
+    stored.pop("art_contract")
+    stored["art"][0].pop("binding")
     read = flow.client.get(HOME + "/" + card["id"]).json()["card"]
     assert read["blocks"][1]["asset_ids"] and read["cover_asset_id"] is None
     assert read["content_version"] != card["content_version"]

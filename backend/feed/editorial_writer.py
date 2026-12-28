@@ -67,7 +67,7 @@ Every substantive block must cite zero-based source_indices and provide one exac
 If the sources cannot support a useful, safe, complete piece, return empty title, summary, blocks and script. Do not pad or ask for more source calls.
 U1 subtype quick_tip is a useful short answer without mandatory illustrations; subtype visual_steps has titled action steps and EVERY step requires its own reviewed illustration later. U2 subtype synthesis compares evidence and conditions; subtype experience attributes actual sourced people and limits, never invents an interview or first-person episode. U2 can have text-only chapters. Its first section has chapter_id and chapter_title; later paragraphs in the same chapter repeat chapter_id and set chapter_title to null. End with a separately sourced summary. U3 guides an existing podcast, U4 guides an existing video, U6 describes a sourced event. U5 is playback of an existing content ID and has no separate draft.
 The podcast_script is original spoken narration of this draft only, not a transcript of external media. Keep it brief; omit buttons, citations and links.
-Return exactly the JSON schema. heading is only for a U1 step; chapter_id and chapter_title are null outside U2 sections. image_required is a hard step illustration requirement, never a claim an image exists. image_requested is an OPTIONAL editorial image request and may only be true on the first intro block; never use it to satisfy image_required. Never assert a source image is licensed or available."""
+Return exactly the JSON schema. heading is only for a U1 step; chapter_id and chapter_title are null outside U2 sections. image_required is a hard step illustration requirement, never a claim an image exists. image_requested is OPTIONAL on the first intro or the first paragraph of a U2 chapter; never use it to satisfy image_required. Never assert a source image is licensed or available."""
 
 TYPE_RULE = {
     "U1": "Choose quick_tip for a source-backed short tip without required pictures, or visual_steps for ordered actions where each titled step needs its own picture. Optional intro cover is not a step picture.",
@@ -194,7 +194,10 @@ def _validate(data: object, sources: list[dict], content_type: str, locale: str)
                 and ((kind == "intro" and position != 0)
                      or (kind == "caution" and position != len(blocks) - 1))):
             return None
-        if (type(image_requested) is not bool or (image_requested and (position != 0 or kind != "intro"))
+        if (type(image_requested) is not bool or (image_requested and not (
+                (position == 0 and kind == "intro") or
+                (content_type == "U2" and kind == "section" and isinstance(chapter_id, str)
+                 and chapter_id not in chapters)))
                 or (block["image_required"] and image_requested)):
             return None
         if content_type == "U1" and kind == "step":
@@ -269,6 +272,18 @@ async def write_edition(*, sources: list[dict], locale: str, content_type: str, 
     try:
         prompt = SYSTEM.format(language=LOCALES[locale], content_type=content_type,
                                type_rule=TYPE_RULE[content_type])
+        if content_type == "U2":
+            prompt += ("\nFor U2 image_requested is also allowed on the first paragraph of a chapter. "
+                       "Request for concrete scenes a visual can explain; false for abstract text. "
+                       "An intro illustration does not illustrate a chapter. Up to four images total.")
+        if locale.startswith("zh") and content_type in {"U1", "U2"}:
+            prompt += ("\n中文正文仅计汉字，标题、脚本不计。不得重复或编造凑字数。"
+                       "证据不够就返回空 blocks。每段用该段原始来源的逐字证据。")
+            prompt += ("写三至五个具体要点，全文150至350字。按顺序操作的图解限三至四步，每步一图，"
+                       "不能省略必要步骤，五步可在信息完整时合并为四步，否则不交稿。"
+                       if content_type == "U1" else
+                       "引言、三至五个有独立标题的章节和独立小结，正文共800至1600字。"
+                       "展开情境、依据和适用边界，不要把同一建议换词复述。")
         async with asyncio.timeout(TIMEOUT_S):
             response = await runtime.aoai.with_options(timeout=TIMEOUT_S, max_retries=0).chat.completions.create(
                 model=model, store=False,

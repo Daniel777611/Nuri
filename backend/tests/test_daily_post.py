@@ -420,6 +420,7 @@ class _Query:
             self._filters.append(lambda row: str(row.get(c)) == str(v))
         return self
     def gte(self, c, v): self._filters.append(lambda r: str(r.get(c)) >= str(v)); return self
+    def lt(self, c, v): self._filters.append(lambda r: str(r.get(c)) < str(v)); return self
     def is_(self, c, _v): self._filters.append(lambda r: r.get(c) is None); return self
     def limit(self, n, **_k): self._limit = n; return self
     def order(self, *_a, **_k): return self
@@ -428,7 +429,9 @@ class _Query:
         with self._db.lock:
             rows = self._db.tables.setdefault(self._table, [])
             if self._op == "insert":
-                if any(r["user_id"] == self._payload["user_id"] and r["day"] == self._payload["day"] for r in rows):
+                if any((r["key"] == self._payload["key"] if self._table == "app_settings"
+                        else r["user_id"] == self._payload["user_id"] and r["day"] == self._payload["day"])
+                       for r in rows):
                     raise RuntimeError("23505 duplicate key value violates unique constraint")
                 rows.append(dict(self._payload))
                 return SimpleNamespace(data=[dict(self._payload)])
