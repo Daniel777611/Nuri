@@ -1,0 +1,305 @@
+private extension ForYouPage {
+    @MainActor
+    func runRouteFixture() async {
+        typealias F = RouteFixture
+        if F.isPicks {
+            await runPicksFixture()
+            return
+        }
+        if F.scenario.hasPrefix("wait") {
+            let route = F.u2 ? "/feed/personalized" : "/feed/daily-post"
+            let other = F.u2 ? "/feed/daily-post" : "/feed/personalized"
+            var observed = false
+            let refresh = F.scenario == "waitRefresh"
+            let retain = F.scenario == "waitRetain"
+            var retained = false
+            var sawPeer = false
+            for tick in 0..<170 {
+                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+                if !pending.isEmpty {
+                    observed = true
+                    if retain { retained = today.contains { $0.reference.itemID == F.id } }
+                }
+                if retain && !loading && F.hits(route) == 1 && !observed { await self.refresh() }
+                if !pending.isEmpty && today.contains(where: { $0.reference.itemID == "colors" }) { sawPeer = true }
+                if tick == 15 && refresh && observed { await self.refresh() }
+                guard observed && !loading && pending.isEmpty && tick > 65 else { continue }
+                let current = today.contains { $0.reference.itemID == F.id }
+                let peer = today.contains { $0.reference.itemID == "colors" }
+                let allowed = !F.legacy
+                let n = (refresh || retain) ? 2 : 1
+                let resumed = (F.scenario != "waitResume" || F.hits("resumed") == 1)
+                let ok = resumed && (!retain || retained) && F.hits(route) == ((F.scenario == "waitTimeout" || retain) ? 3 : 2) && F.hits(other) == n && F.hits("/feed/daily-video") == n &&
+                    F.hits("/push/feedback") == n && !failed && current == allowed && (F.u2 || (peer && sawPeer))
+                F.mark(ok, "requests=\(F.hits(route)),other=\(F.hits(other)),video=\(F.hits("/feed/daily-video")),feedback=\(F.hits("/push/feedback")),current=\(current),peer=\(peer),during=\(sawPeer),retained=\(retained),resumed=\(resumed)")
+                return
+            }
+            F.mark(false, "retry timeout or no pending")
+            return
+        }
+        guard !F.touch else { return }
+        for _ in 0..<220 {
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            guard let route = selected else { continue }
+            if route.item.reference.itemID != F.id || filter != (F.videoTest ? .videos : .articles) || route.listen {
+                F.mark(false, "wrong reader selected on push page")
+            }
+            return
+        }
+    }
+}
+
+// The simulator-only project starts a real ForYouPage using brand-new synthetic
+// account IDs for every launch. Never project a fixture directly into its UI.
+func seedPicksFixture() {
+    typealias F = RouteFixture
+    guard F.scenario == "picksOlder" || F.scenario == "picksColdPodcasts" else { return }
+    let service = ForYouService(token: F.authorization, language: ForYouLanguage("zh-CN"), aiAllowed: true)
+    do {
+        if F.scenario == "picksColdPodcasts" {
+            func parse(_ row: F.Row) throws -> ForYouArticle? {
+                let data = try JSONSerialization.data(withJSONObject: row)
+                let wire = try JSONDecoder().decode(ForYouWireCard.self, from: data)
+                return service.article(wire, kind: .personalized)
+            }
+            // A body alone used to keep a revoked episode alive in both feeds.
+            var row = F.episodeWithBody()
+            guard try parse(row) == nil else { F.mark(false, "body-only U3"); return }
+            var audio: F.Row = ["kind":"podcast", "url":"https://press.offline.invalid/episode",
+                                "title":"Episode", "publisher":"Demo", "source_verified":false]
+            row["original_media"] = audio
+            guard try parse(row) == nil else { F.mark(false, "unverified U3"); return }
+            audio["source_verified"] = true
+            audio["cover_url"] = "https://art.offline.invalid/cover.png"
+            row["original_media"] = audio
+            row["source_status"] = "unavailable"
+            guard try parse(row) == nil else { F.mark(false, "withdrawn U3"); return }
+            row["source_status"] = "available"
+            guard let episode = try parse(row), episode.originalURL != nil,
+                  PushFilter.podcasts.includes(episode.item) else { F.mark(false, "valid U3 control"); return }
+            var cached = episode.item
+            cached.seenAt = F.previousTime
+            cached.lastRecommendedAt = F.previousTime
+            cached.recommendedAt = F.previousTime
+            cached.publicationDay = F.previousDay
+            cached.contentLanguage = "zh-CN"
+            var history = ForYouHistory()
+            history.recent = [cached]
+            history.persist(userID: F.owner)
+            guard let stored = ForYouHistory.read(userID: F.owner).recent.first,
+                  stored.reference.itemID == F.cachedEpisodeID, stored.lastRecommendedAt == F.previousTime
+            else { F.mark(false, "cached U3 was not persisted"); return }
+            return
+        }
+        let bytes = try JSONSerialization.data(withJSONObject: F.earlierPost())
+        let wire = try JSONDecoder().decode(ForYouWireCard.self, from: bytes)
+        guard let post = service.article(wire, kind: .dailyPost),
+              post.item.reference.itemID == F.earlierID,
+              post.item.hasPodcast == true, PushFilter.podcasts.includes(post.item),
+              post.narration(mode: .podcast, fallbackLocale: "zh-CN")?.text == F.episodeScript
+        else { F.mark(false, "earlier podcast eligibility"); return }
+        var old = post.item
+        old.lastRecommendedAt = F.previousTime
+        old.seenAt = F.previousTime
+        old.recommendedAt = F.previousTime
+        old.publicationDay = F.previousDay
+        var history = ForYouHistory()
+        var priorVideo = ForYouItem(
+            reference: ForYouReference(kind: .dailyVideo, itemID: "earlier-video", template: "U4"),
+            title: "小船动画", summary: "纸船在海浪中。")
+        priorVideo.contentLanguage = "zh-CN"
+        priorVideo.seenAt = F.previousTime.addingTimeInterval(-120)
+        priorVideo.lastRecommendedAt = priorVideo.seenAt
+        history.recent = [old, priorVideo]
+        // More recent hidden and disliked items must not outrank the usable post.
+        for key in ["hidden-qa", "disliked-qa", "expired-qa"] {
+            let end = key == "expired-qa"
+            let ref = ForYouReference(kind: end ? .localActivity : .dailyPost,
+                                      itemID: key, template: end ? "U6" : "U1")
+            var item = ForYouItem(reference: ref, title: "排除测试", summary: "不可用的旧推荐。")
+            item.contentLanguage = "zh-CN"
+            item.lastRecommendedAt = F.previousTime.addingTimeInterval(120)
+            item.seenAt = F.previousTime.addingTimeInterval(120)
+            if end { item.activityEnd = F.previousTime }
+            if key == "hidden-qa" { history.hiddenKeys = [item.id] }
+            if key == "disliked-qa" { history.disliked = [item.id] }
+            history.recent.insert(item, at: 0)
+        }
+        history.persist(userID: F.owner)
+        guard let restored = ForYouHistory.read(userID: F.owner).recent.first(where: { $0.id == old.id }),
+              restored.lastRecommendedAt == F.previousTime, restored.hasPodcast == true else {
+            F.mark(false, "history round trip"); return
+        }
+    } catch {
+        F.mark(false, "earlier card decode")
+    }
+}
+
+private extension ForYouPage {
+    @MainActor
+    func runPicksFixture() async {
+        typealias F = RouteFixture
+        enum Fault: Error {
+            case timeout, missing, wrongCategory, duplicate, filtered, unmounted, stale,
+                 fresh, isolation, background, preflight, dating, requests
+        }
+        func verify(_ requested: PushFilter) throws -> ForYouItem {
+            let rows = picks
+            guard filter == requested, let first = rows.first,
+                  rows.allSatisfy({ !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+            else { throw Fault.missing }
+            guard rows.allSatisfy({ requested.includes($0) }) else { throw Fault.wrongCategory }
+            guard Set(rows.map(\.id)).count == rows.count else { throw Fault.duplicate }
+            let fingerprints = rows.compactMap(\.contentFingerprint)
+            guard Set(fingerprints).count == fingerprints.count else { throw Fault.duplicate }
+            guard !rows.contains(where: { $0.reference.itemID.hasSuffix("-qa") || $0.hasEnded(at: .now) })
+            else { throw Fault.filtered }
+            return first
+        }
+        func settled() async throws {
+            for _ in 0..<150 {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                if !loading { return }
+            }
+            throw Fault.timeout
+        }
+        func waitFor(_ key: String) async throws {
+            for _ in 0..<40 {
+                if F.hits(key) > 0 { return }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            throw Fault.requests
+        }
+        func observe(_ requested: PushFilter, expectID: String? = nil) async throws -> ForYouItem {
+            selectFilter(requested)
+            for _ in 0..<40 {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                let row = try verify(requested)
+                if let expected = expectID, expected != row.reference.itemID { continue }
+                let witness = "mounted-" + userID + "-" + requested.rawValue + "-" + row.id
+                if F.hits(witness) > 0 { return row }
+            }
+            throw Fault.unmounted
+        }
+        do {
+            // The lane must already offer something before refresh completes.
+            _ = try verify(.all)
+            try await settled()
+            guard F.hits("/feed/daily-post") > 0, F.hits("/feed/daily-video") > 0,
+                  F.hits("/feed/personalized") > 0, F.hits("/feed/local-activities") > 0
+            else { throw Fault.requests }
+            let cold = F.scenario.hasPrefix("picksCold")
+            if cold || userID == F.secondOwner {
+                let cachedEpisode = F.scenario == "picksColdPodcasts"
+                let allowedHistory = cachedEpisode ? [F.cachedEpisodeID] : [String]()
+                guard history.recent.allSatisfy({ allowedHistory.contains($0.reference.itemID) }),
+                      history.saved.isEmpty, today.isEmpty
+                else { throw Fault.isolation }
+                let expected = String(F.scenario.dropFirst("picksCold".count)).lowercased()
+                let destination = PushFilter(rawValue: expected) ?? .all
+                let order: [PushFilter] = destination == .all
+                    ? [.articles, .podcasts, .videos, .events, .all] : [destination]
+                for option in order {
+                    _ = try await observe(option)
+                    if F.scenario == "picksColdAll" || cachedEpisode || userID == F.secondOwner {
+                        let category = option == .events ? "activities" : option.rawValue
+                        let owner = userID == F.secondOwner ? "secondary-" : "owner-"
+                        try await waitFor("recent-" + owner + category)
+                    }
+                    if F.scenario == "picksColdArticles" {
+                        try await waitFor("anonymous-guides")
+                        try await waitFor("recent-owner-articles")
+                        for _ in 0..<40 {
+                            if !publicGuides.isEmpty && remotePrevious[.articles] != nil { break }
+                            try await Task.sleep(nanoseconds: 100_000_000)
+                        }
+                        let lead = try verify(.articles)
+                        guard publicGuides.count == 1,
+                              publicGuides.first?.title == F.guideTitle,
+                              publicGuides.first?.url.absoluteString == F.guideURL,
+                              remotePrevious[.articles]?.isEmpty == true,
+                              lead.reference.editorial != nil, lead.id == offlinePicks.first?.id
+                        else { throw Fault.filtered }
+                    }
+                    if cachedEpisode {
+                        try await Task.sleep(nanoseconds: 350_000_000)
+                        let after404 = try verify(.podcasts)
+                        guard after404.localPick == .audio, !loading,
+                              remotePrevious[.podcasts] == nil else { throw Fault.filtered }
+                    }
+                    guard picks.allSatisfy({ $0.localPick != nil || $0.reference.editorial != nil }),
+                          !picks.contains(where: { $0.reference.itemID == F.earlierID })
+                    else { throw Fault.isolation }
+                }
+                if cold {
+                    guard destination.rawValue == expected else { throw Fault.wrongCategory }
+                    try await waitFor("/feed/recent-readable")
+                    let source = cachedEpisode ? "cached-U3-excluded recent-404 body-only-rejected" : "no-history"
+                    F.mark(true, "picks=ok empty-index " + source + " mounted=" + order.map(\.rawValue).joined(separator: ","))
+                    return
+                }
+                guard F.scenario == "picksIsolation", F.hits("alternate-request") > 0,
+                      F.hits("account-B", add: true) == 1 else { throw Fault.isolation }
+                NotificationCenter.default.post(name: F.switchAccount, object: nil)
+                return
+            }
+            guard userID == F.owner else { throw Fault.isolation }
+            let old = try await observe(.articles, expectID: F.earlierID)
+            guard old.title == F.earlierTitle, old.reference.edition?.version == "earlier-edition",
+                  old.publicationDay == F.previousDay ||
+                    old.published.map({ Calendar.current.isDate($0, inSameDayAs: F.previousTime) }) == true
+            else { throw Fault.dating }
+            guard today.allSatisfy({ $0.reference.itemID != F.earlierID }),
+                  old.hasPodcast == true, PushFilter.podcasts.includes(old)
+            else { throw Fault.stale }
+            let storage = ForYouHistory.read(userID: F.owner)
+            if F.scenario == "picksOlder" {
+                guard F.hits(F.earlierPath) > 0,
+                      storage.recent.first(where: { $0.reference.itemID == F.earlierID })?.lastRecommendedAt == F.previousTime
+                else { throw Fault.stale }
+            } else {
+                try await waitFor("recent-owner-articles")
+                guard remotePrevious[.articles]?.map({ $0.reference.itemID }) == [F.earlierID],
+                      F.hits(F.earlierPath) == 0, storage.recent.isEmpty,
+                      storage.saved.isEmpty, storage.knownDeliveries.isEmpty
+                else { throw Fault.stale }
+            }
+            if F.scenario == "picksIsolation" {
+                if F.hits("account-A", add: true) == 1 {
+                    NotificationCenter.default.post(name: F.switchAccount, object: nil)
+                    return
+                }
+                guard F.hits("account-B") == 1, F.hits("account-A") == 2,
+                      ForYouHistory.read(userID: F.secondOwner).recent.isEmpty
+                else { throw Fault.isolation }
+                F.mark(true, "picks=ok same-view A-B-A server history token+account isolation")
+            } else if F.scenario == "picksRefresh" {
+                let episode = try await observe(.podcasts, expectID: F.earlierID)
+                try await waitFor("recent-owner-podcasts")
+                guard remotePrevious[.podcasts]?.map({ $0.reference.itemID }) == [F.earlierID],
+                      episode.hasPodcast == true,
+                      episode.reference.edition == old.reference.edition else { throw Fault.wrongCategory }
+                _ = try await observe(.articles, expectID: F.earlierID)
+                guard ForYouHistory.read(userID: F.owner).recent.isEmpty else { throw Fault.stale }
+                _ = F.hits("fresh-ready", add: true)
+                await refresh()
+                let ready = try await observe(.articles, expectID: F.id)
+                guard ready.title == F.name, ready.hasPodcast != true, !PushFilter.podcasts.includes(ready),
+                      F.hits("/feed/daily-post") >= 2 else { throw Fault.fresh }
+                F.mark(true, "picks=ok recent-readable server-only articles-podcasts-articles same-edition older-to-fresh ordinary post excluded from podcasts")
+            } else {
+                guard F.scenario == "picksOlder", F.hits("offline-error") > 0 else { throw Fault.background }
+                _ = try await observe(.videos)
+                try await waitFor("video-read-only")
+                _ = try await observe(.events)
+                _ = try await observe(.articles, expectID: F.earlierID)
+                F.mark(true, "picks=ok offline indexes cached ID verified detail video-no-translation previous-local-day podcast=eligible excluded=hidden,disliked,ended")
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            F.mark(false, "picks " + String(describing: error) + " filter=" + filter.rawValue +
+                " count=" + String(picks.count) + " checks=" + String(F.hits(F.earlierPath)))
+        }
+    }
+}
