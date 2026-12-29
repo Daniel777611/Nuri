@@ -7488,9 +7488,10 @@ def _get_dashboard_supabase(source: Optional[str], *, allow_secondary: bool = Tr
         raise HTTPException(503, "Testing dashboard database unavailable") from None
 
 
-from backend import admin_execution_traces
+from backend import admin_execution_traces, admin_content_production
 
 app.include_router(admin_execution_traces.make_router(_require_admin, _get_dashboard_supabase, _ai_message_id))
+app.include_router(admin_content_production.make_router(_require_admin, _get_dashboard_supabase))
 
 
 @app.get("/api/internal/admin-dashboard/readiness")

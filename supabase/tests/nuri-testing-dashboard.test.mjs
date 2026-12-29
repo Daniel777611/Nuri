@@ -3,6 +3,50 @@ import { createHash, createHmac } from "node:crypto";
 import { test } from "node:test";
 import { createGateway } from "../functions/nuri-testing-dashboard/gateway.mjs";
 
+test("production admits the two fixed pages only and drops unrelated details", async () => {
+  const token = "03".repeat(32);
+  const handle = createGateway({
+    expectedDigest: createHash("sha256").update(token).digest("hex"),
+    projectUrl: "https://synthetic.supabase.co", serviceKey: "synthetic",
+    send: async (_, options) => {
+      assert.equal(options.headers.has("Range"), false);
+      return Response.json([{ user_id: "private", idea: "private", steps: [
+        { stage: "提前备稿", status: "ok", details: { kind: "post", result: "ready", actor: "private" } },
+      ] }]);
+    },
+  });
+  for (const trace of [true, false]) {
+    const table = trace ? "nuri_turn_traces" : "notification_events";
+    const col = trace ? "created_at" : "scheduled_at";
+    const p = new URLSearchParams({
+      select: trace ? "created_at,event_count:facts->>event_count,steps:contributions->steps" : "scheduled_at,status,type,kind:data->>kind,idea:data->idea,opened_at,system_push_opened_at",
+      order: col + ".desc,id.desc", limit: trace ? "800" : "1000", offset: trace ? "18400" : "3000",
+    });
+    if (trace) {
+      p.set("pipeline", "eq.admin_push_v1");
+      p.set("pipeline_version", "eq.execution_v1");
+      p.set("facts->>operation", "in.(每日五时段选材,每日内容预备,生成文章通知,生成视频通知,请求每日图文,请求每日视频,生成个性化推荐,生成推荐卡片,准备推荐资料)");
+    }
+    p.append(col, "gte.2026-12-01T05:00:00+00:00");
+    p.append(col, "lte.2026-12-14T18:00:00.123456+00:00");
+    const call = (q, method = "GET") => handle(new Request(
+      "https://synthetic.supabase.co/functions/v1/nuri-testing-dashboard/rest/v1/" + table + "?" + q,
+      { method, headers: { "X-Nuri-Testing-Read-Token": token, Range: "0-9999" } }));
+    const res = await call(p);
+    assert.equal(res.status, 200);
+    const body = await res.text();
+    assert.ok(!body.includes("private"));
+    assert.equal(trace ? JSON.parse(body)[0].steps[0].details.result : JSON.parse(body)[0].idea, trace ? "ready" : true);
+    assert.equal((await call(p, "HEAD")).status, 400);
+    for (const [k, v] of [["select", p.get("select") + ",user_id"], ["limit","1"], ["offset","99999"],
+      ["pipeline","eq.admin_chat_v1"], ["or","(id.eq.1)"], [col,"gte.2020-01-01T00:00:00+00:00"]]) {
+      const q = new URLSearchParams(p);
+      q.set(k, v);
+      assert.equal((await call(q)).status, 400);
+    }
+  }
+});
+
 test("the test dashboard relays only permitted reads", async () => {
   const token = "01".repeat(32);
   const calls = [];

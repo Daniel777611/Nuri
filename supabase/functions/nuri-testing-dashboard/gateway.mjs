@@ -110,6 +110,50 @@ function goodFilters(table, params, scoped) {
   return true;
 }
 
+// The metrics reader has no arbitrary projection, account, ordering or range.
+function productionQuery(table, p) {
+  const trace = table === "nuri_turn_traces";
+  if (!trace && table !== "notification_events") return false;
+  const stamp = trace ? "created_at" : "scheduled_at";
+  const limit = trace ? 800 : 1000;
+  const fixed = {
+    select: trace ? "created_at,event_count:facts->>event_count,steps:contributions->steps" : "scheduled_at,status,type,kind:data->>kind,idea:data->idea,opened_at,system_push_opened_at",
+    order: stamp + ".desc,id.desc", limit: String(limit),
+  };
+  if (trace) Object.assign(fixed, {
+    pipeline: "eq.admin_push_v1", pipeline_version: "eq.execution_v1",
+    "facts->>operation": "in.(每日五时段选材,每日内容预备,生成文章通知,生成视频通知,请求每日图文,请求每日视频,生成个性化推荐,生成推荐卡片,准备推荐资料)",
+  });
+  if (Array.from(p).length !== Object.keys(fixed).length + 3 ||
+      !Object.entries(fixed).every(([k, v]) => p.getAll(k).length === 1 && p.get(k) === v)) return false;
+  const [a, b] = p.getAll(stamp);
+  const offset = p.get("offset");
+  if (!/^gte\.\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$/.test(a) ||
+      !/^lte\.\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?\+00:00$/.test(b) ||
+      !/^(0|[1-9]\d{0,4})$/.test(offset)) return false;
+  const span = Date.parse(b.slice(4)) - Date.parse(a.slice(4));
+  return span >= 0 && span <= 15 * 86400000 && Number(offset) % limit === 0 &&
+    Number(offset) < limit * (trace ? 24 : 4);
+}
+
+function productionRow(row, trace) {
+  if (!trace) {
+    const { scheduled_at, status, type, kind, opened_at, system_push_opened_at } = row;
+    return { scheduled_at, status, type, kind, opened_at, system_push_opened_at,
+      ...(Object.hasOwn(row, "idea") ? { idea: Boolean(row.idea) } : {}) };
+  }
+  const { created_at, event_count } = row;
+  if (!Array.isArray(row.steps)) return { created_at, event_count };
+  const steps = row.steps.slice(0, 160).map(step => {
+    if (!step || typeof step !== "object") return null;
+    const { stage, status, reason, elapsed_ms } = step;
+    const { call_site, kind, mode, external, count, result, status: state } = step.details || {};
+    return { stage, status, reason, elapsed_ms,
+      details: { call_site, kind, mode, external, count, result, status: state } };
+  });
+  return { created_at, event_count, steps };
+}
+
 export function createGateway({ expectedDigest, projectUrl, serviceKey, send = fetch }) {
   return async function handle(request) {
     const deny = (status) => new Response(null, { status, headers: { "Cache-Control": noStore } });
@@ -127,14 +171,15 @@ export function createGateway({ expectedDigest, projectUrl, serviceKey, send = f
     if (!/^https:\/\/[a-z0-9]+\.supabase\.co\/?$/.test(projectUrl) || !serviceKey) return deny(503);
     const scoped = table === "nuri_turn_traces" && projection.endsWith(",contributions")
       ? await recordScope(url.searchParams, serviceKey) : null;
-    if (!readerSelection(table, projection, url.searchParams) &&
+    const production = request.method === "GET" && productionQuery(table, url.searchParams);
+    if (!production && !readerSelection(table, projection, url.searchParams) &&
         (!goodSelection(table, projection) || !goodFilters(table, url.searchParams, scoped))) return deny(400);
 
     const upstream = new URL(`/rest/v1/${table}`, projectUrl);
     upstream.search = url.search;
     upstream.searchParams.set("select", projection);
     const requestHeaders = new Headers({ apikey: serviceKey, Authorization: `Bearer ${serviceKey}` });
-    for (const name of ["Accept", "Range", "Range-Unit", "Prefer"]) {
+    for (const name of production ? [] : ["Accept", "Range", "Range-Unit", "Prefer"]) {
       const value = request.headers.get(name);
       if (value) requestHeaders.set(name, value);
     }
@@ -144,6 +189,14 @@ export function createGateway({ expectedDigest, projectUrl, serviceKey, send = f
       for (const name of ["Content-Type", "Content-Range", "Range-Unit"]) {
         const value = response.headers.get(name);
         if (value) headers.set(name, value);
+      }
+      if (production) {
+        if (!response.ok) return deny(502);
+        const rows = await response.json();
+        if (!Array.isArray(rows)) return deny(502);
+        headers.set("Content-Type", "application/json");
+        return new Response(JSON.stringify(rows.map(row => productionRow(row, table === "nuri_turn_traces"))),
+          { status: response.status, headers });
       }
       if (scoped && request.method === "GET" && response.ok) {
         const rows = await response.json();
