@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import time
 import wave
 from urllib.parse import urlsplit
@@ -11,19 +12,39 @@ from urllib.parse import urlsplit
 from backend import eleven_wire as wire
 
 
+def checked_out_sha():
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "--verify", "HEAD"], stderr=subprocess.DEVNULL,
+            timeout=3, text=True,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def check(env):
-    sha = env.get("NURI_VOICE_CHECK_SHA", "")
-    if not sha or sha != env.get("VERCEL_GIT_COMMIT_SHA"):
+    sha = env.get("NURI_VOICE_CHECK_SHA", "").strip()
+    if not sha:
+        print("Alpha voice preflight: not selected")
         return
-    if not (re.fullmatch("[0-9a-f]{40}", sha)
-            and env.get("VERCEL_ENV") == "preview"
-            and env.get("VERCEL_GIT_COMMIT_REF") == "Testing-Backend-Alpha"
-            and env.get("VERCEL_GIT_REPO_OWNER", "").lower() == "daniel777611"
-            and env.get("VERCEL_GIT_REPO_SLUG", "").lower() == "nuri"
-            and env.get("NURI_ALPHA_FEATURES") == "1"
-            and env.get("SUPABASE_URL", "").rstrip("/") == "https://kyxnnrmyzmdutqylsxpw.supabase.co"
-            and env.get("ELEVENLABS_API_KEY", "").strip()):
-        raise SystemExit("Alpha voice preflight: configuration mismatch")
+    actual = env.get("VERCEL_GIT_COMMIT_SHA", "").strip() or checked_out_sha()
+    if not re.fullmatch("[0-9a-f]{40}", actual):
+        raise SystemExit("Alpha voice preflight: missing Git revision")
+    if sha != actual:
+        print("Alpha voice preflight: another revision selected")
+        return
+    checks = {
+        "preview": env.get("VERCEL_ENV") == "preview",
+        "branch": env.get("VERCEL_GIT_COMMIT_REF") == "Testing-Backend-Alpha",
+        "owner": env.get("VERCEL_GIT_REPO_OWNER", "").lower() == "daniel777611",
+        "repository": env.get("VERCEL_GIT_REPO_SLUG", "").lower() == "nuri",
+        "alpha": env.get("NURI_ALPHA_FEATURES") == "1",
+        "database": env.get("SUPABASE_URL", "").rstrip("/") == "https://kyxnnrmyzmdutqylsxpw.supabase.co",
+        "voice": bool(env.get("ELEVENLABS_API_KEY", "").strip()),
+    }
+    missing = ", ".join(name for name, ok in checks.items() if not ok)
+    if missing:
+        raise SystemExit("Alpha voice preflight: configuration mismatch: " + missing)
     text = "你好，我是 Nuri。今天过得怎么样？"
     dest = urlsplit(wire.URL)
     if dest.scheme != "https" or dest.netloc != "api.elevenlabs.io":

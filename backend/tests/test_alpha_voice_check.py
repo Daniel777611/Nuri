@@ -70,6 +70,18 @@ def test_rejects_unverified_target(isolated, key):
     assert not calls
 
 
+def test_git_checkout_fallback_and_missing_revision(isolated, monkeypatch):
+    env, _, calls = isolated
+    sha = env.pop("VERCEL_GIT_COMMIT_SHA")
+    monkeypatch.setattr(probe, "checked_out_sha", lambda: "")
+    with pytest.raises(SystemExit, match="missing Git revision"):
+        probe.check(env)
+    assert not calls
+    monkeypatch.setattr(probe, "checked_out_sha", lambda: sha)
+    probe.check(env)
+    assert len(calls) == 1
+
+
 def test_no_redirect_or_retry(isolated):
     env, fake, calls = isolated
     fake.status = 302
