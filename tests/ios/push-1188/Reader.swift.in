@@ -1,0 +1,999 @@
+private extension ForYouDetail {
+    // Mutate complete, decodable, published examples. A decoding exception
+    // is not accepted as evidence that the release gates work.
+    @MainActor
+    func validateReaderGates() throws -> String? {
+        typealias F = RouteFixture
+        let published = F.card()
+        func accepted(_ row: F.Row) throws -> Bool {
+            let wire = try JSONDecoder().decode(ForYouWireCard.self,
+                from: JSONSerialization.data(withJSONObject: row))
+            return service.article(wire, kind: item.reference.kind, context: item.reference) != nil
+        }
+        guard try accepted(published) else { return "control rejected" }
+        var probes: [(String,F.Row)] = []
+        for state in ["ready_for_review","needs_assets","needs_review","needs_sources","draft"] {
+            var row = published
+            row["status"] = state
+            probes.append((state,row))
+        }
+        var changed = published
+        var citations = changed["citations"] as! [F.Row]
+        citations[0]["sourceVersion"] = "v2"
+        changed["citations"] = citations
+        probes.append(("wrong evidence version",changed))
+        for (key, value) in [("blockId","wrong-step"),("anchor",""),("reviewStatus","pending")] {
+            var altered = published
+            var refs = altered["citations"] as! [F.Row]
+            refs[0][key] = value
+            altered["citations"] = refs
+            probes.append(("invalid citation " + key,altered))
+        }
+        changed = published
+        var sources = changed["sources"] as! [F.Row]
+        sources[0]["displayAllowed"] = false
+        changed["sources"] = sources
+        probes.append(("disallowed citation source",changed))
+        changed = published
+        var blocks = changed["blocks"] as! [F.Row]
+        blocks[1]["citationIds"] = ["unknown"]
+        changed["blocks"] = blocks
+        probes.append(("dangling citation",changed))
+        if F.u2 {
+            var missingSummary = published
+            missingSummary["blocks"] = Array((published["blocks"] as! [F.Row]).dropLast())
+            probes.append(("missing summary",missingSummary))
+        } else {
+            changed = published
+            changed["assets"] = [F.Row]()
+            probes.append(("missing all required art",changed))
+            let rejected: [(String,Any)] = [("review_status","pending"),("display_allowed",false),("status","removed"),
+                                                ("xywh",[0,0,0,10]),("role","cover")]
+            for (field, value) in rejected {
+                var assets = published["assets"] as! [F.Row]
+                // The second step requires this one image. A gallery from
+                // another step may not substitute for it.
+                guard assets[0]["assetId"] as? String == "wheels" else { return "malformed control" }
+                assets[0][field] = value
+                var row = published
+                row["assets"] = assets
+                probes.append(("ineligible asset " + field,row))
+            }
+        }
+        if F.versioned && !F.u2 {
+            guard let art = published["assets"] as? [F.Row],
+                  let wheels = art.firstIndex(where: { $0["assetId"] as? String == "wheels" }),
+                  let blue = art.firstIndex(where: { $0["assetId"] as? String == "blue" }),
+                  let steps = published["blocks"] as? [F.Row],
+                  let second = steps.firstIndex(where: { $0["blockId"] as? String == "step2" }),
+                  steps[second]["visualRequired"] as? Bool == true else {
+                return "missing synthetic step control"
+            }
+            func withArt(_ assets: [F.Row]) -> F.Row {
+                var row = published
+                row["assets"] = assets
+                return row
+            }
+            // Change one attribute at a time, keeping every other field valid.
+            for (field, value) in [("block_id","step1"), ("content_id","unrelated-story"), ("content_version","v1")] {
+                var wrong = art
+                wrong[wheels][field] = value
+                probes.append(("mismatched required image " + field, withArt(wrong)))
+            }
+            for index in [wheels, blue] {
+                var missing = art
+                missing.remove(at: index)
+                probes.append((index == wheels ? "step missing its only image" : "step missing its second image",
+                               withArt(missing)))
+            }
+            // Asset metadata is optional. Omit it first and verify that the
+            // positive control works. An explicit block mismatch must not be
+            // the reason that the next three probes are rejected.
+            var bare = art
+            for index in bare.indices {
+                for key in ["block_id","content_id","content_version"] {
+                    bare[index].removeValue(forKey: key)
+                }
+            }
+            let unscoped = withArt(bare)
+            guard try accepted(unscoped) else { return "optional image metadata became mandatory" }
+            var shared = steps
+            shared[second]["assetIds"] = ["red","wheels"]
+            var duplicate = unscoped
+            duplicate["blocks"] = shared
+            probes.append(("same asset in two required steps", duplicate))
+            var differentID = bare
+            differentID[wheels]["url"] = bare[blue]["url"]
+            probes.append(("same required image under another ID",withArt(differentID)))
+            shared[second]["assetIds"] = [String]()
+            var noIDs = unscoped
+            noIDs["blocks"] = shared
+            probes.append(("required step without asset references",noIDs))
+        }
+        var unexpected: [String] = []
+        if F.versioned {
+            let wire = try JSONDecoder().decode(ForYouWireCard.self,
+                from: JSONSerialization.data(withJSONObject: published))
+            guard wire.content_id == F.contentID, wire.content_version == F.contentVersion,
+                  let expected = PushEdition(F.contentID, F.contentVersion), item.reference.edition == expected,
+                  let stale = PushEdition(F.contentID, "v1"),
+                  let other = PushEdition("unrelated-story", F.contentVersion) else {
+                return "edition lost between the card and the reader"
+            }
+            for (label, replacement) in [("stale version",stale), ("other content",other)] {
+                var mismatched = item.reference
+                mismatched.edition = replacement
+                if service.article(wire, kind: item.reference.kind, context: mismatched) != nil {
+                    unexpected.append("accepted context " + label)
+                }
+                if item.reference.sameEdition(as: mismatched) || item.reference.playbackKey == mismatched.playbackKey {
+                    unexpected.append("reused context " + label)
+                }
+            }
+            // A malformed edition must fail even without a pinned context.
+            for field in ["content_id","content_version"] {
+                var incomplete = published
+                incomplete.removeValue(forKey: field)
+                let partial = try JSONDecoder().decode(ForYouWireCard.self,
+                    from: JSONSerialization.data(withJSONObject: incomplete))
+                if service.article(partial, kind: item.reference.kind, context: nil) != nil {
+                    unexpected.append("accepted missing " + field)
+                }
+            }
+        }
+        for (name, row) in probes {
+            if try accepted(row) { unexpected.append("accepted " + name) }
+        }
+        return unexpected.isEmpty ? nil : unexpected.joined(separator: ", ")
+    }
+
+    // Exercise the real detail resolver with a missing bitmap and then a
+    // recovered one. The API response and image metadata stay identical.
+    @MainActor
+    func validateRequiredBitmaps(_ article: ForYouArticle) async -> String? {
+        typealias F = RouteFixture
+        let figures = article.sections.flatMap { $0.figures }
+        guard figures.count == 3, figures.allSatisfy({
+            $0.required && $0.edition == item.reference.edition && F.hits("verified-" + $0.id) > 0
+        }) else { return "missing required bitmap or edition validation" }
+        _ = F.hits("simulate-outage", add: true)
+        do {
+            _ = try await service.detail(item.reference)
+            return "missing bitmap did not block detail"
+        } catch AlphaAPIError.invalidResponse {
+            guard F.hits("missing-raster") > 0, F.hits("wrong-raster-edition") == 0 else {
+                return "failure did not reach the requested bitmap"
+            }
+        } catch {
+            return "unrelated required image failure"
+        }
+        let previous = F.hits("verified-wheels")
+        _ = F.hits("resume", add: true)
+        do {
+            guard let loaded = try await service.detail(item.reference),
+                  loaded.item.reference.edition == item.reference.edition,
+                  F.hits("verified-wheels") > previous, F.hits("wrong-raster-edition") == 0,
+                  F.hits(F.detailPath) == 3 else { return "same edition did not recover" }
+        } catch { return "retry failed after restoring the bitmap" }
+        return nil
+    }
+
+    @MainActor
+    func runDetailFixture() async {
+        typealias F = RouteFixture
+        guard !F.touch else { return }
+        guard F.hits("open") == 1, F.hits("reader", add:true) == 1,
+              item.reference.itemID == F.id, !openListening,
+              item.reference.kind == (F.videoTest ? .dailyVideo : F.u2 ? .personalized : .dailyPost) else {
+            F.mark(false, "unexpected reader route")
+            return
+        }
+        for _ in 0..<200 {
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            guard !loading else { continue }
+            guard let article = displayedArticle, recordedOpen, article.isReading,
+                  article.item.reference.itemID == F.id, article.item.title == F.name,
+                  F.hits(F.detailPath) == 1, !F.u2 || F.hits("has-recommendation") == 1 else {
+                F.mark(false, "detail route, content or recommendation not preserved")
+                return
+            }
+            if F.scenario == "shapeU2Snake" {
+                let sections = article.sections
+                let ok = sections.count == 14 && sections.first?.role == "intro" &&
+                    sections.first?.figures.first?.cover == true && article.figures.count == 1 &&
+                    chapters(article).map({ $0.count }) == [3,3,4,2] && sections.last?.role == "summary" &&
+                    sections.last?.links.count == 3 && article.links.count == 3 &&
+                    sections.allSatisfy({ !$0.links.isEmpty }) && article.item.reference.edition != nil
+                do {
+                    let scenes = try await verifyScenePolicy()
+                    let checks = try checkDynamicPicks() + " " + scenes
+                    F.mark(ok, "U2 experience 14 blocks, 4 chapters, one cover, three sources, summary | " + checks)
+                } catch {
+                    F.mark(false, "dynamic checks " + String(describing: error))
+                }
+                return
+            }
+            if F.videoTest {
+                do {
+                    try await verifyVideoFixture(article)
+                    F.mark(true, "d92d7164 projected metadata and cover=ok id+version=consistent AVPlayer local synthetic H264 end=ok original recheck=200,404 no replacement; home empty after removal guarded, new day and separate owner unaffected")
+                } catch { F.mark(false, "U4 \(String(describing:error))") }
+                return
+            }
+            if F.network {
+                do {
+                    try await validateLocalHTTP(article)
+                    F.mark(true, "loopback=8766 daily=\(F.id) images=\(article.figures.count) cover=\(article.item.sessionCover != nil) denied=\(F.hits("asset-404")) rejected=\(F.hits("rejected")) history+saved=ok edition=matched source-count=\(article.links.count) read-aloud+podcast=payloads-0,1")
+                } catch {
+                    F.mark(false, "HTTP check \(String(describing:error))")
+                }
+                return
+            }
+            func paths(_ rows: [ForYouArticle.Source]) -> [String] {
+                rows.map { $0.url.lastPathComponent }.sorted()
+            }
+            let sections = article.sections
+            let keys = sections.compactMap { $0.blockID }
+            let roles = sections.compactMap { $0.role }
+            let all = paths(article.links)
+            let art = sections.flatMap { $0.figures.map { $0.id } }
+            let single = F.scenario == "experience"
+            let note = "reader=\(F.id) blocks=\(keys) sources=\(all) art=\(art)"
+            if F.legacy {
+                guard let legacy = sections.first(where: { $0.blockID == "legacy" }) else {
+                    F.mark(false, "lost legacy block " + note)
+                    return
+                }
+                F.mark(all == ["a"] && paths(legacy.links) == ["a"] &&
+                       article.bodyText.contains("纸火车会开到哪里"), "old wire " + note)
+                return
+            }
+            guard article.orderedReading, article.readingMinutes == 1,
+                  all == (single ? ["a"] : ["a","b","c"]),
+                  sections.allSatisfy({ !$0.links.isEmpty }),
+                  sections.flatMap({ $0.links }).allSatisfy({ $0.target?.fragment != nil && !$0.notes.isEmpty }),
+                  let narration = article.narrationText, !narration.contains("https://"),
+                  !narration.contains("候选素材目录"), !narration.contains("第1处观察") else {
+                F.mark(false, "wrong source union, reading time or spoken text " + note)
+                return
+            }
+            if F.u2 {
+                guard keys == ["intro","idea1","idea2","choose","last","end"],
+                      roles == ["intro","section","section","section","section","summary"],
+                      sections[1].sectionID == "listen", sections[2].sectionID == "listen",
+                      sections[1].body == F.idea1, sections[2].body == F.idea2,
+                      sections[5].body == F.ending, narration.hasSuffix(F.ending),
+                      paths(sections[1].links) == (single ? ["a"] : ["a","b"]),
+                      paths(sections[2].links) == (single ? ["a"] : ["c"]),
+                      paths(sections[5].links) == (single ? ["a"] : ["a","b"]),
+                      art == (F.scenario == "u2Snake" ? ["cover"] : []) else {
+                    F.mark(false, "chapter, summary or evidence mismatch " + note)
+                    return
+                }
+            } else {
+                guard keys == ["intro","step1","step2","step3"],
+                      roles == ["intro","step","step","step"],
+                      paths(sections[1].links) == ["a","b"], paths(sections[2].links) == ["b","c"],
+                      paths(sections[3].links) == ["c"],
+                      let primary = sections[1].links.first(where: { $0.url.lastPathComponent == "a" }),
+                      primary.notes.count >= 2,
+                      art == (F.scenario == "quickTip" ? [] : ["red","blue","wheels"]) else {
+                    F.mark(false, "step order, source deduplication or captions mismatch " + note)
+                    return
+                }
+                if F.scenario != "quickTip" {
+                    if F.scenario == "u1Snake" && sections[2].figures.first?.crop != CGRect(x:10, y:10, width:640, height:400) {
+                        F.mark(false, "ordered illustration lost its crop")
+                        return
+                    }
+                    guard sections[1].figures.map({ $0.id }) == ["red","blue"],
+                          sections[2].figures.map({ $0.id }) == ["wheels"],
+                          article.figures.allSatisfy({ $0.alt == F.alt[$0.id] &&
+                            $0.url.absoluteString == "https://art.offline.invalid/" + $0.id + ".png" }) else {
+                        F.mark(false, "misbound image URL or alt text " + note)
+                        return
+                    }
+                }
+            }
+            if F.versioned {
+                let ref = article.item.reference
+                let link = ref.link()
+                guard let edition = ref.edition, edition.id == F.contentID,
+                      edition.version == F.contentVersion, item.reference.edition == edition,
+                      link.content_id == F.contentID, link.content_version == F.contentVersion else {
+                    F.mark(false, "article or content link did not preserve the requested edition")
+                    return
+                }
+            }
+            let checkGates = ["u1","u2"].contains(F.scenario) || F.versioned
+            if checkGates {
+                do {
+                    if F.versioned { try verifyLocalEditions(article.item) }
+                    if let failure = try validateReaderGates() {
+                        F.mark(false, "gate failure " + failure)
+                        return
+                    }
+                } catch {
+                    F.mark(false, "unexpected control decoding failure")
+                    return
+                }
+            }
+            var result = note + " invalid-input checks=\(checkGates)"
+            if F.scenario == "u2Versioned" {
+                do { try await checkMediaTemplates() }
+                catch { F.mark(false, "templates U3-U7 " + String(describing:error)); return }
+                result += " U3-podcast U4-invalid-block U5-end-once U6-event U7-alert"
+            }
+            if F.versioned {
+                result += " edition=\(F.contentID)@\(F.contentVersion) context=checked history=isolated,bookmark,revision"
+                if !F.u2 {
+                    if let failure = await validateRequiredBitmaps(article) {
+                        F.mark(false, failure)
+                        return
+                    }
+                    result += " required-art=block,content,version,missing,duplicate raster=unavailable,recovered"
+                }
+            }
+            F.mark(true, result)
+            return
+        }
+        F.mark(false, "reader timeout")
+    }
+}
+
+private extension ForYouDetail {
+    @MainActor
+    func verifyLocalEditions(_ fresh: ForYouItem) throws {
+        let ref = fresh.reference
+        guard let edition = ref.edition else { throw AlphaAPIError.invalidResponse }
+        var old = ref
+        old.edition = PushEdition(edition.id, "older")
+        let previous = ForYouItem(reference: old, title: "first", summary: "old-only",
+                                  image: URL(string: "https://art.offline.invalid/outdated"))
+        var account = ForYouHistory()
+        account.remember([previous])
+        var clean = fresh
+        clean.summary = nil
+        clean.image = nil
+        account.remember([clean])
+        let link = ref.link()
+        var data = link.parameters as [String: Any]
+        data["content_id"] = edition.id
+        data["content_version"] = edition.version
+        data["saved"] = true
+        data["disliked"] = false
+        data["revision"] = 1
+        data["title"] = fresh.title
+        data["template"] = ref.template
+        let saved = try JSONDecoder().decode(PushFeedbackRecord.self, from: JSONSerialization.data(withJSONObject:data))
+        account.apply(saved, known: previous)
+        let a = "dual-a-" + RouteFixture.runID, b = "dual-b-" + RouteFixture.runID
+        defer {
+            for key in [a,b] {
+                UserDefaults.standard.removeObject(forKey: "nuri.swiftAlpha.push.history.v1." + key)
+            }
+        }
+        account.persist(userID: a)
+        let history = ForYouHistory.read(userID: a)
+        let other = ForYouHistory.read(userID: b)
+        guard history.recent.count == 1, history.recent.first?.reference.edition == edition,
+              history.recent.first?.summary == nil, history.recent.first?.image == nil,
+              history.saved.count == 1, history.saved.first?.reference.edition == edition,
+              history.saved.first?.summary == nil, history.saved.first?.image == nil,
+              history.saved.first?.sessionCover == nil, history.recent.first?.sessionCover == nil,
+              other.saved.isEmpty, other.recent.isEmpty,
+              !link.accepts(old.link()), link.accepts(saved.link),
+              fresh.supplementing(from: previous).summary != "old-only"
+        else { throw AlphaAPIError.invalidResponse }
+    }
+}
+
+private extension ForYouDetail {
+    @MainActor
+    func checkMediaTemplates() async throws {
+        typealias Row = RouteFixture.Row
+        let image = "https://art.offline.invalid/cover.png"
+        let page = "https://press.offline.invalid/details/demo"
+        func read(_ row: Row, _ kind: ForYouKind) throws -> ForYouArticle? {
+            let data = try JSONSerialization.data(withJSONObject: row)
+            let payload = try JSONDecoder().decode(ForYouWireCard.self, from:data)
+            return service.article(payload, kind:kind)
+        }
+        let base: Row = ["id":"qa-media","title":"Demo","summary":"Text","content_id":"sample","content_version":"v1"]
+        var podcast = base
+        podcast["template"] = "U3"
+        podcast["original_media"] = ["kind":"podcast","source_verified":true,"url":page,"title":"Episode 1",
+                                     "publisher":"Demo","cover_url":image] as Row
+        guard let episode = try read(podcast,.personalized),
+              episode.originalURL?.absoluteString == page, episode.item.image?.absoluteString == image,
+              episode.narrationText?.contains("Text") == true else { throw AlphaAPIError.invalidResponse }
+
+        var video = base
+        video["video_id"] = "QA0abc12345"
+        video["source_url"] = "https://www.youtube.com/watch?v=QA0abc12345"
+        video["thumbnail_url"] = image
+        guard let guide = try read(video,.dailyVideo), guide.originalURL != nil,
+              guide.item.image?.absoluteString == image else { throw AlphaAPIError.invalidResponse }
+        // d92d7164 description guide. Synthetic projection, no YouTube access.
+        let source = "https://www.youtube.com/watch?v=QA0abc12345"
+        var enriched = video
+        enriched["guide_source_version"] = "vk"
+        enriched["key_points"] = "Guide"
+        enriched["guide_scope"] = "description"
+        enriched["push_template"] = "U4"
+        enriched["primary_source_id"] = "vid"
+        enriched["source_index"] = [["url":source,"source_id":"vid","source_version":"vk"]]
+        enriched["blocks"] = [["block_id":"guide","kind":"guide","text":"Guide","source_ids":["vid"],"citation_ids":["cg"]] as Row,
+                              ["block_id":"summary","kind":"summary","text":"Text","source_ids":["vid"],"citation_ids":["cs"]] as Row]
+        enriched["citations"] = [("guide", "cg"), ("summary", "cs")].map { key, citation in
+            ["block_id":key, "scope":"description", "anchor":source, "source_id":"vid", "source_version":"vk", "citation_id":citation]
+        }
+        guard let projected = try read(enriched,.dailyVideo), projected.item.summary == "Text",
+              projected.sections.first?.body == "Guide" else { throw AlphaAPIError.invalidResponse }
+        enriched["guide_source_version"] = "wrong"
+        guard try read(enriched,.dailyVideo) == nil else { throw AlphaAPIError.invalidResponse }
+        video["source_status"] = "unavailable"
+        guard try read(video,.dailyVideo) == nil else { throw AlphaAPIError.invalidResponse }
+        video["source_status"] = "available"
+        video["video_id"] = "wrong123456"
+        guard try read(video,.dailyVideo) == nil else { throw AlphaAPIError.invalidResponse }
+
+        var event = base
+        let info: Row = ["kind":"dated_event","event_source_verified":true,"source_url":page,
+            "starts_at":"2032-01-15T12:00:00Z","ends_at":"2032-01-15T13:00:00Z","start_date":"2032-01-15",
+            "venue_name":"Sample","address":"Demo","age_label":"Adults","match_reason":"Demo",
+            "description":"Sample event","time_zone":"UTC","image_url":image]
+        event.merge(info) { _, new in new }
+        guard let infoCard = try read(event,.localActivity), infoCard.eventInfo != nil,
+              infoCard.item.image?.absoluteString == image else { throw AlphaAPIError.invalidResponse }
+        var safety = base
+        safety["template"] = "U7"
+        safety["image_url"] = image
+        safety["recall"] = ["source_verified":true,"review_status":"approved","region":"Sample",
+            "official_notice_id":"0007","updated_at":"2032-01-01","notice_url":page,"risk":"Synthetic",
+            "product_name":"QA","manufacturer":"Demo","model":"007","status":"active",
+            "batches":["001"],"action_steps":["Demo"]] as Row
+        guard let alert = try read(safety,.personalized), alert.recallInfo != nil,
+              alert.item.image?.absoluteString == image else { throw AlphaAPIError.invalidResponse }
+
+        // A silent, local 0.5s PCM file exercises the real U5 end-state and no-repeat behavior.
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        let player = ForYouNarrationPlayback()
+        defer { player.stop(); try? FileManager.default.removeItem(at: file) }
+        var audio = Data("RIFF".utf8)
+        func number<T: FixedWidthInteger>(_ n: T) {
+            var le = n.littleEndian
+            withUnsafeBytes(of: &le) { audio.append(contentsOf: $0) }
+        }
+        number(UInt32(8036)); audio.append(Data("WAVEfmt ".utf8)); number(UInt32(16))
+        number(UInt16(1)); number(UInt16(1)); number(UInt32(8000)); number(UInt32(16000))
+        number(UInt16(2)); number(UInt16(16)); audio.append(Data("data".utf8))
+        number(UInt32(8000)); audio.append(Data(count:8000))
+        try audio.write(to:file)
+        var ends = 0
+        _ = player.beginPreparing()
+        player.prepare(episode.narrationText!,language:"en",voice:.marin,generated:file,title:"QA",allowBackground:true) { ends += 1 }
+        for _ in 0..<80 {
+            if player.failed || player.finished { break }
+            try await Task.sleep(nanoseconds:100_000_000)
+        }
+        try await Task.sleep(nanoseconds:700_000_000)
+        guard ends == 1, player.finished, !player.playing, !player.failed else { throw AlphaAPIError.invalidResponse }
+    }
+}
+
+private extension ForYouDetail {
+    @MainActor func validateLocalHTTP(_ article: ForYouArticle) async throws {
+        typealias F = RouteFixture
+        enum Fault: Error { case art, links, branch, rejectedOwner, payload, origin, crossRead }
+        let fig = article.figures
+        let ref = article.item.reference
+        let isIntro = F.scenario == "httpIntro"
+        let none = ["httpPlain","httpPlainLong"].contains(F.scenario)
+        let noCover = none || F.scenario == "httpChapters"
+        let count = none ? 0 : isIntro ? 1 : 4
+        guard let edition = ref.edition, article.orderedReading, fig.count == count,
+              Set(fig.map(\.id)).count == count, Set(fig.compactMap(\.sessionImage)).count == count,
+              article.item.image == nil, (article.item.sessionCover == nil) == noCover,
+              fig.filter(\.designatedCover).count == (noCover ? 0 : 1),
+              article.item.sessionCover == fig.first(where: \.designatedCover)?.sessionImage,
+              (count == 0 ? F.hits("asset-200") == 0 : F.hits("asset-200") >= 2 * count),
+              fig.allSatisfy({ $0.caption == "AI 示意图" && $0.privateRow == ref.itemID &&
+                  $0.inlineAspectRatio == (F.longDaily ? 338.0 / 251 : 1.5) &&
+                  $0.chapter == (F.longDaily && !isIntro) && $0.cover == isIntro }),
+              article.sections.first?.role == "intro", article.sections.first?.blockID == "lead",
+              article.sections.first?.figures.count == (isIntro ? 1 : 0),
+              article.sections.first?.body == "仅限模拟器",
+              article.sections.compactMap(\.blockID).prefix(5).elementsEqual(["lead","part-1","part-2","part-3","part-4"])
+        else { throw Fault.art }
+        let points = article.sections.filter { $0.role == (F.longDaily ? "section" : "step") }
+        guard points.count == 4, points[1].links.count == 1,
+              points.allSatisfy({ $0.figures.count == (count == 4 ? 1 : 0) }),
+              article.links.count == (F.longDaily ? 3 : 2), ref.kind == .dailyPost else { throw Fault.links }
+        if isIntro { try validateIntroContract() }
+        if F.scenario == "httpU1" { try await validateContextualSteps() }
+        if F.longDaily {
+            guard ref.template == "U2", Set(points.compactMap(\.sectionID)).count == 4,
+                  let end = article.sections.last, end.role == "summary", Set(end.links.map(\.url)).count == 3,
+                  points.compactMap(\.title).allSatisfy({ article.readAloudText?.components(separatedBy:$0).count == 2 })
+            else { throw Fault.links }
+        }
+        guard ref.link().edition == edition, ref.link().kind == "daily_post" else { throw Fault.branch }
+        try verifyLocalEditions(article.item)
+        if let first = fig.first {
+        for invalid in ["https://other.invalid"+first.url.path, first.url.path + "?q=incorrect", first.url.path + "#part",
+                        "/api/feed/daily-post/different/assets/" + first.id] {
+            guard AlphaAPI.readerAssetURL(row:ref.itemID,asset:first.id,supplied:invalid) == nil else { throw Fault.origin }
+        }
+        do {
+            _ = try await AlphaAPI().readerAsset(row:ref.itemID,asset:first.id,url:first.url,token:"synthetic-other")
+            throw Fault.crossRead
+        } catch AlphaAPIError.invalidResponse {}
+        guard F.hits("asset-404") == 1 else { throw Fault.rejectedOwner }
+        }
+        let stored = try JSONDecoder().decode(ForYouItem.self, from:JSONEncoder().encode(article.item))
+        guard stored.sessionCover == nil, stored.reference.edition == edition else { throw Fault.branch }
+        let own = try await service.detail(stored.reference)
+        guard own?.figures.count == count, own?.figures.compactMap(\.sessionImage) == fig.compactMap(\.sessionImage) else { throw Fault.art }
+        guard own?.item.sessionCover == article.item.sessionCover, own?.item.reference.edition == edition else { throw Fault.branch }
+        for mode in [AlphaAPI.NarrationMode.article,.podcast] {
+            guard let script = article.narration(mode:mode, fallbackLocale:"en"),
+                  script.text == (mode == .article ? article.readAloudText : article.podcastScript) else { throw Fault.payload }
+            for part in 0...1 {
+                let req = try AlphaAPI().narrationRequest(text:script.text, locale:script.locale, voice:.marin,
+                                                      part:part, token:F.authorization, edition:script.edition)
+                guard let body = req.httpBody, let row = try JSONSerialization.jsonObject(with:body) as? F.Row,
+                      row["part"] as? Int == part, row["daily_post_id"] as? String == ref.itemID,
+                      row["narration_mode"] as? String == mode.rawValue, row["text"] as? String == script.text,
+                      row["locale"] as? String == "zh-CN", row["content_version"] as? String == edition.version
+                else { throw Fault.payload }
+            }
+        }
+        if F.scenario == "httpU2" { try await checkMediaTemplates() }
+    }
+}
+
+private extension ForYouDetail {
+    @MainActor func verifyVideoFixture(_ article: ForYouArticle) async throws {
+        typealias F = RouteFixture
+        enum Failure: Error { case meta, art, didNotPlay, replacement }
+        guard let version = article.item.reference.edition, version == item.reference.edition,
+              article.originalURL?.absoluteString == "https://www.youtube.com/watch?v=QA0abc12345",
+              article.item.summary?.isEmpty == false, !article.sections.isEmpty,
+              try await service.confirmOriginal(article) else { throw Failure.meta }
+        guard article.item.image?.absoluteString == "https://i.ytimg.com/vi/QA0abc12345/hqdefault.jpg",
+              await PushMediaLoader.shared.image(primary: article.item.image, page:nil,purpose:.cover,edition:version) != nil
+        else { throw Failure.art }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        defer { try? FileManager.default.removeItem(at:file) }
+        let movie = try await F.syntheticMedia("/test.mov")
+        try movie.write(to:file)
+        let player = AVPlayer(url:file)
+        player.isMuted = true
+        defer { player.pause() }
+        player.play()
+        var reached = false
+        for _ in 0..<160 {
+            try await Task.sleep(nanoseconds:100_000_000)
+            guard let played = player.currentItem, played.status != .failed else { throw Failure.didNotPlay }
+            let duration = played.duration.seconds
+            if duration.isFinite && duration > 0.5 && player.currentTime().seconds >= duration - 0.09 {
+                reached = true; break
+            }
+        }
+        guard reached else { throw Failure.didNotPlay }
+        let indexReads = F.hits("/feed/daily-video")
+        _ = F.hits("gone",add:true)
+        let valid = try await service.confirmOriginal(article)
+        guard !valid, F.hits("video-404") == 1, indexReads == F.hits("/feed/daily-video") else { throw Failure.replacement }
+        _ = F.hits("empty-index", add:true)
+        let days = AlphaHomeDays()
+        func home(_ id: String) -> AlphaHomeFeed {
+            .init(userID:id,token:F.authorization,locale:"zh-CN",days:days)
+        }
+        let owner = UUID().uuidString, other = UUID().uuidString
+        let feed = home(owner)
+        feed.remember(.init(item:article.item,day:days.yesterday))
+        let notYetToday = try await feed.today(video:true)
+        guard notYetToday.state == "empty", notYetToday.card == nil else { throw Failure.replacement }
+        feed.remember(.init(item:article.item,day:days.today))
+        let after = try await home(owner).today(video:true)
+        let separate = try await home(other).today(video:true)
+        guard after.state == "unavailable", after.card == nil,
+              separate.state == "empty", separate.card == nil else { throw Failure.replacement }
+    }
+}
+
+private extension ForYouDetail {
+    // Reuse httpU1's exact four test JPEGs. This derivative has its own
+    // edition identity and no cover, and never changes the legacy response.
+    @MainActor func validateContextualSteps() async throws {
+        typealias F = RouteFixture
+        typealias Row = F.Row
+        enum Failure: Error { case fixture, projection, download, missing, misbound, promoted }
+        guard F.scenario == "httpU1", F.network,
+              let url = URL(string: "https://offline.invalid/api" + F.detailPath)
+        else { throw Failure.fixture }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [RouteFixture.self]
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        let session = URLSession(configuration: config, delegate: AlphaNoRedirects(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        var request = URLRequest(url: url, timeoutInterval: 10)
+        request.setValue("Bearer " + F.authorization, forHTTPHeaderField: "Authorization")
+        let (bytes, response) = try await session.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let envelope = try JSONSerialization.jsonObject(with: bytes) as? Row,
+              var base = envelope["card"] as? Row, base["subtype"] as? String == "visual_steps",
+              let assets = base["assets"] as? [Row], assets.count == 4,
+              let firstID = assets.first?["asset_id"] as? String,
+              base["cover_asset_id"] as? String == firstID
+        else { throw Failure.fixture }
+        base["art_contract"] = "context-v2"
+        for key in ["cover_asset_id", "cover_aspect", "cover", "thumbnail", "thumbnail_asset_id"] {
+            base[key] = NSNull()
+        }
+        base["content_version"] = "ver_" + String(repeating: "c", count: 32)
+        func decode(_ input: Row) throws -> ForYouArticle? {
+            let data = try JSONSerialization.data(withJSONObject: input)
+            let wire = try JSONDecoder().decode(ForYouWireCard.self, from: data)
+            return service.article(wire, kind: .dailyPost)
+        }
+        guard let draft = try decode(base), draft.contextualSteps,
+              draft.sections.filter({ $0.role == "step" }).count == 4,
+              draft.figures.count == 4, draft.figures.allSatisfy({
+                  $0.required && !$0.cover && !$0.designatedCover && $0.privateRow == F.id
+              }) else { throw Failure.projection }
+        guard let checked = try await service.validateMedia(draft),
+              checked.item.sessionCover == nil, checked.item.image == nil,
+              checked.figures.map(\.id) == assets.compactMap({ $0["asset_id"] as? String }),
+              Set(checked.figures.compactMap(\.sessionImage)).count == 4
+        else { throw Failure.download }
+
+        var expired = base, old = assets
+        old[0]["expires_at"] = "2020-01-01T00:00:00Z"
+        expired["assets"] = old
+        guard try decode(expired) == nil else { throw Failure.missing }
+        var missing = base
+        missing["assets"] = Array(assets.dropLast())
+        guard try decode(missing) == nil else { throw Failure.missing }
+        var misbound = base, misplaced = assets
+        misplaced[0]["block_id"] = assets[1]["block_id"]
+        misbound["assets"] = misplaced
+        guard try decode(misbound) == nil else { throw Failure.misbound }
+        var promoted = base
+        promoted["cover_asset_id"] = firstID
+        guard try decode(promoted) == nil else { throw Failure.promoted }
+    }
+
+    @MainActor func validateIntroContract() throws {
+        typealias F = RouteFixture
+        typealias Row = F.Row
+        let file = F.sampleFile
+        defer { try? FileManager.default.removeItem(at:file) }
+        let base = try JSONSerialization.jsonObject(with:Data(contentsOf:file)) as! Row
+        func accepted(_ row: Row) throws -> Bool {
+            let wire = try JSONDecoder().decode(ForYouWireCard.self, from:JSONSerialization.data(withJSONObject:row))
+            return service.article(wire, kind:.dailyPost, context:item.reference) != nil
+        }
+        enum Gate: Error { case badControl, accepted(String) }
+        guard try accepted(base) else { throw Gate.badControl }
+        let assets = base["assets"] as! [Row]
+        let blocks = base["blocks"] as! [Row]
+        func reject(_ label:String, _ candidate:Row) throws {
+            guard try !accepted(candidate) else { throw Gate.accepted(label) }
+            _ = F.hits("rejected",add:true)
+        }
+        for (key,value) in [("block_id","part-1" as Any),("role","chapter_illustration"),
+                            ("url","https://third.invalid/pic"),("license","denied"),
+                            ("origin","web"),("generated",false),("requires_auth",false),
+                            ("display_allowed",false),("content_version","stale")] as [(String, Any)] {
+            var row=base, list=assets
+            list[0][key]=value
+            row["assets"]=list
+            try reject(key,row)
+        }
+        var row=base, list=blocks
+        row["cover_asset_id"]=NSNull()
+        try reject("no designated intro",row)
+        row["cover_asset_id"]="wrong"
+        try reject("wrong cover",row)
+        list[0]["visual_required"]=false
+        list[0]["asset_ids"]=[String]()
+        row=base
+        row["cover_asset_id"]=NSNull()
+        row["blocks"]=list
+        try reject("orphaned optional intro",row)
+        list[1]["asset_ids"]=blocks[0]["asset_ids"]
+        var moved=assets
+        moved[0]["block_id"]="part-1"
+        row=base
+        row["assets"]=moved
+        row["blocks"]=list
+        try reject("intro assigned to chapter",row)
+        row=base
+        list=blocks
+        list[1]["asset_ids"]=blocks[0]["asset_ids"]
+        list[1]["visual_required"]=true
+        row["blocks"]=list
+        try reject("required cross-binding",row)
+        list=blocks
+        list[0]["asset_ids"]=[String]()
+        list[0]["visual_required"]=true
+        row["assets"]=[Row]()
+        row["cover_asset_id"]=NSNull()
+        row["blocks"]=list
+        try reject("missing required image",row)
+        row=base
+        list=blocks
+        moved=assets
+        for index in 1...4 {
+            var extra = assets[0]
+            let id="ill_"+String(repeating:String(index),count:32)
+            extra["asset_id"]=id
+            extra["url"]="/api/feed/daily-post/"+F.id+"/assets/"+id
+            extra["block_id"]=list[index]["block_id"]
+            extra["role"]="chapter_illustration"
+            moved.append(extra)
+            list[index]["asset_ids"]=[id]
+        }
+        row["assets"]=moved
+        row["blocks"]=list
+        try reject("five images",row)
+        // Only five required step drawings may use the extra slot. Exercise
+        // the wire decoder without making network requests for fabricated IDs.
+        row["push_template"]="U1"
+        row["subtype"]="visual_steps"
+        row["summary"]="步骤测试"
+        for i in 0..<5 {
+            list[i]["kind"]="step"
+            list[i]["visual_required"]=true
+            moved[i]["role"]="step_illustration"
+        }
+        row["assets"]=moved
+        row["blocks"]=Array(list.prefix(5))
+        func steps(_ candidate:Row) throws -> Bool {
+            let wire = try JSONDecoder().decode(ForYouWireCard.self, from:JSONSerialization.data(withJSONObject:candidate))
+            return service.article(wire,kind:.dailyPost)?.hasFiveRequiredSteps == true
+        }
+        guard try steps(row) else { throw Gate.badControl }
+        list[4]["asset_ids"]=[String]()
+        row["blocks"]=Array(list.prefix(5))
+        guard try !steps(row) else { throw Gate.accepted("fifth step missing") }
+    }
+}
+
+
+// QA only. The existing RouteFixture calls respond after its host/token checks.
+// Each generated JPEG is local test data, never an editorial asset.
+enum SceneProbe {
+    struct Sample: Sendable {
+        let id: String
+        let path: String
+        let width, height: Int
+        let bytes: Data
+    }
+
+    static func key(_ bytes: Data) -> String {
+        SHA256.hash(data: bytes).prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static let samples: [String: [Sample]] = {
+        var result: [String: [Sample]] = [:]
+        for rid in ["scene-u1", "scene-u2"] {
+            let steps = rid == "scene-u1"
+            var row: [Sample] = []
+            for i in 0..<6 {
+                let step = steps && i > 0
+                let w = step ? 339 : 338, h = step ? 226 : 251
+                let rect = CGRect(x: 0, y: 0, width: w, height: h)
+                let output = NSMutableData()
+                guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                                          bytesPerRow: 4 * w, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+                      let dest = CGImageDestinationCreateWithData(output, "public.jpeg" as CFString, 1, nil)
+                else { continue }
+                ctx.setFillColor(red: CGFloat(i+1)/7, green: steps ? 0.4 : 0.8, blue: 0.25, alpha: 1)
+                ctx.fill(rect)
+                guard let image = ctx.makeImage() else { continue }
+                CGImageDestinationAddImage(dest, image, nil)
+                guard CGImageDestinationFinalize(dest) else { continue }
+                let bytes = output as Data
+                let id = "ill_" + key(bytes)
+                row.append(Sample(id: id, path: "/api/feed/daily-post/\(rid)/assets/\(id)",
+                                  width: w, height: h, bytes: bytes))
+            }
+            result[rid] = row
+        }
+        return result
+    }()
+
+    static func respond(_ fixture: RouteFixture, url: URL) -> Bool {
+        guard RouteFixture.scenario == "shapeU2Snake", url.host == "offline.invalid",
+              url.path.hasPrefix("/api/feed/daily-post/scene-") else { return false }
+        let request = fixture.request
+        guard request.httpMethod == "GET", url.query == nil,
+              request.value(forHTTPHeaderField: "Authorization") == "Bearer " + RouteFixture.authorization,
+              let image = samples.values.joined().first(where: { $0.path == url.path }),
+              let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "image/jpeg", "Cache-Control": "private, no-store"])
+        else {
+            fixture.client?.urlProtocol(fixture, didFailWithError: URLError(.badURL))
+            return true
+        }
+        fixture.client?.urlProtocol(fixture, didReceive: response, cacheStoragePolicy: .notAllowed)
+        fixture.client?.urlProtocol(fixture, didLoad: image.bytes)
+        fixture.client?.urlProtocolDidFinishLoading(fixture)
+        return true
+    }
+}
+
+private extension ForYouDetail {
+    @MainActor
+    func verifyScenePolicy() async throws -> String {
+        typealias Row = RouteFixture.Row
+        enum Failure: Error {
+            case fixture(String), projection(String), image(String, Int), bytes(String), accepted(String, String)
+        }
+        func digest(_ values: Any...) throws -> String {
+            let bytes = try JSONSerialization.data(withJSONObject: values, options: [.sortedKeys, .withoutEscapingSlashes])
+            return SceneProbe.key(bytes)
+        }
+        func read(_ row: Row, context: ForYouReference? = nil) throws -> ForYouArticle? {
+            let bytes = try JSONSerialization.data(withJSONObject: row)
+            let wire = try JSONDecoder().decode(ForYouWireCard.self, from: bytes)
+            return service.article(wire, kind: .dailyPost, context: context)
+        }
+
+        let lines = ["六种彩纸铺满桌面。", "把红纸放在左上角。", "把黄纸移到红纸下方。",
+                     "蓝纸和黄纸对齐。", "让绿纸贴着右边的边缘。", "把橙纸和紫纸并排摆好。"]
+        var rejected = 0
+        for template in ["U1", "U2"] {
+            let long = template == "U2"
+            let rid = "scene-" + template.lowercased()
+            let subtype = long ? "synthesis" : "visual_steps"
+            let title = "合成排版练习 · " + template
+            let podcast = "同一版本的合成音频脚本文字。"
+            let intro = lines[0] + "观察这些纸片的大小和颜色，一起来摆出不同的图案。"
+            guard let samples = SceneProbe.samples[rid], samples.count == 6,
+                  Set(samples.map(\.id)).count == 6 else { throw Failure.fixture(template) }
+            var sources: [Row] = [], citations: [Row] = [], blocks: [Row] = [], assets: [Row] = []
+            for i in 0..<3 {
+                let url = "https://texts.offline.invalid/scene/\(i)"
+                sources.append(["source_id": "src_" + (try digest(url)), "url": url,
+                                "source_version": try digest(url, "synthetic-\(i)"),
+                                "title": "合成资料 \(i)", "origin": "web"])
+            }
+
+            var spoken = [title]
+            for i in 0..<(long ? 7 : 6) {
+                let key = i == 0 ? "lead" : (i == 6 ? "end" : "part-\(i)")
+                let kind = i == 0 ? "intro" : (i == 6 ? "summary" : (long ? "section" : "step"))
+                let heading = kind == "section" ? "纸片练习第\(i)章" : (kind == "step" ? "摆放步骤\(i)" : "")
+                let text: String
+                if i == 0 { text = intro }
+                else if i == 6 { text = "观察六张彩纸的位置，回顾图案如何在每一步发生变化。" }
+                else {
+                    let labels = ["红色", "黄色", "蓝色", "绿色", "橙色"]
+                    let color = labels[i-1]
+                    let detail = "移动\(color)纸片后，留意桌上彩纸的相对位置，找一找发生变化的地方。"
+                    let focus = ["边角", "中间", "上方", "下方", "左侧", "右侧"]
+                    let more = focus.map { spot in
+                        "对照记录，查看\(color)纸片\(spot)的空隙，说出这次摆放和上次有什么不同。"
+                    }
+                    text = lines[i] + detail + (long ? more.joined() : "")
+                }
+                if !heading.isEmpty { spoken.append(heading) }
+                spoken.append(text)
+                var refs: [String] = [], citationIDs: [String] = [], imageIDs: [String] = []
+                for n in (i == 6 ? [0,1,2] : [i % 3]) {
+                    var c = sources[n]
+                    guard let sid = c["source_id"] as? String, let rev = c["source_version"] as? String
+                    else { throw Failure.fixture(template) }
+                    let cid = "cit_" + (try digest(sid, rev, key))
+                    c["anchor"] = c["url"]
+                    c["scope"] = "source"
+                    c["citation_id"] = cid
+                    c["block_id"] = key
+                    citations.append(c)
+                    refs.append(sid)
+                    citationIDs.append(cid)
+                }
+                if i < 6 {
+                    let sample = samples[i]
+                    let role = i == 0 ? "intro_illustration" : (long ? "chapter_illustration" : "step_illustration")
+                    imageIDs.append(sample.id)
+                    assets.append(["asset_id": sample.id, "role": role, "block_id": key, "url": sample.path,
+                                   "width": sample.width, "height": sample.height, "requires_auth": true,
+                                   "origin": "ai_generated", "generated": true, "license": "nuri_generated",
+                                   "source_id": NSNull(), "display_allowed": true, "caption": lines[i], "alt": lines[i]])
+                }
+                var block: Row = ["block_id": key, "kind": kind, "text": text, "heading": heading,
+                                  "source_ids": refs, "citation_ids": citationIDs, "asset_ids": imageIDs,
+                                  "visual_required": i < 6, "section_id": NSNull(), "section_title": NSNull()]
+                if kind == "section" { block["section_id"] = key; block["section_title"] = heading }
+                blocks.append(block)
+            }
+            let cover = samples[0].id
+            let cid = "pc_" + (try digest("daily_post", rid, NSNull()))
+            let version = "ver_" + (try digest(cid, blocks, sources, assets, title, intro, podcast, subtype, cover))
+            for i in assets.indices {
+                let a = assets[i]
+                let versionKey = try digest(cid, version, a["block_id"]!, a["role"]!, samples[i].id)
+                assets[i]["cache_key"] = versionKey
+            }
+            var card: Row = ["id": rid, "locale": "zh-CN", "publication_status": "published",
+                             "publishable": true, "preview": false, "title": title, "summary": intro,
+                             "content_id": cid, "content_version": version, "push_template": template,
+                             "subtype": subtype, "art_contract": "context-v2", "visual_policy": "scene-v1",
+                             "source_status": "available", "sources": sources, "source_index": sources,
+                             "citations": citations, "blocks": blocks, "assets": assets, "cover_aspect": "7:4",
+                             "cover_asset_id": cover, "thumbnail_asset_id": cover, "podcast_script": podcast,
+                             "read_aloud_text": spoken.joined(separator: "\n")]
+            for slot in ["cover", "thumbnail"] {
+                var variant = assets[0]
+                variant["slot"] = slot
+                variant["cache_key"] = try digest(cid, version, slot, cover)
+                card[slot] = variant
+            }
+            guard let draft = try read(card), draft.orderedReading, draft.sections.count == blocks.count,
+                  draft.figures.count == 6, draft.links.count == 3,
+                  draft.item.reference.edition?.version == version,
+                  try read(card, context: draft.item.reference)?.figures.map(\.id) == samples.map(\.id)
+            else { throw Failure.projection(template) }
+            for i in 0..<6 {
+                let piece = draft.sections[i]
+                guard piece.links.map({ $0.url.absoluteString }) == ["https://texts.offline.invalid/scene/\(i % 3)"],
+                      piece.figures.count == 1, let fig = piece.figures.first, fig.id == samples[i].id,
+                      fig.galleryDescription == fig.caption, fig.alt == lines[i], fig.caption == lines[i] + " · AI 示意图", fig.required,
+                      fig.cover == (i == 0), fig.designatedCover == (i == 0), fig.chapter == (long && i > 0),
+                      fig.privateRow == rid, fig.edition == draft.item.reference.edition, fig.url.path == samples[i].path
+                else { throw Failure.image(template, i) }
+            }
+            guard !long || (draft.sections[6].links.count == 3 && draft.sections[6].figures.isEmpty),
+                  let checked = try await service.validateMedia(draft),
+                  checked.item.sessionCover == samples[0].bytes,
+                  checked.figures.compactMap(\.sessionImage) == samples.map(\.bytes)
+            else { throw Failure.bytes(template) }
+
+            func reject(_ label: String, _ patch: (inout Row, inout [Row], inout [Row]) -> Void) throws {
+                var copy = card, body = blocks, art = assets
+                patch(&copy, &body, &art)
+                copy["blocks"] = body
+                copy["assets"] = art
+                if try read(copy) != nil { throw Failure.accepted(template, label) }
+                rejected += 1
+            }
+            try reject("foreign-block") { _, _, a in a[5]["block_id"] = "part-4" }
+            try reject("foreign-row") { _, _, a in a[3]["url"] = samples[3].path.replacingOccurrences(of: rid, with: "other") }
+            try reject("missing-citation") { _, b, _ in b[2]["citation_ids"] = [String]() }
+            try reject("no-sources") { c, _, _ in c["sources"] = [Row](); c["source_index"] = [Row]() }
+            try reject("no-cover-id") { c, _, _ in c["cover_asset_id"] = NSNull() }
+            try reject("no-intro-art") { c, b, a in
+                for key in ["cover", "thumbnail", "cover_asset_id", "thumbnail_asset_id", "cover_aspect"] { c[key] = NSNull() }
+                b[0]["asset_ids"] = [String]()
+                b[0]["visual_required"] = false
+                a.removeFirst()
+            }
+            try reject("missing-last-art") { _, b, a in
+                b[5]["asset_ids"] = [String]()
+                b[5]["visual_required"] = false
+                a.removeLast()
+            }
+            try reject("duplicate-art") { _, b, a in
+                b[5]["asset_ids"] = [samples[4].id]
+                a[5]["asset_id"] = samples[4].id
+                a[5]["url"] = samples[4].path
+            }
+            try reject("wrong-version") { _, _, a in a[2]["content_version"] = "other-version" }
+            try reject("wrong-slot") { _, _, a in a[2]["cache_key"] = assets[3]["cache_key"] }
+            try reject("label-only") { _, _, a in a[1]["caption"] = "AI 示意图" }
+            try reject("foreign-caption") { _, _, a in a[1]["caption"] = lines[2]; a[1]["alt"] = lines[2] }
+            try reject("legacy-overflow") { c, _, _ in c["visual_policy"] = nil }
+            try reject("missing-contract") { c, _, _ in c["art_contract"] = nil }
+        }
+        return "scene-v1=U1+U2 private-jpegs=12 caption+AI=ok sources=ok rejected=\(rejected)"
+    }
+}

@@ -402,50 +402,41 @@ private struct PushEditorialTopic: Sendable {
     let cover: String
     let heading: (String, String, String)
     let question: (String, String, String)
-    let original: String
-    let english: String
+    let editionSource: ReadingLibrary.Edition
 
     static let library: [Self] = [
-        .init(id: "learn_picky_eating", cover: "PushP01Topic0",
+        .init(id: "learn_picky_eating", cover: "ExplainPlate",
               heading: ("Picky eating", "挑食与进餐", "挑食與進餐"),
               question: ("What if my child only eats familiar foods?", "孩子只吃熟悉的食物，怎么办？", "孩子只吃熟悉的食物，怎麼辦？"),
-              original: "很多幼儿会经历食物选择突然变窄的阶段。照顾者负责提供规律、相对均衡的选择，孩子决定吃不吃以及吃多少。可以把一种熟悉食物和少量新食物放在同一餐里，让孩子先看、闻、碰，不急着要求吞下。\n\n连续记录一到两周，比单看某一顿更有意义。若孩子持续体重下降、吞咽困难、频繁呛咳，或可接受的食物越来越少，应向儿科医生或喂养专业人员咨询。",
-              english: "Many toddlers suddenly narrow the range of foods they’ll eat. Offer regular, balanced meals and let your child decide whether and how much to eat. Try serving a little of a new food alongside something familiar. Give them time to look, smell or touch it without having to take a bite.\n\nWhat happens over a week or two tells you more than any one meal. If your child keeps losing weight, has trouble swallowing, often coughs or chokes when eating, or accepts fewer and fewer foods, talk to a pediatrician or feeding specialist."),
-        .init(id: "learn_sleep_routine", cover: "PushP01Topic1",
+              editionSource: ReadingLibrary.learn_picky_eating),
+        .init(id: "learn_sleep_routine", cover: "ExplainChoice",
               heading: ("Bedtime", "睡前时光", "睡前時光"),
               question: ("What helps a child settle at bedtime?", "怎样让孩子安心入睡？", "怎樣讓孩子安心入睡？"),
-              original: "孩子的睡眠很少靠某一个技巧立刻改变。更值得先做的，是把每天睡前的顺序变得简单、温和、可重复：例如洗漱、调暗灯光、读一本书、拥抱和晚安。夜里醒来时，照顾者也尽量使用相近的安抚方式。\n\n你可以连续记录三到七晚：入睡时间、夜醒次数、白天小睡和当天是否有明显变化。记录的目的不是追求完美，而是找到最可能影响孩子的规律。如果伴随呼吸异常、持续疼痛或明显精神状态变化，应及时联系医疗专业人员。",
-              english: "A single trick rarely changes a child’s sleep overnight. Keep the bedtime routine simple, gentle and familiar. Wash up, dim the lights, read a book, share a hug and say goodnight. Try to respond in a similar way when your child wakes at night.\n\nFor three to seven nights, note when your child falls asleep, night wakings, naps and changes in the day. Look for patterns. If you notice unusual breathing, persistent pain or a marked change in alertness, seek medical advice promptly."),
-        .init(id: "learn_big_feelings", cover: "PushP01Topic2",
+              editionSource: ReadingLibrary.learn_sleep_routine),
+        .init(id: "learn_big_feelings", cover: "ExplainTimer",
               heading: ("Big feelings", "情绪与沟通", "情緒與溝通"),
               question: ("What if turning off a cartoon leads to tears?", "关掉动画片，孩子就哭？", "關掉動畫片，孩子就哭？"),
-              original: "幼儿还不能独自完成复杂的情绪调节。情绪很强烈时，可以先降低声音、靠近并保证安全，再用很短的话替孩子命名感受，例如“你很失望，因为现在要离开”。等身体慢慢平静后，再讨论边界和下一次可以怎么做。\n\n共情不等于取消规则。你可以同时说“我知道你很生气”和“我不会让你打人”。稳定、可预测的回应，会逐渐成为孩子日后自己调节情绪时可以调用的经验。",
-              english: "Toddlers still need help with strong feelings. Move closer, lower your voice and make sure everyone is safe. Name the feeling in a few words, such as “You’re disappointed that we have to leave.” When your child settles, talk about the limit and what to try next time.\n\nYou can acknowledge feelings and keep a limit at the same time. “I know you’re angry. I won’t let you hit.” Steady responses give your child a pattern to draw on as they learn to manage emotions."),
-        .init(id: "learn_serve_and_return", cover: "PushP01Cover0",
+              editionSource: ReadingLibrary.learn_big_feelings),
+        .init(id: "learn_serve_and_return", cover: "ExplainRabbit",
               heading: ("Connecting through play", "亲子互动", "親子互動"),
               question: ("How can I follow my child’s lead?", "孩子指着东西时，我怎么接话？", "孩子指著東西時，我怎麼接話？"),
-              original: "高质量陪伴不一定需要复杂活动。孩子看向、指向、发声或提出问题，就像向你“发球”；你注意到并回应，再等待他的下一次反应，就形成了来回互动。你可以给他正在关注的事物命名，跟随他的节奏，并在他转移注意时自然结束。\n\n这种互动可以发生在换衣、吃饭、散步或读绘本时。比起追求一次陪伴很久，更重要的是让孩子感受到：他的信号被看见，回应是可靠的。",
-              english: "When your child looks at something, points, makes a sound or asks a question, they’re inviting a response. Name what caught their attention and pause. Let them take the next turn. When they move on, let the exchange end naturally.\n\nYou can do this while getting dressed, eating, walking or looking at a picture book. Even a short exchange helps your child feel noticed and learn that they can count on you to respond."),
-        .init(id: "learn_tantrum_boundaries", cover: "PushP01Topic2",
+              editionSource: ReadingLibrary.learn_serve_and_return),
+        .init(id: "learn_tantrum_boundaries", cover: "ExplainOptions",
               heading: ("Setting limits", "行为与边界", "行為與界線"),
               question: ("How can I set a limit during a tantrum?", "孩子发脾气时，怎么守住规则？", "孩子發脾氣時，怎麼守住規則？"),
-              original: "孩子失控时，大段说理通常很难被听进去。先移开危险物、阻止伤害，再用一句稳定的话说明边界，例如“我不会让你打人”。等强烈情绪过去后，再简短复盘并练习替代动作。\n\n规则越少、越明确，照顾者之间越一致，孩子越容易预测结果。纪律的目标不是让孩子害怕，而是帮助他逐渐学会安全、尊重和自我控制。",
-              english: "Long explanations can be hard to take in during a tantrum. Move hazards away, stop anyone from getting hurt and set the limit in a calm sentence, such as “I won’t let you hit.” Once your child settles, briefly revisit what happened and practice another way to respond.\n\nA few clear rules that caregivers apply consistently help children know what to expect. The aim is to learn safety, respect and self-control without fear."),
-        .init(id: "learn_language_milestones", cover: "PushP01Cover0",
+              editionSource: ReadingLibrary.learn_tantrum_boundaries),
+        .init(id: "learn_language_milestones", cover: "ExplainArms",
               heading: ("Early communication", "语言与沟通", "語言與溝通"),
               question: ("Besides words, what else should I notice?", "除了会说几个词，还可以观察什么？", "除了會說幾個詞，還可以觀察什麼？"),
-              original: "语言发展不只包括会说多少词，也包括是否会看向交流对象、使用手势、理解简单指令和轮流互动。你可以记录孩子自然表达的方式，并在日常活动中跟随他的注意点，用短句描述正在发生的事，留出回应时间。\n\n里程碑是帮助家长及时行动的观察工具，不是给孩子贴标签。如果孩子出现已掌握能力倒退、对声音反应很少，或你持续担心，请和儿科医生讨论听力与发展筛查。",
-              english: "Notice how your child looks toward a speaker, uses gestures, follows simple directions and takes turns. Write down how they communicate naturally. Follow their attention in daily activities, describe what’s happening in short phrases and pause for a response.\n\nMilestones help families decide when to act. If your child loses a skill, rarely responds to sounds, or you have ongoing concerns, talk with a pediatrician about hearing and developmental screening."),
-        .init(id: "learn_home_safety", cover: "PushShelfCover0",
+              editionSource: ReadingLibrary.learn_language_milestones),
+        .init(id: "learn_home_safety", cover: "ExplainWindow",
               heading: ("Safer spaces", "居家安全", "居家安全"),
               question: ("What changes once my child starts climbing?", "孩子会爬了，家里要检查哪里？", "孩子會爬了，家裡要檢查哪裡？"),
-              original: "孩子会爬、会走或开始攀爬后，原本够不到的地方会很快变得可达。可以蹲到孩子的高度逐个房间查看：药品和清洁剂是否上锁，纽扣电池和小物是否收好，家具是否固定，热水、窗户和水域是否有保护。\n\n安全措施要随着能力变化定期更新。如果怀疑误食、中毒、窒息或出现呼吸困难，应立即联系当地急救或毒物控制服务，不要等待普通线上建议。",
-              english: "Crawling, walking and climbing can quickly bring new things within reach. Look around each room from your child’s height. Check that medicines and cleaners are locked away, button batteries and small objects are out of reach, furniture is secured, and hot water, windows and bodies of water are guarded.\n\nRecheck your space as your child gains skills. For suspected poisoning or ingestion, choking or trouble breathing, contact local emergency or poison control services immediately. Don’t wait for online advice."),
-        .init(id: "learn_development_milestones", cover: "PushP01Cover0",
+              editionSource: ReadingLibrary.learn_home_safety),
+        .init(id: "learn_development_milestones", cover: "ExplainRoll",
               heading: ("Growing skills", "成长里程碑", "成長里程碑"),
               question: ("Which skills is my child practicing now?", "怎么发现孩子正在学的新本领？", "怎麼發現孩子正在學的新本領？"),
-              original: "家长常说的“关键期”，更适合被理解为某些能力在一段时间里发展得特别活跃，而不是错过某一天就无法补回。可以先按孩子的月龄查看社交情绪、语言沟通、认知和动作里程碑，再结合他已经会什么、正在反复练什么，决定现在最值得提供的环境和互动。\n\n例如九个月左右，很多宝宝会更频繁地练习坐起、爬行、扶站和手部操作，也可能出现更明显的分离反应、寻找被藏起来的物品、模仿声音等变化。照顾者可以提供安全的地面探索、简单的轮流游戏、短句回应和可预测的离开—回来。里程碑是观察与沟通工具，不是给孩子打分；如果孩子失去已经掌握的能力，或你持续担心他的反应和发展，应及时与儿科医生讨论。",
-              english: "Some skills develop particularly quickly at certain ages. There isn’t a single day after which it’s too late. Look at social, communication, thinking and movement milestones for your child’s age. Notice the things your child can do and the skills they keep trying.\n\nAround nine months, babies may be working on sitting, crawling, pulling up or handling objects. They may look for hidden toys, imitate sounds or react to separation. Offer safe floor play, simple turn-taking, short responses and predictable goodbyes and returns. Milestones are observations, not a score. If a child loses skills or you have ongoing concerns, talk with a pediatrician promptly.")
+              editionSource: ReadingLibrary.learn_development_milestones),
     ]
 
     static func discovery(on day: Date) -> [Self] {
@@ -467,20 +458,10 @@ private struct PushEditorialTopic: Sendable {
                           contentLanguage: language.code)
     }
 
-    // Prefer live content. Only translate the matching edition, never overlay
-    // the old copy on a revised article. The same edition works without a signal.
-    func edition(_ language: ForYouLanguage, links: [ForYouArticle.Source] = []) -> ForYouArticle {
-        let text: String
-        switch language.code {
-        case "en": text = english
-        case "zh-TW":
-            text = original.applyingTransform(StringTransform("Simplified-Traditional"), reverse: false) ?? original
-        default: text = original
-        }
+    func edition(_ language: ForYouLanguage) -> ForYouArticle {
         var item = preview(language)
         item.hasNarration = true
-        let paragraphs = text.components(separatedBy: "\n\n").map { ForYouArticle.Section(body: $0) }
-        return ForYouArticle(item: item, sections: paragraphs, links: links)
+        return editionSource.make(item, language)
     }
 }
 
@@ -514,53 +495,20 @@ private struct P01Topic: Identifiable {
         subtitle = guide.subtitle ?? guide.url.host
         item = nil
         url = guide.url
-        coverAsset = P01Art.match(guide.title, summary: guide.subtitle)
-    }
-}
-
-private enum P01Art {
-    private static let themes: [([String], [String])] = [
-        (["辅食", "輔食", "solid food", "挑食", "进餐", "進餐", "feeding", "eating", "nutrition", "食物", "吃饭", "吃飯"], ["PushP01Topic0", "PushShelfCover1", "PushShelfCover5"]),
-        (["故事", "阅读", "閱讀", "story", "book", "绘本", "繪本"], ["PushP01Cover1", "PushP01Topic1", "PushShelfCover7"]),
-        (["睡", "bedtime", "sleep", "night", "午休"], ["PushShelfCover3", "PushP01Topic1", "PushP01Cover1"]),
-        (["手工", "craft", "origami", "折纸", "折紙", "风车", "風車"], ["PushP01Cover2", "PushShelfCover4", "PushShelfCover0"]),
-        (["情绪", "情緒", "发脾气", "哭", "动画片", "動畫片", "tantrum", "feelings", "upset"], ["PushP01Topic2", "PushShelfCover7", "PushShelfCover6"]),
-        (["语言", "語言", "说话", "說話", "发音", "發音", "speech", "talk", "communication", "words", "咿呀"], ["PushP01Cover0", "PushP01Topic2", "PushShelfCover6"]),
-        (["舞蹈", "跳舞", "dance", "music", "rhythm", "音乐", "音樂"], ["PushShelfCover2", "PushShelfCover4", "PushShelfCover0"]),
-        (["户外", "戶外", "公园", "公園", "park", "outdoor", "nature"], ["PushShelfCover5", "PushShelfCover8", "PushShelfCover4"]),
-        (["幼儿园", "幼兒園", "上学", "上學", "school", "daycare", "分离", "分離"], ["PushShelfCover6", "PushShelfCover7", "PushShelfCover0"])
-    ]
-
-    static func match(_ title: String, summary: String?, event: Bool = false) -> String {
-        options(title, summary: summary, event: event).first ?? (event ? "PushShelfCover5" : "PushShelfCover0")
-    }
-
-    static func options(_ title: String, summary: String?, event: Bool) -> [String] {
-        for text in [title, String((summary ?? "").prefix(160))] where !text.isEmpty {
-            let normalized = text.lowercased()
-            for (terms, images) in themes where terms.contains(where: { normalized.contains($0) }) {
-                // Venue photographs must come from the venue. Only use
-                // illustrations for missing event art.
-                return images.filter { !event || $0.hasPrefix("PushShelf") }
-            }
-        }
-        return []
-    }
-
-    static func alternates(for asset: String) -> [String] {
-        let related = themes.first { $0.1.contains(asset) }?.1 ?? []
-        return related + ["PushShelfCover0", "PushShelfCover4", "PushShelfCover7", "PushShelfCover6", "PushShelfCover2", "PushShelfCover5"]
+        coverAsset = ""
     }
 }
 
 private extension ForYouItem {
-    var p01CoverAsset: String {
+    var presentationCover: String? {
         if let pick = localPick { return pick.coverAsset }
         if let reading = p01Reading { return reading.cover }
-        if let article = reference.editorial { return article.cover }
-        if let p01StandIn { return p01StandIn }
-        return P01Art.match(title, summary: summary, event: reference.kind == .localActivity)
+        if let exactIllustration { return exactIllustration }
+        if reference.edition == nil, let topic = reference.editorial { return topic.cover }
+        return nil
     }
+
+    var p01CoverAsset: String { presentationCover ?? "" }
 
     var isBundled: Bool { localPick != nil || p01Reading != nil }
     var isActivity: Bool { reference.kind == .localActivity }
@@ -941,19 +889,6 @@ private struct ForYouPage: View {
                 if !item.isBundledTopic && artwork.insert(item.p01CoverAsset).inserted { addBundled(item) }
             }
         }
-        var images = Set<String>()
-        for n in rows.indices {
-            let cover = rows[n].p01CoverAsset
-            let event = rows[n].reference.kind == .localActivity
-            if images.contains(cover) {
-                // A shared fallback asset cannot identify the event's subject.
-                let alternatives = event
-                    ? P01Art.options(rows[n].title, summary: rows[n].summary, event: true)
-                    : P01Art.alternates(for: cover)
-                rows[n].p01StandIn = alternatives.first { !images.contains($0) }
-            }
-            images.insert(rows[n].p01CoverAsset)
-        }
         return (rows, previousIDs)
     }
 
@@ -980,25 +915,11 @@ private struct ForYouPage: View {
             let subtitle = topic.subtitle.map(P01Topic.key) ?? ""
             guard topics.count < 3, !title.isEmpty, !names.contains(title),
                   subtitle.isEmpty || !names.contains(subtitle), !ids.contains(topic.id) else { return }
-            var choice = topic
-            // Distinct illustrations are local stand-ins only. Never replace
-            // the artwork authenticated for a live edition.
-            if artwork.contains(choice.coverAsset) {
-                // The carousel can now exhaust the illustration pool. In that
-                // case a related cover may appear in both sections, but two
-                // neighboring topics should never share a thumbnail.
-                let choices = [choice.coverAsset] + P01Art.alternates(for: choice.coverAsset)
-                let adjacent = Set(topics.map(\.coverAsset))
-                if let image = choices.first(where: { !artwork.contains($0) })
-                    ?? choices.first(where: { !adjacent.contains($0) }) {
-                    choice.coverAsset = image
-                }
-            }
-            ids.insert(choice.id)
+            ids.insert(topic.id)
             names.insert(title)
             if !subtitle.isEmpty { names.insert(subtitle) }
-            artwork.insert(choice.coverAsset)
-            topics.append(choice)
+            artwork.insert(topic.coverAsset)
+            topics.append(topic)
         }
         for item in highlights(excluding: cards) where topics.count < 3 {
             add(P01Topic(item: item))
@@ -1024,8 +945,7 @@ private struct ForYouPage: View {
         }
         let options = offlinePicks
         let candidates = options.filter(\.isBundledTopic) + options.filter { !$0.isBundledTopic }
-        // Keep an illustration paired with its own starter when a public
-        // guide happens to use the same fallback thumbnail.
+        // Prefer starters whose own illustrations are not already visible.
         for item in candidates where topics.count < 3 && !artwork.contains(item.p01CoverAsset) {
             add(P01Topic(item: item))
         }
@@ -1235,11 +1155,11 @@ private struct ForYouPage: View {
                     let art = PushArtwork(primary: topic.item?.shelfImage, page: topic.item?.previewPage ?? topic.url,
                                           purpose: topic.item?.artworkPurpose ?? .cover,
                                           edition: topic.item?.reference.edition,
-                                          sessionCover: topic.item?.sessionCover, expiresAt: topic.item?.coverExpiry, fallbackAsset: topic.coverAsset,
-                                          artLabel: topic.item?.sessionCover == nil ? nil : illustrationLabel, compactArt: true)
+                                          sessionCover: topic.item?.sessionCover, expiresAt: topic.item?.coverExpiry, fallbackAsset: topic.item?.presentationCover,
+                                          artLabel: topic.item?.sessionCover != nil || topic.coverAsset.hasPrefix("Explain") ? illustrationLabel : nil, compactArt: true)
                     if let guide = topic.guide {
                         Link(destination: guide.url) {
-                            topicRow(topic.title, subtitle: topic.subtitle, artwork: publicArt(guide, compact: true, legacyAsset: topic.coverAsset))
+                            topicRow(topic.title, subtitle: topic.subtitle, artwork: publicArt(guide, compact: true))
                         }
                             .buttonStyle(.plain)
                             .accessibilityHint(language.copy("Open original article", "打开原文", "開啟原文"))
@@ -1293,7 +1213,8 @@ private struct ForYouPage: View {
         } else {
             PushArtwork(primary: item.shelfImage, page: item.previewPage, purpose: item.artworkPurpose,
                         edition: item.reference.edition, sessionCover: item.sessionCover, expiresAt: item.coverExpiry,
-                        fallbackAsset: item.p01CoverAsset, artLabel: item.sessionCover == nil ? nil : illustrationLabel)
+                        fallbackAsset: item.presentationCover,
+                        artLabel: item.sessionCover != nil || item.p01CoverAsset.hasPrefix("Explain") ? illustrationLabel : nil)
         }
     }
 
@@ -1307,13 +1228,12 @@ private struct ForYouPage: View {
         language.copy("AI illustration", "AI 示意图", "AI 示意圖")
     }
 
-    private func publicArt(_ guide: ForYouPublicGuide, compact: Bool, legacyAsset: String? = nil) -> PushArtwork {
+    private func publicArt(_ guide: ForYouPublicGuide, compact: Bool) -> PushArtwork {
         let asset = compact ? guide.thumbnail ?? guide.cover : guide.cover
         let art = asset.flatMap { $0.expiresAt > Date() ? $0 : nil }
         // No bearer token, page scraping, saved copy, or fallback to an unapproved slot.
         return PushArtwork(primary: art?.url, page: nil, purpose: .cover,
                            edition: art.flatMap { PushEdition($0.cacheKey, guide.version) },
-                           fallbackAsset: guide.version == nil ? legacyAsset : nil,
                            artLabel: art.map { $0.generated ? illustrationLabel : $0.credit },
                            compactArt: compact, artAlt: art?.alt)
     }
@@ -1653,7 +1573,6 @@ private struct ForYouDetail: View {
     @State private var loading = true
     @State private var saved = false
     @State private var hidden = false
-    @State private var collapsed = Set<Int>()
     private struct SourceSelection: Identifiable {
         let id = UUID()
         let links: [ForYouArticle.Source]
@@ -2147,10 +2066,13 @@ private struct ForYouDetail: View {
                                presentationChanged: { resourceModalShown = $0 })
         } else if article.item.reference.kind == .dailyVideo || article.item.reference.template == "U3" {
             mediaGuide(article)
-        } else if article.item.reference.kind == .dailyPost && article.item.reference.template != "U2" {
-            tips(article)
         } else {
-            longArticle(article)
+            SourcedReadingBody(article: article, language: language,
+                                short: article.item.reference.kind == .dailyPost && article.item.reference.template != "U2",
+                                selectedFigure: $selectedFigure,
+                                showSources: { activeSources = SourceSelection(links: $0, paragraph: $1) },
+                                openArticleLink: openArticleLink,
+                                poster: { images([$0], caption: article.item.title) })
         }
     }
 
@@ -2163,20 +2085,6 @@ private struct ForYouDetail: View {
         Task { await service.record(item.reference, event: "external_resource_click") }
     }
 
-    @ViewBuilder private func sourceIntro(_ article: ForYouArticle) -> some View {
-        let count = article.links.count
-        if count > 0 {
-            Button { presentSources(article.links) } label: {
-                HStack(spacing: 8) {
-                    Text(language.copy("Compiled by Nuri · \(count) sources", "Nuri 整理 · 参考 \(count) 篇内容", "Nuri 整理 · 參考 \(count) 篇內容"))
-                    NuriIcon(name: "chevron.right", size: 16)
-                }.font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary).frame(minHeight: 32)
-            }.buttonStyle(StableButtonStyle()).accessibilityIdentifier("push.read.allSources")
-        } else {
-            guideLabel
-        }
-    }
-
     private var guideLabel: some View {
         Text(language.copy("Nuri guide", "Nuri 导读", "Nuri 導讀"))
             .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary).frame(minHeight: 32)
@@ -2184,180 +2092,6 @@ private struct ForYouDetail: View {
 
     private func paragraph(_ text: String) -> some View {
         Text(text).font(NuriTheme.font()).lineSpacing(NuriMetrics.readerBodySpacing).fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func readingText(_ block: ForYouArticle.Section) -> some View {
-        let lines = block.body.components(separatedBy: "\n\n").filter { !$0.isEmpty }
-        return VStack(alignment: .leading, spacing: 12) {
-            ForEach(Array(lines.enumerated()), id: \.offset) { i, text in
-                let quote = text.hasPrefix("> ") || text.hasPrefix("“")
-                let heading = text.hasPrefix("## ") || text.hasPrefix("### ") ||
-                    (text.hasPrefix("**") && text.hasSuffix("**") && text.count > 4)
-                let plain = text.hasPrefix("> ") ? String(text.dropFirst(2)) : text
-                let cited = i == lines.count - 1 && !block.links.isEmpty
-                if cited, let first = block.links.first {
-                    let count = block.links.count
-                    ReadingParagraph(text: plain, source: first, count: count,
-                                     marker: "push.read.cite." + (block.blockID ?? "legacy"),
-                                     label: language.copy("View \(count) sources", "查看本段 \(count) 篇来源", "查看本段 \(count) 篇來源"),
-                                     onOpen: { activeSources = SourceSelection(links: block.links, paragraph: true) })
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else if quote {
-                    HStack(alignment: .top, spacing: 12) {
-                        Rectangle().fill(NuriTheme.accent.opacity(0.46)).frame(width: 3)
-                        Text(plain).font(NuriTheme.font(19, bold: true, serif: true)).lineSpacing(6)
-                            .foregroundColor(NuriTheme.accent)
-                    }.fixedSize(horizontal: false, vertical: true)
-                } else if heading {
-                    let label = text.hasPrefix("**") ? String(text.dropFirst(2).dropLast(2)) : String(text.dropFirst(text.hasPrefix("### ") ? 4 : 3))
-                    Text(label).font(NuriTheme.font(18, bold: true)).fixedSize(horizontal: false, vertical: true)
-                } else { paragraph(text) }
-            }
-            if let note = block.citationCaption { Text(note).font(NuriTheme.font(13)).foregroundColor(NuriTheme.secondary) }
-        }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func readingImages(_ figures: [ForYouArticle.Figure]) -> some View {
-        ForEach(figures) { figure in
-            VStack(alignment: .leading, spacing: 6) {
-                Button { selectedFigure = figure } label: {
-                    ReadingFigureView(figure: figure, fit: false)
-                        .aspectRatio(figure.inlineAspectRatio, contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: 18))
-                        .overlay(alignment: .bottomTrailing) {
-                            Image(systemName: "arrow.up.right.and.arrow.down.left").font(.system(size: 13))
-                                .frame(width: 30, height: 30).background(.white.opacity(0.85), in: Circle())
-                                .padding(10).accessibilityHidden(true)
-                        }
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(StableButtonStyle()).accessibilityLabel(figure.alt)
-                .accessibilityHint(language.copy("Enlarge image", "放大图片", "放大圖片"))
-                .accessibilityIdentifier("push.read.art." + figure.id)
-                if let caption = figure.caption {
-                    if let url = figure.creditURL {
-                        Button { openArticleLink(url) } label: {
-                            Text(caption).font(NuriTheme.font(13)).foregroundColor(NuriTheme.accent)
-                        }.buttonStyle(.plain)
-                    } else {
-                        Text(caption).font(NuriTheme.font(13)).foregroundColor(NuriTheme.secondary)
-                    }
-                }
-            }
-        }
-    }
-
-    // The feed artwork may reuse the first step or chapter illustration.
-    // In the reader each image appears only at its owning block.
-    private func tips(_ article: ForYouArticle) -> some View {
-        let points = article.sections.filter { $0.role == "step" }
-        return VStack(alignment: .leading, spacing: 16) {
-            sourceIntro(article)
-            if let intro = article.sections.first(where: { $0.role == "intro" }) {
-                readingText(intro)
-                readingImages(intro.figures)
-            }
-            VStack(spacing: 0) {
-                ForEach(Array(points.enumerated()), id: \.offset) { index, point in
-                    HStack(alignment: .top, spacing: 12) {
-                        Text(String(format: "%02d", index + 1)).font(NuriTheme.font(14, bold: true))
-                            .foregroundColor(NuriTheme.accent).frame(width: 28, height: 28)
-                            .background(NuriTheme.accent.opacity(0.13), in: Circle())
-                        VStack(alignment: .leading, spacing: 8) {
-                            if let title = point.title {
-                                Text(title).font(NuriTheme.font(18, bold: true)).fixedSize(horizontal: false, vertical: true)
-                                    .accessibilityAddTraits(.isHeader)
-                            }
-                            readingText(point)
-                            readingImages(point.figures)
-                        }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, index == points.count - 1 ? 0 : 21)
-                    }.background(alignment: .topLeading) {
-                        if index < points.count - 1 {
-                            Rectangle().fill(NuriTheme.accent.opacity(0.2)).frame(width: 1)
-                                .padding(.top, 36).padding(.bottom, 8).padding(.leading, 14)
-                        }
-                    }
-                }
-            }
-            if let note = article.sections.last, note.role == "caution" { readingText(note); readingImages(note.figures) }
-        }.modifier(CardSurface())
-    }
-
-    // One disclosure owns every paragraph with this section ID. Untitled
-    // paragraphs from older payloads keep their original order and visibility.
-    private func chapters(_ article: ForYouArticle) -> [[ForYouArticle.Section]] {
-        var groups: [[ForYouArticle.Section]] = []
-        for section in article.sections where section.role != "summary" && section.role != "intro" {
-            if let key = section.sectionID, groups.last?.first?.sectionID == key {
-                groups[groups.count - 1].append(section)
-            } else { groups.append([section]) }
-        }
-        return groups
-    }
-
-    @ViewBuilder private func longArticle(_ article: ForYouArticle) -> some View {
-        let groups = chapters(article)
-        VStack(alignment: .leading, spacing: 16) {
-            sourceIntro(article)
-            if let intro = article.sections.first(where: { $0.role == "intro" }) {
-                readingImages(intro.figures)
-                readingText(intro)
-            } else if let image = article.item.image, !article.sections.contains(where: { $0.images.contains(image) }) {
-                images([image], caption: article.item.title)
-            }
-            VStack(spacing: 0) {
-                ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
-                    if let first = group.first, let title = first.title {
-                        Divider().overlay(NuriTheme.accent.opacity(0.2))
-                        chapter(group, title: title, index: index)
-                    } else {
-                        chapterContent(group)
-                    }
-                }
-            }
-        }.modifier(CardSurface())
-        if let summary = article.sections.last, summary.role == "summary" {
-            VStack(alignment: .leading, spacing: 14) {
-                Text(summary.title ?? language.copy("Summary", "文章小结", "文章小結"))
-                    .font(NuriTheme.font(24, bold: true, serif: true)).foregroundColor(NuriTheme.title)
-                    .accessibilityAddTraits(.isHeader)
-                readingText(summary)
-                readingImages(summary.figures)
-            }.modifier(CardSurface())
-        }
-    }
-
-    private func chapter(_ group: [ForYouArticle.Section], title: String, index: Int) -> some View {
-        let expanded = !collapsed.contains(index)
-        let key = group.first?.sectionID.map { "push.read.chapter." + $0 } ?? "chapter-\(index)"
-        return VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
-                    if expanded { collapsed.insert(index) } else { collapsed.remove(index) }
-                }
-            } label: {
-                HStack(spacing: 10) {
-                    Text(title).font(NuriTheme.font(18, bold: true)).multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    NuriIcon(name: expanded ? "minus" : "plus", size: 16)
-                        .frame(width: 28, height: 28)
-                        .background((expanded ? NuriTheme.accent : NuriTheme.ink).opacity(expanded ? 0.15 : 0.07), in: Circle())
-                }.padding(.vertical, 8).frame(minHeight: 66)
-                    .foregroundColor(NuriTheme.ink).contentShape(Rectangle()).transaction { $0.animation = nil }
-            }.buttonStyle(StableButtonStyle()).accessibilityIdentifier(key)
-                .accessibilityValue(expanded ? language.copy("Expanded", "已展开", "已展開") : language.copy("Collapsed", "已收拢", "已收攏"))
-            if expanded { chapterContent(group).transition(.identity) }
-        }
-    }
-
-    private func chapterContent(_ group: [ForYouArticle.Section]) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            ForEach(Array(group.enumerated()), id: \.offset) { _, section in
-                readingText(section)
-                readingImages(section.figures)
-            }
-        }.padding(.bottom, 20)
     }
 
     @ScaledMetric(relativeTo: .body) private var episodeColumnWidth: CGFloat = 144
@@ -3113,7 +2847,7 @@ private enum ForYouFont {
 private struct ForYouCover: View {
     let item: ForYouItem
     var body: some View {
-        PushArtwork(primary: item.shelfImage, page: item.previewPage, purpose: item.artworkPurpose, edition: item.reference.edition, sessionCover: item.sessionCover, expiresAt: item.coverExpiry, fallbackAsset: item.isBundled ? item.p01CoverAsset : nil)
+        PushArtwork(primary: item.shelfImage, page: item.previewPage, purpose: item.artworkPurpose, edition: item.reference.edition, sessionCover: item.sessionCover, expiresAt: item.coverExpiry, fallbackAsset: item.presentationCover)
             .saturation(item.hasEnded() ? 0 : 1)
     }
 }
@@ -3291,8 +3025,9 @@ private struct ForYouItem: Identifiable, Codable, Sendable {
     // On-device suggestions are never addresses on the server or history entries.
     var localPick: PushLocalPick?
     var p01Reading: P01Reading?
-    // Display only. A change of category must not change a saved image.
-    var p01StandIn: String?
+    // Populated only after matching and verifying the complete legacy passage.
+    // Excluded from CodingKeys so a new rendition must prove the match again.
+    var exactIllustration: String?
     var seenAt: Date = .now
     var deliveryID: String?
     var contentFingerprint: String?
@@ -3694,11 +3429,26 @@ private struct ForYouArticle: Sendable {
         // An intro may double as the feed cover. Its inline frame still
         // follows the article illustration dimensions, not the carousel.
         var inlineAspectRatio: CGFloat {
+            if let name = bundledPhoto {
+                switch name {
+                case "ExplainReach", "ExplainEcho", "ExplainPoint", "ExplainWait", "ExplainRead", "ExplainMoon",
+                     "ExplainPath", "ExplainCorner", "ExplainCabinet", "ExplainWindow", "ExplainGate", "ExplainOutlet":
+                    return 758.0 / 331
+                case "ExplainPinwheel", "ExplainBlow", "ExplainPark", "ExplainSide": return 1.5
+                default: return 1
+                }
+            }
             if chapter || (cover && privateRow != nil) { return 338.0 / 251 }
             return cover ? 1.75 : 1.5
         }
         var creditURL: URL?
         var designatedCover = false
+        var bundledPhoto: String?
+        var galleryDescription: String {
+            guard let caption, !caption.isEmpty else { return alt }
+            if alt.isEmpty || caption == alt || caption.hasPrefix(alt + " · ") { return caption }
+            return alt + "\n" + caption
+        }
     }
     struct Source: Sendable {
         let title: String?
@@ -3735,6 +3485,7 @@ private struct ForYouArticle: Sendable {
             $0.figures.count == 1 && $0.figures.first?.required == true
         }
     }
+    var verifiedScene = false
     var hasFiveRequiredSteps: Bool { Self.fiveRequiredSteps(sections) }
 
     var resourceImages: [URL] = []
@@ -4119,10 +3870,6 @@ private struct ForYouService: Sendable {
               card.source_status == nil || card.source_status == "available",
               card.status != "permission_denied", card.retracted != true,
               let live = article(card, kind: .personalized, context: reference) else { return nil }
-        if live.item.reference.edition == nil, language.code != "zh-CN", card.body == topic.original, card.sections?.isEmpty != false,
-           card.long_form?.sections?.isEmpty != false {
-            return topic.edition(language, links: live.links)
-        }
         return live
     }
 
@@ -4337,8 +4084,8 @@ private struct ForYouService: Sendable {
         if !privateImages.isEmpty {
             // A chapter-only edition has no lead image. Fetch and validate its
             // illustrations without promoting the first chapter to a cover.
-            guard privateImages.count <= (article.hasFiveRequiredSteps ? 5 : 4),
-                  privateImages.contains(where: \.designatedCover) || privateImages.allSatisfy(\.chapter) ||
+            guard privateImages.count <= (article.verifiedScene ? 6 : (article.hasFiveRequiredSteps ? 5 : 4)),
+                  article.verifiedScene || privateImages.contains(where: \.designatedCover) || privateImages.allSatisfy(\.chapter) ||
                   article.contextualSteps else {
                 throw AlphaAPIError.invalidResponse
             }
@@ -4554,11 +4301,38 @@ private struct ForYouService: Sendable {
         return dailyPostURL(parts.string)
     }
 
+    // A scene belongs to a particular passage and edition, not just a topic.
+    // Recompute the server's slot key from the binding rather than trusting the URL.
+    private func matchesScene(_ asset: ForYouWireCard.Asset, id: String, edition: PushEdition?,
+                              block: ForYouWireCard.Block, role: String, text: String) -> Bool {
+        guard let edition, let key = block.key, let type = asset.role,
+              asset.belongs(to: edition, block: key),
+              asset.block_id == key, asset.asset_id == id, asset.display_allowed == true,
+              (block.visualRequired ?? block.visual_required) == true,
+              let values = try? JSONSerialization.data(withJSONObject: [edition.id, edition.version, key, type, id],
+                                                       options: [.withoutEscapingSlashes]),
+              SHA256.hash(data: values).prefix(16).map({ String(format: "%02x", $0) }).joined() == asset.cache_key,
+              let caption = asset.caption else { return false }
+        switch role {
+        case "intro": guard type == "cover" || type == "intro_illustration" else { return false }
+        case "step": guard type == "step_illustration" else { return false }
+        case "section": guard type == "chapter_illustration" else { return false }
+        default: return false
+        }
+        let first = text.range(of: #"(?<=[。！？])|(?<=[.!?])\s+"#, options: .regularExpression)?.lowerBound ?? text.endIndex
+        let sentence = String(text[..<first]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (4...180).contains(sentence.count) else { return false }
+        if asset.requires_auth == true { return caption == sentence }
+        return asset.origin == "original" && asset.source_id != nil && caption.hasPrefix(sentence + " · ")
+    }
+
     private func bindReading(_ card: ForYouWireCard, to result: inout ForYouArticle, daily: Bool) -> Bool {
         typealias Source = ForYouArticle.Source
         typealias Section = ForYouArticle.Section
         typealias Block = ForYouWireCard.Block
         let structured = card.structuredReading
+        let scene = card.visual_policy == "scene-v1"
+        if scene && (!structured || card.art_contract != "context-v2" || result.item.reference.kind != .dailyPost) { return false }
         let blocks = card.blocks ?? []
         let sources = card.source_index ?? card.sources ?? []
         let prior = Dictionary(result.links.map { (readingKey($0.url), $0) }, uniquingKeysWith: { a, _ in a })
@@ -4696,6 +4470,9 @@ private struct ForYouService: Sendable {
                     if required { return false }
                     continue
                 }
+                if scene && !matchesScene(asset, id: key, edition: card.edition, block: block, role: row.role ?? "", text: row.body) {
+                    return false
+                }
                 if structured && !boundAssets.insert(key).inserted { return false }
                 figure.required = required || figure.privateRow != nil || card.cover_asset_id == key
                 figure.edition = card.edition
@@ -4720,6 +4497,21 @@ private struct ForYouService: Sendable {
         }
         if structured {
             if let cover = card.cover_asset_id, !boundAssets.contains(cover) { return false }
+            if scene {
+                guard let lead = pieces.first, lead.role == "intro", lead.figures.count == 1,
+                      lead.figures.first?.designatedCover == true,
+                      boundAssets.count == card.assets?.count else { return false }
+                var seen = Set<String>()
+                var slots = 0
+                for part in pieces.dropFirst() {
+                    let needsImage = daily ? part.role == "step"
+                        : part.role == "section" && part.sectionID.map { seen.insert($0).inserted } == true
+                    guard part.figures.count == (needsImage ? 1 : 0) else { return false }
+                    if needsImage { slots += 1 }
+                }
+                guard (3...5).contains(slots), boundAssets.count == slots + 1 else { return false }
+                result.verifiedScene = true
+            }
             if daily && card.art_contract == "context-v2" {
                 // A U1 may spend its full illustration budget on steps. A body
                 // figure is never a cover in this contract. Legacy gates stay intact.
@@ -4729,7 +4521,7 @@ private struct ForYouService: Sendable {
                 else { return false }
                 if card.push_template == "U1", card.subtype == "visual_steps" {
                     let steps = pieces.filter { $0.role == "step" }
-                    guard !steps.isEmpty, steps.count <= 4, steps.allSatisfy({
+                    guard !steps.isEmpty, steps.count <= (scene ? 5 : 4), steps.allSatisfy({
                         $0.figures.count == 1 && $0.figures[0].required && !$0.figures[0].cover
                     }) else { return false }
                     result.contextualSteps = true
@@ -4740,7 +4532,7 @@ private struct ForYouService: Sendable {
             let declared = card.assets ?? []
             let restricted = declared.filter { $0.requires_auth == true || $0.role == "intro_illustration" }
             if !restricted.isEmpty {
-                let limit = card.subtype == "visual_steps" && ForYouArticle.fiveRequiredSteps(pieces) ? 5 : 4
+                let limit = scene ? 6 : (card.subtype == "visual_steps" && ForYouArticle.fiveRequiredSteps(pieces) ? 5 : 4)
                 guard declared.count <= limit, restricted.allSatisfy({ asset in
                     asset.requires_auth == true && boundAssets.contains(asset.key ?? "")
                 }) else { return false }
@@ -4750,6 +4542,7 @@ private struct ForYouService: Sendable {
                 pieces.insert(.init(title: nil, body: summary, role: "intro"), at: 0)
             }
         }
+        guard !result.sourceAvailable || !whole.isEmpty else { return false }
         result.links = whole
         result.sections = pieces
         result.orderedReading = true
@@ -4849,6 +4642,10 @@ private struct ForYouService: Sendable {
         if let status = card.source_status { result.sourceAvailable = status == "available" }
         if kind == .dailyPost || (kind == .personalized && (result.item.reference.template ?? "U2") == "U2") {
             guard bindReading(card, to: &result, daily: kind == .dailyPost && result.item.reference.template != "U2") else { return nil }
+        }
+        if !card.structuredReading, result.sourceAvailable, !result.links.isEmpty,
+           card.assets?.isEmpty != false, result.figures.isEmpty {
+            ReadingLibrary.illustrateKnownEdition(&result, language)
         }
         // Resource galleries use the verified event/recall's own photos only.
         // Never treat a registration page or an unrelated source as its album.
@@ -5171,7 +4968,7 @@ private struct ForYouService: Sendable {
                 details += body.components(separatedBy: "\n\n").compactMap { section($0) }
             }
             details += (card.resources ?? []).prefix(16).compactMap { resource in
-                guard safeURL(resource.url) != nil else { return nil }
+                guard let url = safeURL(resource.url), links.contains(where: { $0.url == url }) else { return nil }
                 return section(clean(resource.chinese_guide) ?? resource.description, title: resource.title)
             }
         }
@@ -5202,11 +4999,13 @@ private struct ForYouService: Sendable {
         let validate = filter ?? safeURL
         var seen = Set<URL>()
         let verified = (values ?? []).prefix(25).compactMap { item -> ForYouArticle.Source? in
-            guard let url = validate(item.url), seen.insert(url).inserted else { return nil }
+            guard item.display_allowed != false, item.displayAllowed != false,
+                  !["withdrawn", "retracted", "removed", "expired", "pending", "unavailable", "permission_denied"].contains(item.status ?? ""),
+                  let url = validate(item.url), seen.insert(url).inserted else { return nil }
             return .init(title: clean(item.title) ?? clean(item.label), url: url,
                          publisher: clean(item.publisher), thumbnail: safeURL(item.thumbnail_url) ?? safeURL(item.image_url), kind: item.kind)
         }
-        if verified.isEmpty, let url = validate(fallback) { return [.init(title: title, url: url)] }
+        if verified.isEmpty, values?.isEmpty != false, let url = validate(fallback) { return [.init(title: title, url: url)] }
         return verified
     }
 
@@ -5576,7 +5375,7 @@ private struct ForYouWireCard: Decodable, Sendable {
         let scope: String?
         var key: String? { citationId ?? citation_id }
     }
-    let cover_asset_id, publication_status, art_contract: String?
+    let cover_asset_id, publication_status, art_contract, visual_policy: String?
     let preview, publishable: Bool?
     var isPublishableReader: Bool {
         preview != true && publishable != false && (publication_status == nil || publication_status == "published")
@@ -5619,7 +5418,7 @@ private struct ForYouWireCard: Decodable, Sendable {
     let duration_seconds: PushTimeHint?
     struct Asset: Decodable, Sendable {
         let expires_at: String?
-        let asset_id, assetId, url, source_id, sourceId, alt, role, caption, origin: String?
+        let asset_id, assetId, url, source_id, sourceId, alt, role, caption, origin, cache_key: String?
         let status, review_status, reviewStatus: String?
         let display_allowed, displayAllowed, is_mock, isMock: Bool?
         let xywh: [Int]?
@@ -7597,6 +7396,8 @@ private struct ReadingFigureView: View {
                 Color.white.opacity(0.45)
                 if (figure.expiresAt ?? .distantFuture) <= Date() {
                     Text(figure.alt).font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary)
+                } else if let name = figure.bundledPhoto {
+                    Image(name).resizable().aspectRatio(contentMode: fit ? .fit : .fill)
                 } else if let image {
                     Image(uiImage: image).resizable().aspectRatio(contentMode: fit ? .fit : .fill)
                 } else if failed {
@@ -7614,7 +7415,7 @@ private struct ReadingFigureView: View {
         }
         .task(id: [figure.id, figure.edition?.cacheKey ?? "", figure.url.absoluteString, String(describing: figure.crop), String(describing: figure.expiresAt)]) {
             image = nil
-            guard (figure.expiresAt ?? .distantFuture) > Date() else { return }
+            guard figure.bundledPhoto == nil, (figure.expiresAt ?? .distantFuture) > Date() else { return }
             failed = false
             if figure.privateRow != nil {
                 image = figure.sessionImage.flatMap { UIImage(data: $0) }
@@ -7666,7 +7467,7 @@ private struct ReadingGallery: View {
                         }
                     }.tabViewStyle(.page(indexDisplayMode: .never))
                         .aspectRatio(1.5, contentMode: .fit).accessibilityIdentifier("gallery")
-                    Text([figure.alt, figure.caption].compactMap { $0 }.joined(separator: "\n"))
+                    Text(figure.galleryDescription)
                         .font(NuriTheme.font(14)).foregroundColor(NuriTheme.secondary)
                         .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -7716,7 +7517,9 @@ private struct ReaderSourcesSheet: View {
                         if reading { Divider() }
                         Button {
                             openURL(paragraph ? (link.target ?? link.url) : link.url)
-                            Task { await service.record(reference, event: "external_resource_click") }
+                            if reference.publicTopic != true && !reference.itemID.hasPrefix("p01_") {
+                                Task { await service.record(reference, event: "external_resource_click") }
+                            }
                         } label: {
                             HStack(alignment: .top, spacing: 12) {
                                 if reading { readingRecord(link) }
@@ -8334,11 +8137,11 @@ struct PushArtwork: View {
         .accessibilityIdentifier(current == nil ? "push-artwork-fallback" : "push-artwork-loaded")
         .accessibilityLabel(current != nil ? (artAlt ?? page?.host ?? primary?.host ?? "Nuri") : "Nuri")
         .overlay(alignment: .topLeading) {
-            if current != nil, let artLabel {
+            if current != nil || fallbackAsset?.hasPrefix("Explain") == true, let artLabel {
                 Text(artLabel).font(NuriTheme.font(compactArt ? 9 : 11)).lineLimit(1).minimumScaleFactor(0.65)
                     .foregroundStyle(.white).padding(.vertical, 3).padding(.horizontal, 6)
                     .background(.black.opacity(0.62), in: Capsule())
-                    .padding(.top, compactArt ? 4 : (sessionCover == nil ? 16 : 58)).padding(.horizontal, compactArt ? 4 : 16)
+                    .padding(.top, compactArt ? 4 : 58).padding(.horizontal, compactArt ? 4 : 16)
                     .allowsHitTesting(false)
             }
         }
@@ -9969,9 +9772,9 @@ private enum P01Reading: String, Codable, CaseIterable, Sendable {
 
     var cover: String {
         switch self {
-        case .conversation: return "PushP01Cover0"
+        case .conversation: return "ExplainTalk"
         case .story: return "PushP01Cover1"
-        case .pinwheel: return "PushP01Cover2"
+        case .pinwheel: return "ExplainPinwheel"
         case .firstBite: return "PushP01Topic0"
         case .reread: return "PushP01Topic1"
         case .cartoons: return "PushP01Topic2"
@@ -9982,7 +9785,7 @@ private enum P01Reading: String, Codable, CaseIterable, Sendable {
         switch self {
         case .conversation: return l.copy("Your baby babbles. What can you say back?", "宝宝咿呀学语时，怎么接话？", "寶寶咿呀學語時，怎麼接話？")
         case .story: return l.copy("Just one more bedtime story?", "睡前故事，一定要再讲一遍吗？", "睡前故事，一定要再講一遍嗎？")
-        case .pinwheel: return l.copy("Make a spinning pinwheel together", "和孩子一起，做个会转的小风车", "和孩子一起，做個會轉的小風車")
+        case .pinwheel: return l.copy("Will the pinwheel spin from another angle?", "换个方向吹，小风车还会转吗？", "換個方向吹，小風車還會轉嗎？")
         case .firstBite: return l.copy("How do we prepare a first taste?", "第一口辅食怎么做？", "第一口輔食怎麼做？")
         case .reread: return l.copy("How many times should we read it?", "睡前故事要讲几遍？", "睡前故事要講幾遍？")
         case .cartoons: return l.copy("Tears when the cartoon ends?", "关掉动画片，孩子就哭？", "關掉動畫片，孩子就哭？")
@@ -9992,7 +9795,7 @@ private enum P01Reading: String, Codable, CaseIterable, Sendable {
         switch self {
         case .conversation: return l.copy("First sounds", "咿呀学语", "咿呀學語")
         case .story: return l.copy("Reading together", "亲子共读", "親子共讀")
-        case .pinwheel: return l.copy("Crafts", "亲子手工", "親子手工")
+        case .pinwheel: return l.copy("Wind experiments", "风向实验", "風向實驗")
         case .firstBite: return l.copy("First foods", "宝宝辅食", "寶寶輔食")
         case .reread: return l.copy("Bedtime", "睡前时光", "睡前時光")
         case .cartoons: return l.copy("Big feelings", "情绪与沟通", "情緒與溝通")
@@ -10005,105 +9808,502 @@ private enum P01Reading: String, Codable, CaseIterable, Sendable {
                           topicTitle: heading(l), topicQuestion: title(l), contentLanguage: l.code,
                           hasNarration: true, p01Reading: self)
     }
-    func caption(_ l: ForYouLanguage) -> String {
-        if self == .conversation { return l.copy("Deep read · 6 min", "深度图文 · 6 分钟", "深度圖文 · 6 分鐘") }
-        if self == .story { return l.copy("Audio story · 2 min", "播客导读 · 2 分钟", "播客導讀 · 2 分鐘") }
-        let count = self == .pinwheel ? 2 : 1
-        return l.copy("Quick read · \(count) min", "快速短读 · \(count) 分钟", "快速短讀 · \(count) 分鐘")
+    var edition: ReadingLibrary.Edition {
+        switch self {
+        case .conversation: return ReadingLibrary.conversation
+        case .story: return ReadingLibrary.story
+        case .pinwheel: return ReadingLibrary.pinwheel
+        case .firstBite: return ReadingLibrary.firstBite
+        case .reread: return ReadingLibrary.reread
+        case .cartoons: return ReadingLibrary.cartoons
+        }
     }
 
     func paragraphs(_ l: ForYouLanguage) -> [String] {
-        let en = l.code == "en"
-        let paragraphs: [String]
-        switch self {
-        case .conversation:
-            paragraphs = en ? P01Conversation.en : P01Conversation.zh
-        case .story:
-            paragraphs = en ? [
-                "The book closes. A small hand slides into the gap before the cover comes down. “Read it again.” Maybe you still have a little time. Maybe your eyes have already closed twice during the last page.",
-                "Try leaving the book shut for a moment. Ask, “Is there a bit you’d like to hear again?” Your child may point to a single picture. In our story, it’s the little bear peering through a window at night.",
-                "If there’s time, go back to that page and follow the picture. “The light is still on. Who do you think is awake?” Wait for a sound or a gesture. Let your child be the storyteller for a moment. Try saying the bear’s last line together in a whisper.",
-                "When you’re out of time, keep the part they love and shorten the ending. “I can’t read the whole book again tonight. Let’s tell the bear goodnight.” Tuck the closed book by the bed and let your child choose a word for the bear.",
-                "Here’s a little ending to try aloud. “One light in the window. One bear in the chair. One small yawn. The light goes out. Goodnight, little bear. The chair will still be there tomorrow.” Pause between the lines. Let the last line get a little quieter each time.",
-                "Tomorrow, start with the picture they picked. A bookmark can turn that last request of the evening into the first invitation of the next one."
-            ] : [
-                "书刚合上，一只小手就伸进了封面和扉页之间。“再讲一遍。”你看了一眼时间，刚才读到最后一页时，自己已经打了两个哈欠。",
-                "先别急着翻回第一页。把书放在膝盖上，轻声问一句：“刚才哪儿最好听？”孩子可能把书翻到中间，指着窗边那只穿条纹睡衣的小熊。原来最想等的，是小熊探出脑袋，看一眼月亮的那一刻。",
-                "如果还有一点时间，就从那扇窗开始。指着画面问：“灯还亮着，谁还没睡呀？”孩子学了一声小熊，你也跟着学一声。让他翻页，你来配音。轮到那句熟悉的话时，留出最后一个字，让他用声音、手势，或一个笑来接。",
-                "如果今天确实读不动了，也可以告诉他：“今晚读完了。你还想陪小熊一会儿，我们跟它说声晚安吧。”把大半本书留到明天，只再看一眼最喜欢的画面。孩子要是有些失望，就陪他坐一会儿。",
-                "现在可以试试这样收尾。读到每一行的末尾，稍微停一下，让自己的声音一点点轻下来。\n\n窗里有一盏小灯。\n椅子上有一只小熊。\n小熊打了一个小小的哈欠。\n月亮看见了，也打了一个哈欠。\n小灯熄了。晚安，小熊。\n明天醒来，椅子还在窗边。",
-                "最后，和孩子一起把书签夹在那一页，让他挑一个明天还想看的细节。第二天再翻开时，可以从这里开始：“昨晚小熊把拖鞋放在哪里了？”昨晚没读完的那一点期待，就有了着落。"
-            ]
-        case .pinwheel:
-            paragraphs = en ? [
-                "Set out a square of light paper, crayons and an age-appropriate pinwheel kit with an enclosed, snap-on hub. Pick a kit that fits your paper and follow its instructions. Keep cutting and assembly with an adult. If you don’t have the hub, try the paper wind game at the end instead.",
-                "Invite your child to choose two colors. Color opposite corners the same shade. Leave a little room in the middle for the hub. Ask, “Which color do you think we’ll see first when it turns?”",
-                "Fold one corner across to its opposite and open the paper again. Repeat with the other two corners. The creases cross in the middle. Have your child trace each road from a corner to the center with a finger.",
-                "The adult cuts along the creases from each corner toward the middle, stopping at the marks on the kit template. Keep the center intact. Put the scissors away and point out the four triangles.",
-                "Choose the same side of each triangle and gently curve that tip toward the middle. Keep the loops round. Following the kit directions, the adult fits the enclosed hub to the handle and checks that all parts are secured. Keep small parts and the assembly out of little hands.",
-                "Hold the handle yourself and move the wheel through the air, away from faces. Ask your child to call out a color and watch for it when the wheel stops. Try a slower sweep. What changes?",
-                "No kit? Hold a wide strip of paper by one end. Your child can wave a sheet of paper nearby as a fan. Take turns making a soft breeze, a gust and a quiet pause. Watch the strip together."
-            ] : [
-                "准备一张轻薄的正方形彩纸、彩笔，以及适龄、带封闭式卡扣转轴的儿童风车套件。先对照套件模板选好纸张大小。剪裁和组装都交给大人。手边没有转轴，可以直接玩最后的纸条风力游戏。",
-                "请孩子选两支喜欢的彩笔，在一对对角画上蓝色的小点，另一对对角画黄色的条纹。中间留一块空白，等一下要装转轴。猜猜看，风车转起来，哪种颜色最显眼？",
-                "把正方形对角折成三角形，用手掌压平，打开。再换另外两个角，对折，打开。纸上现在有两条交叉的折痕。让孩子伸出手指，顺着四条小路从角落走一走，看它们在哪里碰头。",
-                "请大人按套件模板，从四个角沿着折痕剪向中心。剪到模板的停止线就停下，留出完整的中心。收好剪刀，跟孩子一起数一数，现在纸上有几片三角形？",
-                "从最上面那片三角形开始，每片都取同一侧的尖角，轻轻弯向纸中间。让纸自然拱起，留出圆圆的弧度。孩子可以帮忙指一指，顺着同一个方向，下一个该找哪个角？",
-                "大人按套件说明把四个尖角和中心装到封闭转轴上，扣紧手柄，再检查各个部件有没有松动。小零件和正在组装的风车都放在幼儿够不到的地方。",
-                "大人拿稳手柄，让风车离脸远一些，在空气里轻轻划过。让孩子喊出一种颜色，等风车停下来再找它。下次把动作放慢一点，看看蓝点和黄条纹在什么时候能分得最清楚。",
-                "没有转轴也可以玩风。大人捏住一张宽纸条的一端，孩子拿另一张纸在旁边扇风。轮流试试小风、大风、一下子停住。听一听，纸条什么时候沙沙响，什么时候又安静地垂下来？"
-            ]
-        case .firstBite:
-            paragraphs = en ? [
-                "Around six months, look for readiness together with age. Can your baby sit upright with support, hold their head steady, open their mouth for food and swallow a soft taste? Ask your child’s clinician if you’re unsure.",
-                "For a carrot purée, wash and peel the carrot, cook it until very soft and blend it smooth. Add a little water if needed. Check the temperature. Start with a small taste of a single ingredient.",
-                "Keep your baby seated upright and stay with them as they eat. Offer the spoon and wait. If they turn away, pause. Save another taste for another day."
-            ] : [
-                "通常在宝宝约六个月时，可以结合这些表现考虑开始添加辅食。宝宝能在支撑下坐直、稳住头颈，看到食物愿意张嘴，也能把软糊咽下去。拿不准时，先和儿科医生聊聊。",
-                "以胡萝卜泥为例。洗净去皮，煮到能轻松压烂，再打成细腻的泥。太稠可以加少量水调匀。确认温度合适，第一次先给一点点单一食材的泥。",
-                "让宝宝坐直，大人全程在旁边看护。把勺子送到嘴边，停一下，等宝宝自己张嘴。宝宝转头了就停一停，改天再试也可以。"
-            ]
-        case .reread:
-            paragraphs = en ? [
-                "Try reading the same page three ways. First, read it straight through. Then let your child find a tiny detail you missed. Finally, switch roles and let them tell you what happens.",
-                "You don’t have to do all three tonight. Pick the version that fits the time you have. Mark the page so the next reading starts with something your child chose."
-            ] : [
-                "一本书可以有好几种读法。第一遍跟着故事走。再翻开时，请孩子找一个你没看到的小细节。比如，月亮出来以后，窗台上的小猫去哪儿了？第三次换孩子来讲，你负责给小猫配音。",
-                "不用一晚讲完三遍。睡前时间短，就挑一种读法，最后请孩子选一页夹上书签。明晚从他选的地方开始。"
-            ]
-        case .cartoons:
-            paragraphs = en ? [
-                "Before the episode starts, agree on the stopping point and turn off autoplay. As the credits approach, offer one small job. “Can you wave goodbye to the bear?”",
-                "If there are tears, sit close. “You wanted to see what happens next. It’s hard to stop.” Keep the screen off. When your child is ready, offer two ways to carry the story on. Walk like the bear or draw its house together."
-            ] : [
-                "开播前先约好停在哪一集，关掉自动连播。快到片尾时，给孩子一个可以参与的收尾动作：“小熊要回家了，你想跟它挥挥手吗？”",
-                "孩子哭了，先靠近一点。“你还想知道小熊后来怎么了，现在停下来真舍不得。”屏幕先保持关闭。等孩子愿意，再给两个选择，学小熊走去洗手，或者一起画一画它住的小房子。"
-            ]
-        }
-        guard l.code == "zh-TW" else { return paragraphs }
-        return paragraphs.map { $0.applyingTransform(.init("Simplified-Traditional"), reverse: false) ?? $0 }
+        edition.passages.map { l.localized($0.zh, $0.en) }
+    }
+
+    func caption(_ l: ForYouLanguage) -> String {
+        let text = paragraphs(l).joined(separator: "\n")
+        let minutes = l.code == "en" ? Double(text.split(whereSeparator: \.isWhitespace).count) / 220 : Double(text.count) / 320
+        let count = max(1, Int(minutes.rounded()))
+        return self == .conversation
+            ? l.copy("Deep read · \(count) min", "深度图文 · \(count) 分钟", "深度圖文 · \(count) 分鐘")
+            : l.copy("Quick read · \(count) min", "快速短读 · \(count) 分钟", "快速短讀 · \(count) 分鐘")
     }
 }
 
-private enum P01Conversation {
-    static let zh = [
-        "早上拉开窗帘，宝宝望着窗户，嘴里冒出一声“啊”。你也轻轻回一声“啊”，顺着他的目光看过去。“亮起来啦。”说到这里，先停一停。要是他又拖长了声音“啊——”，你也可以跟着拖长一点。“啊——好亮呀。”\n\n也许你刚说完，宝宝就扭过头，盯着你拉窗帘的那只手。他看得入神的，可能是那几根动来动去的手指。你把手摊开，朝他挥一挥。“你在看我的手呀？”他伸出小手来够，你就把手送过去。“给你，抓住了。”窗外有什么，等一会儿再聊也可以。\n\n有时候我们听见一声“啊”，很想立刻猜对宝宝要说什么。是想看看外面吗？想让我抱吗？是不是还困？几个问题问完，自己也有点着急。下次可以试着少猜一点，就把眼前两个人都看得见的事说出来。比如“你的小手伸过来了”，说完看看他接下来做什么。这时你要是也想说话，试着先听完他嘴里那串有高有低、还没说完的小声音。\n\n如果宝宝只是握着你的手，安安静静地看了一会儿，就陪他看一会儿。等他松开手，你要去洗漱了，照常告诉他“我去洗脸啦”。这段早安的话，到这里就很圆满。",
-        "给宝宝穿袜子，一只脚刚套进去，另一只脚一蹬，袜子又掉了。宝宝咧开嘴，发出一串“哒哒哒”。你捡起袜子，也学着他的节奏说“哒哒哒，掉啦”。他低头去找，你把袜子举到他看得见的地方。“在这儿呢。”\n\n这一回，你可以把刚才的小插曲变成一个两个人都熟悉的小游戏。把袜子放到脚趾边，轻轻说“这只小脚……”，把后半句留一留。他要是正好蹬了一下腿，你就顺势接上“跑掉啦”。要是他把脚往前送了送，那就换一句“来啦，穿进去啦”。要是两只脚都不动，你就用手里的袜子轻轻碰一下他的脚心，“你好呀，小脚丫”。\n\n同样的开头，宝宝每次接的都可能不一样。上一回他笑得直蹬腿，这回却伸手去摸袜口。你可以捏住袜子的一边，让他摸摸另一边。“你摸到这条边了。软软的。”等他摸够了，再接着穿。没必要为了逗出刚才那声笑，把袜子脱下来重演一遍。\n\n赶着出门的时候，哪有工夫等一只小脚慢慢做决定。你照样可以一边穿一边接话。他哼一声，你应一声“嗯，听见啦，还差一只”。穿好后拍拍两只小脚，“齐啦，咱们走”。有时，忙里腾出来的这一句话，已经够你们聊上一小轮了。",
-        "吃过饭，你坐在宝宝身边擦桌子。抹布从左边擦到右边，宝宝的眼睛也跟着挪，忽然来了声“呜”。你一边擦一边跟他说“呜——，开过去了”。再往回擦时说“又开回来啦”。擦到他面前，你的手停住，听听他还有没有下半句。\n\n如果他又“呜”了一声，你可以把抹布当成一辆小车，再开一趟。要是他垂下眼睛，伸手拍了两下桌面，就把话头交给这两下响声。你也用指尖轻轻敲两下，“咚，咚”。然后把手放平，等等看。他敲一下，你回一下。他敲得很轻，你的声音也放轻一点。要是你们俩恰好同时敲了一下，你还可以笑着接上一句“这回咱俩敲到一块儿啦”。\n\n玩到这里，很容易顺口说出“再来一个，给我听听”。试试把这句话换成“刚才那一下好响呀”。宝宝抬头看你，你就笑着和他对视一会儿。下一声也许是从嘴里发出来的，也许还是从手底下传来的。都能接。\n\n桌子擦好了，宝宝却还在兴头上，你也该去收拾碗筷了。可以把这一轮说完，“咚咚，我也听到了。桌子擦干净了，我去放碗。”走了两步，身后又传来一声“呜”，你隔着几步应一句“呜，小车回家喽”。",
-        "傍晚出门走一圈，一辆蓝色的车从面前慢慢开过去。宝宝转过头，冲着车尾的方向连喊了两声“巴，巴”。你也朝那边看看。“巴，巴。那辆蓝车开过去了。”你们一起望着车子拐过街角，等它看不见了，再轻轻说一声“转弯了”。\n\n这时身边的人也许会笑着说“听，他在叫爸爸呢”。你也觉得很像。先把这份高兴留着，看看宝宝正把脸转向谁。如果他回头看爸爸，爸爸就应一句“哎，我在这儿”。如果他仍然望着街角，爸爸也可以和他一起找找，“你还在看那边呀”。\n\n同一串声音，放在不同的时刻，你接的话可以完全不同。等车的时候，听见“巴巴”，你说“咱们等下一辆”。走到树下，他仰起脸又来了一串“巴巴”，这次你可以抬起头，“上面有片叶子在动呢”。风停了，叶子静下来。你们仰着头等一小会儿，风一来，你又有话说了。“看，又动了！”不用把整段散步都花在确认刚才那个音上。\n\n有一天你很累，实在想不出还能说点什么。那就顺着他看的方向，也安静地看一眼。他回头找你，你点点头，“嗯，我也看见了”。等到下一辆车真的出现，兴许你会比他还早一点开口，“哎，又来了一辆”。",
-        "睡前翻一本你们看过好多遍的图画书。翻到小猫躲在椅子底下那一页，宝宝伸手按住书，嘴里轻轻念着“咪咪咪”。你凑近一点，也小声说“咪咪。你找到小猫啦”。先让书停在这一页，看看他的小手接下来会落在哪儿。\n\n他摸摸猫耳朵，你就说“尖尖的耳朵”。他把手掌盖在小猫脸上，你压低声音，“咦，小猫呢？”等小手移开，再笑着说“在这里呀”。要是他又盖住，照着刚才的话再来一次也很好。你已经知道答案了，他却可能还很喜欢两个人一起等小猫露面的那一刻。\n\n也有些晚上，他对小猫没什么兴趣，只想把这页翻过去，又翻回来。你可以跟着翻页的动作说“走啦，回来啦”。翻到第三回，试着只说前半句。你说“走啦”，他翻回来，望着你笑。那你就把后半句补上，“回来啦”。一个人说了话，另一个人动了动手，你们把这句话一起说完了。\n\n合上书，宝宝靠在你怀里，没头没尾地又来了一声“咪”。你知道刚才你们一起看过什么，可以轻轻回他一句“小猫也要睡了”。如果他接着还在咿咿呀呀，就再听一小会儿。最后那一声，留给他也很好。"
-    ]
+// Audited, offline editions only. These bindings never supply a generic
+// fallback for other titles, users, or later versions of an online story.
+private enum ReadingLibrary {
+    typealias Source = ForYouArticle.Source
+    typealias Section = ForYouArticle.Section
+    typealias Figure = ForYouArticle.Figure
 
-    static let en = [
-        "You open the curtains in the morning. Your baby looks toward the window and gives you a little “Ah.” Try a soft “Ah” of your own. Look over there together. “It’s bright in here.” Pause for a moment. If you hear a longer “Aaaaah,” you can stretch yours out, too. “Aaaaah. So bright.”\n\nThen your baby turns to look at the hand you used to pull the curtain. Maybe those wiggling fingers were the interesting part all along. Open your hand and give a little wave. “Are you watching my hand?” When a small hand reaches for yours, bring yours a little closer. “Here you go. You got me.” The view outside can wait.\n\nIt’s tempting to try to solve that first “Ah” on the spot. Do you want to look outside? Do you want me to pick you up? Are you still sleepy? Three questions in, you might feel a little rushed yourself. Try saying one thing you can both see. “You’re reaching for me.” Then see what your baby does next.\n\nIf your baby just holds your hand and gazes at it for a while, spend a minute looking together. When those fingers let go and you’re ready to get washed up, say what you usually say. “I’m going to wash my face.” That’s a lovely place to finish your morning chat.",
-        "You’ve just pulled a sock over one little foot when the other foot kicks it right off. Your baby grins and lets out a string of “Da da da.” Pick up the sock and borrow that rhythm. “Da da da. Off it goes!” Your baby looks down to find it. Hold it up where it’s easy to see. “Here it is.”\n\nYou could turn that tiny mishap into a game. Bring the sock up to your baby’s toes. Start with “This little foot…” and leave the end of the sentence open. If the foot kicks away, finish with “Got away!” If it nudges forward, try “Here it comes. Right into the sock.”\n\nThe beginning can stay the same even when the rest of the game changes. A minute ago your baby was laughing and kicking. Now a finger is exploring the cuff. Hold one side and leave the other within reach. “You found the edge. It’s soft.” When your baby is done feeling it, pull the sock on. There’s no need to pull it off again just to get another laugh.\n\nSome mornings you’re already late. Keep getting dressed. When your baby makes a sound, answer with “Mm, I hear you. One more sock.” Give those two feet a pat. “All set. Let’s go.” You’ve managed a little back and forth on the way out the door.",
-        "After lunch, you sit beside your baby to wipe the table. A pair of eyes follows the cloth all the way across. Then you hear an “Ooooo.” Give the cloth a voice as it travels. “Ooooo, off it goes.” On the way back, try “Here it comes again.” Stop your hand in front of your baby and listen for the rest.\n\nIf you hear another “Ooooo,” pretend the cloth is a little car and take it for one more spin. Or your baby might look down and pat the table twice. Pick up those two beats instead. Tap twice with your fingertips. “Tap, tap.” Rest your hand on the table and wait. One tap from your baby, one from you. If the next one is very quiet, you can make yours quiet, too.\n\nIt’s easy to slip into “Do that again for me!” Try “That was a loud one!” If your baby looks up, smile and meet those eyes for a moment. The next sound might come from a mouth or from a hand on the table. You can answer either one.\n\nThe table is clean, your baby is still having fun, and the dishes need to go back to the kitchen. Finish the round. “Tap, tap. I heard that. Time to put the bowls away.” If you hear an “Ooooo” behind you, call back over your shoulder. “Ooooo, the car’s heading home.”",
-        "On an evening walk, a blue car rolls slowly past you. Your baby turns toward the back of the car and calls out twice. “Ba! Ba!” Look that way, too. “Ba, ba. There goes the blue car.” Watch it together until it disappears around the corner. “It turned.”\n\nSomeone beside you might say, “Listen, I think that was Papa!” It sounded a lot like that to you, too. Enjoy the moment and see where your baby turns next. A glance back at Papa could be his cue to say, “Hi, I’m right here.” If those eyes are still on the corner, Papa can look down the street, too. “You’re still looking over there.”\n\nThe same sounds can get quite different answers as you walk along. While you’re watching traffic, you hear “Ba ba” and say, “Let’s wait for the next one.” Under a tree, your baby tips their head back and starts up again. “Ba ba ba.” Look up. “There’s a leaf moving up there.” The breeze dies down. Wait together for it to pick up again. “Look, there it goes!” You can spend the walk enjoying what catches your eye together and leave the mystery of that first sound for another day.\n\nOn a tired day, you might be out of things to say. Just look where your baby is looking. When your baby turns back, nod. “Mm, I saw it, too.” By the time the next car appears, you might be the first to speak. “Oh, here comes another one.”",
-        "At bedtime you open a picture book you’ve read together a hundred times. On the page where a kitten hides under a chair, your baby presses a hand against the book and murmurs, “Mee mee mee.” Lean in and whisper, “Mee mee. You found the kitten.” Stay on that page and see where that little hand lands next.\n\nA finger brushes the kitten’s ear. “Pointy ears.” A palm covers the kitten’s face. Lower your voice. “Oh, where’s the kitten?” When the hand lifts, smile. “There you are!” If the kitten disappears again, you can use the very same words. You know how it ends. Your baby may still love the moment when you’re both waiting for the kitten to peek out.\n\nTonight your baby might just want to turn the page and flip it back. Give those movements a few words. “Gone. Back again.” The third time, try saying only the first part. You say “Gone.” Your baby turns the page back and grins at you. You finish with “Back again.” Between your voice and that little hand, you’ve made a sentence together.\n\nYou close the book. Snuggled against you, your baby offers one last “Mee.” You know what you’ve just been looking at together. “The kitten’s going to sleep, too.” If there’s more to say, listen for a little while. Your baby can have the last word."
-    ]
+    struct Passage {
+        let title, headingEN, zh, en: String
+        let references: [Int]
+        let scene: String?
+        init(_ title: String, _ headingEN: String, _ zh: String, _ en: String, _ references: [Int], _ scene: String?) {
+            self.title = title
+            self.headingEN = headingEN
+            self.zh = zh
+            self.en = en
+            self.references = references
+            self.scene = scene
+        }
+    }
+
+    struct Edition {
+        let sources: [Source]
+        let passages: [Passage]
+        func make(_ item: ForYouItem, _ language: ForYouLanguage) -> ForYouArticle {
+            let long = item.p01Reading == .conversation
+            let short = item.p01Reading != nil && !long
+            var article = ForYouArticle(item: item, links: sources)
+            article.orderedReading = true
+            for (i, p) in passages.enumerated() {
+                let role = short ? "step" : (long && i == 0 ? "intro" : (long && i == passages.count - 1 ? "summary" : "section"))
+                let block = item.reference.itemID + "-" + String(i)
+                let links = p.references.compactMap { sources.indices.contains($0) ? sources[$0] : nil }
+                guard !links.isEmpty, links.count == p.references.count else { continue }
+                let heading = p.title.isEmpty ? nil : language.localized(p.title, p.headingEN)
+                var section = Section(title: heading, body: language.localized(p.zh, p.en),
+                                      links: links, blockID: block, sectionID: block, role: role)
+                if let scene = p.scene, let photo = illustration(scene, language) {
+                    section.figures = [photo]
+                }
+                article.sections.append(section)
+            }
+            return article
+        }
+    }
+
+    // Two legacy texts predate scene-v1. Never assign these photographs on a
+    // keyword hit or on a revised, withdrawn, unsigned or unreferenced passage.
+    static func illustrateKnownEdition(_ article: inout ForYouArticle, _ language: ForYouLanguage) {
+        let rows = article.sections
+        guard !rows.isEmpty, rows.allSatisfy({ $0.images.isEmpty && $0.figures.isEmpty }) else { return }
+        let steps = rows.indices.filter { rows[$0].role == "step" }
+        let texts = ["通路尽量保持畅通，减少宝宝走路时碰撞", "尖角家具加护角，边缘贴防护条",
+                     "插座加保护盖，柜门抽屉装安全锁", "窗户加固并上锁，窗前别放可攀爬物",
+                     "楼梯口、阳台等高处要加防护，防跌落"]
+        if article.item.reference.kind == .dailyPost,
+           steps.map({ P01Topic.key(rows[$0].body) }) == texts.map(P01Topic.key),
+           steps.allSatisfy({ !rows[$0].links.isEmpty }) {
+            let images = [["Path"], ["Corner"], ["Outlet", "Cabinet"], ["Window"], ["Gate"]]
+            for (index, names) in zip(steps, images) {
+                article.sections[index].figures = names.compactMap { illustration("Explain" + $0, language) }
+            }
+            if article.item.image == nil { article.item.exactIllustration = "ExplainPath" }
+            return
+        }
+        let text = "语言发展不只包括会说多少词，也包括是否会看向交流对象、使用手势、理解简单指令和轮流互动。你可以记录孩子自然表达的方式，并在日常活动中跟随他的注意点，用短句描述正在发生的事，留出回应时间。\n\n里程碑是帮助家长及时行动的观察工具，不是给孩子贴标签。如果孩子出现已掌握能力倒退、对声音反应很少，或你持续担心，请和儿科医生讨论听力与发展筛查。"
+        let paragraphs = text.components(separatedBy: "\n\n")
+        guard article.item.reference.kind == .personalized, article.item.reference.itemID == "learn_language_milestones",
+              rows.map(\.body).joined(separator: "\n\n").hasPrefix(text) else { return }
+        let combined = rows.first?.body == text
+        guard combined || rows.prefix(2).map(\.body) == paragraphs else { return }
+        let art = ["ExplainPoint", "ExplainEcho"].compactMap { illustration($0, language) }
+        guard art.count == 2 else { return }
+        // Both actions illustrate communication. Neither is a medical test.
+        article.sections[0].figures = art
+        let references = learn_language_milestones.sources
+        for i in (combined ? 0..<1 : 0..<2) where article.sections[i].links.isEmpty {
+            article.sections[i].links = references
+        }
+        for source in references where !article.links.contains(where: { $0.url == source.url }) {
+            article.links.append(source)
+        }
+        if article.item.image == nil { article.item.exactIllustration = "ExplainTalk" }
+    }
+
+    static func illustration(_ name: String, _ language: ForYouLanguage) -> Figure? {
+        let line: String
+        switch name {
+        case "ExplainRabbit": line = language.localized("两个人的目光都落在孩子指的小兔上。", "Both look at the rabbit the child points to.")
+        case "ExplainEcho": line = language.localized("面对面，学宝宝刚才发出的声音。", "Face each other and echo the sound.")
+        case "ExplainReach": line = language.localized("宝宝伸手去够红球，正好可以说出球的名字。", "Name the red ball as your baby reaches for it.")
+        case "ExplainWait": line = language.localized("递出积木，停一停，等宝宝伸手来接。", "Offer the block and wait for your baby to reach.")
+        case "ExplainRead": line = language.localized("让孩子翻到想一起看的那一页。", "Let your child turn to a favorite page.")
+        case "ExplainMoon": line = language.localized("顺着孩子的手指，一起看看画里的月亮。", "Follow your child’s finger to the moon in the picture.")
+        case "ExplainBlow": line = language.localized("从正面吹，留意叶片开始转动的时刻。", "Watch the blades as you blow from the front.")
+        case "ExplainSide": line = language.localized("侧转风车，观察叶片的转动方向。", "Turn it sideways and observe the direction of spin.")
+        case "ExplainPark": line = language.localized("举起风车，让叶片迎着风。", "Hold the wheel facing the breeze.")
+        case "ExplainSpoon": line = language.localized("用小勺取少量打细的食物。", "A small spoonful of smooth purée.")
+        case "ExplainTimer": line = language.localized("计时结束，一起把屏幕收起来。", "Put the screen away when time is up.")
+        case "ExplainChoice": line = language.localized("把两本书放在孩子够得到的地方，由孩子来选。", "Offer a choice of two books within reach.")
+        case "ExplainOptions": line = language.localized("把两件可以玩的玩具放在孩子面前，让他挑。", "Offer two toys your child can choose between.")
+        case "ExplainArms": line = language.localized("举起双臂也是在用动作表达。", "Raised arms are one way a baby communicates.")
+        case "ExplainPlate": line = language.localized("熟悉的食物旁边，放一小份新食物。", "Serve a small taste alongside a familiar food.")
+        case "ExplainRoll": line = language.localized("来回传球，观察宝宝怎样伸手接。", "Pass the ball back and forth and notice the reach.")
+        case "ExplainTalk": line = language.localized("两人面对面，留意宝宝的目光和发声。", "Watch your baby’s gaze and listen to their sounds.")
+        case "ExplainPoint": line = language.localized("顺着宝宝的目光，指一指窗外的小狗。", "Follow your baby’s gaze and point to the dog.")
+        case "ExplainWindow": line = language.localized("窗前留空，移开可攀爬的家具。", "Keep climbable furniture away from the window.")
+        case "ExplainPath": line = language.localized("玩具收到一旁，地面留出连续的通道。", "Move toys to one side to keep a clear path.")
+        case "ExplainCorner": line = language.localized("防撞角包住桌角的尖端和两侧。", "The bumper wraps around both edges of the corner.")
+        case "ExplainCabinet": line = language.localized("柜门合拢后，锁扣连接两个把手。", "The child latch spans both handles of the closed cabinet.")
+        case "ExplainGate": line = language.localized("楼梯口的安全门处于关闭状态。", "The gate at the foot of the stairs is closed.")
+        case "ExplainOutlet": line = language.localized("插座的防护盖处于合拢状态。", "The protective outlet cover is closed.")
+
+        default: return nil
+        }
+        guard let url = URL(string: "nuri-illustration://" + name) else { return nil }
+        let label = language.copy("AI illustration", "AI 示意图", "AI 示意圖")
+        var fig = Figure(id: name, url: url, alt: line, caption: line + " · " + label, crop: nil, cover: false)
+        fig.bundledPhoto = name
+        return fig
+    }
+    static let learn_picky_eating = Edition(sources: [
+        Source(title: "Picky Eating in Toddlers: 10 Tips for Parents", url: URL(string: "https://www.healthychildren.org/English/ages-stages/toddler/nutrition/Pages/picky-eaters.aspx")!, publisher: "American Academy of Pediatrics"),
+    ], passages: [
+        Passage("", "", "一家人一起吃饭时，可以在桌上放一种孩子已经喜欢的食物，再配一点新食物。也可以从孩子愿意吃的那一样出发，挑颜色、口味或口感相近的食物，给他一次尝试的机会。", "At a family meal, include a food your toddler already enjoys and offer a small portion of something new alongside it. One way to choose the new food is to look for a color, flavor or texture similar to something your child likes.", [0], "ExplainPlate"),
+        Passage("", "", "孩子这次没吃，可以改天再端上桌。大人负责准备和提供食物，吃不吃由孩子决定。让餐桌上少一点催促，也尽量别拿点心换孩子多吃一口。", "If your child passes on it, offer it another day. You choose what to serve and your toddler decides whether to eat. Avoid pressuring your child to eat or promising a treat in exchange for another bite.", [0], nil),
+    ])
+
+    static let learn_sleep_routine = Edition(sources: [
+        Source(title: "Brush, Book, Bed: How to Structure Your Child’s Nighttime Routine", url: URL(string: "https://www.healthychildren.org/English/healthy-living/oral-health/Pages/Brush-Book-Bed.aspx")!, publisher: "American Academy of Pediatrics"),
+        Source(title: "Reading Tips for Parents of Toddlers", url: URL(string: "https://www.readingrockets.org/topics/activities/articles/reading-tips-parents-toddlers")!, publisher: "Reading Rockets"),
+    ], passages: [
+        Passage("", "", "美国儿科学会给出了一套简单的睡前安排。先帮孩子刷牙，再一起读一两本喜欢的书，最后在每天差不多的时间上床。每天照着相近的顺序做，孩子就更容易知道下一步要做什么。", "The American Academy of Pediatrics suggests a simple bedtime routine. Help your child brush their teeth, share a favorite book or two, then go to bed at a consistent time each night. A familiar order lets your child know what to expect next.", [0], "ExplainChoice"),
+        Passage("", "", "如果孩子只能专心听一小会儿，就选文字简短的绘本。读到熟悉的地方，可以停一停，让孩子接下去。孩子没兴致时，剩下的故事也可以换个时间再读。", "For a toddler who listens only briefly, choose a book with short, simple text. Pause at a familiar phrase so your child can join in. If they lose interest, save the rest for another time.", [1], nil),
+    ])
+
+    static let learn_big_feelings = Edition(sources: [
+        Source(title: "Screen Time & Temper Tantrums: Helpful Tips for Parents", url: URL(string: "https://www.healthychildren.org/English/family-life/Media/Pages/screen-time-and-temper-tantrums-helpful-tips-for-parents.aspx")!, publisher: "American Academy of Pediatrics"),
+    ], passages: [
+        Passage("", "", "开始看动画片前，先和孩子说好能看多久。可以用设备自带的限时提醒。如果提前提醒对孩子有帮助，也可以让他自己设置计时器。", "Before a cartoon starts, agree on how long your child can watch. Try the device’s built-in time reminders. If a warning helps your child, let them set the timer themselves.", [0], "ExplainTimer"),
+        Passage("", "", "到点关掉屏幕，孩子哭了，大人先停一停，深呼吸几次。简短地表示理解，再提醒孩子已经到收起设备的时间。先把长篇的道理放一放，给孩子一个熟悉、安全的角落慢慢平静下来。", "If your child cries when the screen goes off, pause and take a few deep breaths. Briefly acknowledge how hard it is to stop and remind them it’s time to put the device away. Save the longer discussion for later and offer a familiar, safe place to settle.", [0], nil),
+    ])
+
+    static let learn_serve_and_return = Edition(sources: [
+        Source(title: "5 Steps for Brain-Building Serve and Return", url: URL(string: "https://developingchild.harvard.edu/wp-content/uploads/2024/10/HCDC_ServeReturn_for_Parents_Caregivers_2019.pdf")!, publisher: "Center on the Developing Child at Harvard University"),
+        Source(title: "Milestones by 15 Months", url: URL(string: "https://www.cdc.gov/act-early/milestones/15-months.html")!, publisher: "Centers for Disease Control and Prevention"),
+    ], passages: [
+        Passage("", "", "孩子伸手指向一样东西时，先顺着手指看过去。可以点点头，或者把他指的玩具拿近些，一起看看。这样，孩子就能看出你也注意到了他感兴趣的东西。", "When your child points, look in that direction. Nod or bring the toy closer so you can look at it together. This lets your child know you noticed what caught their attention.", [0], "ExplainRabbit"),
+        Passage("", "", "美国疾控中心给十五个月孩子家庭的建议是，先说出孩子所指物品的名字，等几秒，听听孩子会不会出声。如果他出了声，回应他，再把物品的名字说一遍。", "The CDC suggests that families with a 15-month-old name the object their child points to and wait a few seconds for a sound. If the child makes one, acknowledge it and say the object’s name again.", [1], nil),
+    ])
+
+    static let learn_tantrum_boundaries = Edition(sources: [
+        Source(title: "Top Tips for Surviving Tantrums", url: URL(string: "https://www.healthychildren.org/English/family-life/family-dynamics/communication-discipline/Pages/Temper-Tantrums.aspx")!, publisher: "American Academy of Pediatrics"),
+    ], passages: [
+        Passage("", "", "孩子发脾气时，先看眼前有没有危险。如果孩子正在打人或咬人，立即制止，必要时带孩子离开当时的环境，让他知道这些行为不能继续。", "During a tantrum, check for immediate danger. If your child hits or bites, intervene right away. Move your child out of the situation if needed and make it clear that the behavior has to stop.", [0], nil),
+        Passage("", "", "在一些小事上，给孩子几个你都能接受的选项，让他自己选。也可以换个房间，或者拿一件更安全的玩具转移注意力。想守住的规则，尽量每天都用一致的方式执行。", "For smaller decisions, offer a few choices that work for you and let your child choose. Try changing rooms or offering a safer toy to redirect attention. Aim to handle the limits you set consistently from day to day.", [0], "ExplainOptions"),
+    ])
+
+    static let learn_language_milestones = Edition(sources: [
+        Source(title: "Your Baby's Hearing and Communicative Development Checklist", url: URL(string: "https://www.nidcd.nih.gov/health/your-babys-hearing-and-communicative-development-checklist")!, publisher: "National Institute on Deafness and Other Communication Disorders"),
+        Source(title: "Milestones by 9 Months", url: URL(string: "https://www.cdc.gov/act-early/milestones/9-months.html")!, publisher: "Centers for Disease Control and Prevention"),
+    ], passages: [
+        Passage("", "", "观察七个月到一岁的宝宝，可以留意他听到声音时会不会转头去看，和人交流时有没有挥手、举起胳膊，咿呀发声时会不会把不同的音连起来。这些都是日常交流中看得到、听得到的细节。", "Between seven months and a year, notice whether your baby turns toward sounds, waves or lifts their arms to communicate, and strings sounds together while babbling. These are details you can see and hear in everyday interactions.", [0], "ExplainArms"),
+        Passage("", "", "美国疾控中心给九个月宝宝家庭举了两个例子。听见宝宝咿呀发声，可以学一声，再接一个带有这个音的简单词。翻书时，可以指着宝宝正在看的图，说出图里画的东西。", "The CDC offers two ideas for families with a nine-month-old. Repeat a sound your baby makes and add a simple word that uses that sound. When sharing a book, point to the picture your baby is looking at and name what’s in it.", [1], "ExplainEcho"),
+    ])
+
+    static let learn_home_safety = Edition(sources: [
+        Source(title: "Safety for Your Child: 1 to 2 Years", url: URL(string: "https://www.healthychildren.org/English/ages-stages/toddler/Pages/Safety-for-Your-Child-1-to-2-Years.aspx")!, publisher: "American Academy of Pediatrics"),
+        Source(title: "Childproofing Your Home - Several Safety Devices to Help Protect Your Children from Home Hazards", url: URL(string: "https://www.cpsc.gov/safety-education/safety-guides/kids-and-babies/Childproofing-Your-Home")!, publisher: "U.S. Consumer Product Safety Commission"),
+    ], passages: [
+        Passage("", "", "孩子开始攀爬后，看看窗边、餐桌和厨房台面旁有没有可以踩上去的椅子。把这些椅子移开，留意孩子活动和睡觉的房间里有没有尖角家具。药品和家用化学品要放在孩子看不见也够不到的地方。", "Once your child starts climbing, look for chairs next to windows, tables and kitchen counters. Move them away and check for sharp-edged furniture in rooms where your child plays or sleeps. Keep medicines and household chemicals out of sight and reach.", [0], "ExplainWindow"),
+        Passage("", "", "窗户装了纱窗，仍要考虑防坠。美国消费品安全委员会提醒，纱窗挡不住孩子坠落。使用窗户防护装置时，要定期检查固定情况，并确保每个房间至少留有一扇在火灾时能方便逃生的窗。", "Window screens cannot prevent a child from falling. The U.S. Consumer Product Safety Commission recommends checking window guards regularly to make sure they’re secure and keeping at least one window in each room easy to use for escape in a fire.", [1], nil),
+    ])
+
+    static let learn_development_milestones = Edition(sources: [
+        Source(title: "Milestones by 9 Months", url: URL(string: "https://www.cdc.gov/act-early/milestones/9-months.html")!, publisher: "Centers for Disease Control and Prevention"),
+    ], passages: [
+        Passage("", "", "以九个月左右的宝宝为例，玩躲猫猫时可以看看他有没有笑，玩具掉到看不见的地方时，留意他会不会寻找。拿着玩具时，还可以观察他怎么把玩具从一只手换到另一只手。", "For a baby around nine months old, notice whether they smile during peekaboo or look for a toy that drops out of sight. When they’re holding a toy, watch how they move it from one hand to the other.", [0], nil),
+        Passage("", "", "把观察放进平常的游戏里。可以和宝宝来回传玩具，也可以一起把积木从盒子里倒出来，再放回去。里程碑清单列出了多数宝宝到这个月龄能做的事，正式的发展筛查还需要专门的工具。", "Observe as you play together. Pass a toy back and forth, or tip blocks out of a container and help your baby put them back in. Milestone lists describe what most babies can do by this age. Formal developmental screening requires dedicated tools.", [0], "ExplainRoll"),
+    ])
+
+    static let conversation = Edition(sources: [
+        Source(title: "5 Steps for Brain-Building Serve and Return", url: URL(string: "https://developingchild.harvard.edu/wp-content/uploads/2024/10/HCDC_ServeReturn_for_Parents_Caregivers_2019.pdf")!, publisher: "Center on the Developing Child at Harvard University"),
+        Source(title: "Milestones by 9 Months", url: URL(string: "https://www.cdc.gov/act-early/milestones/9-months.html")!, publisher: "Centers for Disease Control and Prevention"),
+        Source(title: "Your Baby's Hearing and Communicative Development Checklist", url: URL(string: "https://www.nidcd.nih.gov/health/your-babys-hearing-and-communicative-development-checklist")!, publisher: "National Institute on Deafness and Other Communication Disorders"),
+    ], passages: [
+        Passage("", "", "宝宝咿咿呀呀说了一串，你没听出一个词，怎么接？先看看宝宝在看哪里。一个眼神、一声轻喊、举起的两只小手，都可能是这次交流的开头。你可以顺着宝宝的目光看过去，学一学听到的声音，再停下来，把下一回合留给宝宝。", "Your baby has just babbled a whole string of sounds. How do you answer when you can’t make out a word? Start by noticing where your baby is looking. A glance, a little call or two raised arms can open an exchange. Follow that gaze, try the sound you heard and pause for your baby’s turn.", [0, 1, 2], nil),
+        Passage("顺着宝宝指的方向看", "Follow where your baby points", "和宝宝在一起时，留意一下他把目光停在了哪里。宝宝可能伸手去够一样东西，也可能只是转过脸，动动手脚，发出一点声音。沿着宝宝看的方向找一找，看看是什么吸引了他。给宝宝穿衣服、在商店排队，都是可以一起观察的时刻。\n\n哈佛大学儿童发展中心把这样的信号比作发球。接球有很多种方式。宝宝指向一件玩具时，你可以把它拿近一些，一起看。宝宝看看玩具，又转过来看你，你也可以点点头、笑一笑，回应刚才的目光。", "When you’re with your baby, notice where their gaze settles. They might reach for something, turn their head, move their limbs or make a sound. Look in the same direction to see what caught their attention. You can share these moments while getting dressed or waiting in line at the store.\n\nHarvard’s Center on the Developing Child compares these signals to a serve in a game. There are many ways to return it. If your baby points to a toy, bring it closer for a shared look. If their gaze moves from the toy to you, a nod or a smile can answer that look.", [0], "ExplainRabbit"),
+        Passage("先学一声，再接一个词", "Echo a sound and add a word", "宝宝的声音有时短短一声，有时几个音节连在一起。美国国立卫生研究院下属的 NIDCD 在沟通发展清单中提到，七个月到一岁期间，宝宝可能用长短不同的声音吸引大人的注意，也会试着模仿听见的声音。\n\n大人也可以先模仿宝宝。美国疾控中心在给九个月宝宝家庭的活动建议里，建议先把宝宝刚发的音重复一遍，再选一个带有这个音的简单词说给他听。说完，给宝宝一点时间，听听这回他会怎么回应。", "Sometimes a baby makes one short sound. Other times several syllables come together. The US National Institute on Deafness and Other Communication Disorders, part of the National Institutes of Health, notes that between seven months and a year, babies may use babble of different lengths to get attention and try imitating sounds they hear.\n\nYou can be the one to imitate first. In its activities for families with nine-month-olds, the US Centers for Disease Control and Prevention suggests repeating a sound your baby makes, then saying a simple word that uses that sound. Pause and listen for what comes next.", [2, 1, 0], "ExplainEcho"),
+        Passage("说出你们正一起看的东西", "Name what you’re looking at together", "如果宝宝正盯着一只球，接下来可以说什么？先说出球的名字，再看看它的颜色和形状。美国疾控中心举的例子是一只红色的圆球。你们此刻都看着它，眼前就有了和这些词相对应的东西。\n\n翻绘本时也可以这样做。看看宝宝对哪幅图感兴趣，指着图，说出画的是什么。除了眼前的物品，你还可以说说宝宝正在做的动作，或者用表情和语气，把你观察到的感受表达出来。", "If your baby is looking at a ball, what could you say next? Start with its name, then notice its color and shape. The CDC uses the example of a round red ball. With both of you looking at it, the words have something concrete to refer to.\n\nTry this with a picture book, too. Notice which picture catches your baby’s interest, point to it and name what you see. You can also put an action into words or use your face and voice to reflect how you think your baby is feeling.", [1, 0], "ExplainReach"),
+        Passage("等一等，也让宝宝决定何时结束", "Wait and notice when your baby is done", "想体会轮流的节奏，可以和宝宝来回传一件玩具。你把玩具递过去，接下来就轮到宝宝了。说话也可以留出这样的间隙。你接完一句，停一停，看看宝宝的脸和手，听听有没有新的声音。有时一来一回就结束了，有时还能接上好几轮。\n\n宝宝松开手里的玩具、拿起另一件，或者扭头去看别处，也可能在告诉你，这一轮已经结束。跟着宝宝停下来，再看看他把注意力转到了哪里。", "To feel the rhythm of taking turns, pass a toy back and forth. Once you hand it over, it’s your baby’s turn. Leave the same space in a conversation. After you respond, pause, watch your baby’s face and hands, and listen for another sound. The exchange might last just one turn each or go on for several rounds.\n\nLetting go of a toy, picking up another one or looking away can mean this turn is over. Pause along with your baby and see what catches their attention next.", [0, 1], "ExplainWait"),
+        Passage("小结", "In brief", "下一次听见宝宝咿呀出声，试着从他正在关注的事开始。可以学他的声音，也可以指着眼前的东西说出名字。回应之后留一点安静的时间。宝宝接下来的声音、手势，或是转开的目光，都能帮你决定是接着聊，还是换个话题。", "Next time you hear your baby babble, start with what has their attention. Echo the sound or point to what’s in front of you and name it. Leave a quiet moment after you respond. A sound, a pointing finger or a glance away can guide you toward another turn or a change of subject.", [1, 2, 0], nil),
+    ])
+
+    static let story = Edition(sources: [
+        Source(title: "Reading with Your Child", url: URL(string: "https://www.readingrockets.org/topics/early-literacy-development/articles/reading-your-child")!, publisher: "Reading Rockets"),
+        Source(title: "Reading Tips for Parents of Toddlers", url: URL(string: "https://www.readingrockets.org/topics/activities/articles/reading-tips-parents-toddlers")!, publisher: "Reading Rockets"),
+    ], passages: [
+        Passage("先让孩子选", "Let your child choose", "睡前又拿来昨天那本书，可以再读。孩子常会选熟悉的故事。把它和其他几本书都放在伸手够得着的地方，让孩子自己挑今晚想听哪一本。", "It is fine to return to a favorite story. Keep it within reach alongside a few other books and let your child choose which one to share tonight.", [0, 1], "ExplainChoice"),
+        Passage("把熟悉的一句留给孩子", "Leave a line open", "再读时，等到孩子喜欢的那一句，停在最后几个字前面。孩子可以接着念，或者和你一起说出书里反复出现的那段话。", "On another reading, pause just before the end of a familiar phrase. Your toddler might finish it or join in when a refrain comes around.", [1], "ExplainRead"),
+        Passage("跟着孩子翻页", "Follow their interest", "如果孩子想停在某一页，就一起看看那幅图。也有些时候，孩子只想听故事，不想回答问题。听到一半坐不住了，剩下的留到下次再读也可以。", "Stay with a picture your child wants to explore. Sometimes children just want to listen without answering questions. If attention wanders, save the rest for another time.", [0, 1], "ExplainMoon"),
+    ])
+
+    static let pinwheel = Edition(sources: [
+        Source(title: "Pinwheel Power in the Wind", url: URL(string: "https://earlysciencematters.org/lessons/pinwheel-power-in-the-wind/")!, publisher: "Early Science Matters"),
+    ], passages: [
+        Passage("试试正面和背面", "Start at the front", "准备一只现成的小风车。先对着它吹一口气，看看叶片能不能转。再从正面和背面分别吹一次，每次都看清楚叶片是静止的，还是开始转动了。", "Take a ready-made pinwheel and blow on it to check that it spins. Try blowing from the front and then the back. Look for movement each time.", [0], "ExplainBlow"),
+        Passage("试试侧面和叶片边缘", "Change the angle", "把风车转到侧面，试着从左边和右边吹。再把气吹向叶片的上方和下方。每换一个位置，看看它有没有转。如果转了，这次往哪边转？", "Try the left and right sides, then blow above and below the blades. Each time, watch for movement and see which way the wheel turns.", [0], "ExplainSide"),
+        Passage("让自然风来吹", "Test it outdoors", "有风的时候，带着小风车到户外。站在同一个地方，让风车先迎着风，再侧对着风，最后背对着风。和孩子一起比一比，哪次叶片转起来了？", "On a breezy day, try the pinwheel outdoors. Face it into the breeze, turn it sideways and then away. Compare when the blades spin.", [0], "ExplainPark"),
+    ])
+
+    static let firstBite = Edition(sources: [
+        Source(title: "When, What, and How to Introduce Solid Foods", url: URL(string: "https://www.cdc.gov/infant-toddler-nutrition/foods-and-drinks/when-what-and-how-to-introduce-solid-foods.html")!, publisher: "Centers for Disease Control and Prevention"),
+    ], passages: [
+        Passage("先看看准备信号", "Look for readiness", "美国疾控中心建议在宝宝大约六个月时，留意能否控制头颈、在支撑下坐稳，以及食物送到嘴边时会不会张嘴。还可以看看宝宝能否把食物从舌尖移到舌头后方并吞咽下去。", "Around six months, look for signs such as steady head and neck control, sitting with support and opening the mouth when food is offered.", [0], nil),
+        Passage("从一种食物开始", "Start with one ingredient", "刚开始可以一次只试一种单一成分的食物，方便留意宝宝吃完后的反应。食物的软硬和大小要适合宝宝当前的进食能力。", "Introduce a single ingredient at a time so you can notice reactions. Match texture and size to the feeding skills your baby has now.", [0], nil),
+        Passage("看清质地", "Check the texture", "把较硬的蔬菜煮软，再压碎或打成细腻的泥。先少量尝试。宝宝进食时要有大人在旁照看。", "Soften firm vegetables by cooking them and mash or purée them. Offer small amounts and stay with your baby throughout the meal.", [0], "ExplainSpoon"),
+    ])
+
+    static let reread = Edition(sources: [
+        Source(title: "Reading Tips for Parents of Toddlers", url: URL(string: "https://www.readingrockets.org/topics/activities/articles/reading-tips-parents-toddlers")!, publisher: "Reading Rockets"),
+        Source(title: "Brush, Book, Bed: How to Structure Your Child’s Nighttime Routine", url: URL(string: "https://www.healthychildren.org/English/healthy-living/oral-health/Pages/Brush-Book-Bed.aspx")!, publisher: "American Academy of Pediatrics"),
+    ], passages: [
+        Passage("先看看孩子的兴趣", "Watch for interest", "孩子可能连续几天都要读同一个故事。重复读喜欢的书没有关系，孩子专心的时间短，就从几页读起，留意他什么时候想继续。", "A child may ask for the same story on several nights. Rereading a favorite is fine. A few pages at a time can be enough for a short attention span.", [0], "ExplainRead"),
+        Passage("试试一起说", "Share a phrase", "挑一本有重复句子的绘本。念到熟悉的部分，把声音停一下，留出时间让孩子接上那句话。如果孩子只想看图，也可以聊聊图里的东西。", "In a book with repeating lines, pause to let your child join in. If pictures hold their attention, talk about what you see together.", [0], "ExplainMoon"),
+        Passage("把读书放进睡前顺序", "Keep a bedtime routine", "可以把刷牙、一起看书、上床这几件事按每天相似的顺序安排。共读的长短看孩子当下的兴趣，没读完的部分可以留到下次。", "Keep a familiar order at night, moving from brushing teeth to books to bed. Follow your child’s interest and come back to unfinished pages later.", [0, 1], nil),
+    ])
+
+    static let cartoons = Edition(sources: [
+        Source(title: "Screen Time & Temper Tantrums: Helpful Tips for Parents", url: URL(string: "https://www.healthychildren.org/English/family-life/Media/Pages/screen-time-and-temper-tantrums-helpful-tips-for-parents.aspx")!, publisher: "American Academy of Pediatrics"),
+    ], passages: [
+        Passage("提前约定", "Agree before starting", "在打开屏幕前先和孩子谈好这次能看多久。如果提前提醒能帮到孩子，可以用设备的计时功能，让孩子一起参与设置倒计时。", "Agree on screen time before starting. If advance notice helps, invite your child to help set a timer.", [0], "ExplainTimer"),
+        Passage("到点时少说几句", "Keep it short", "屏幕关了，孩子很难过，大人可以先停一下，慢慢呼吸。用简短的话让孩子知道你理解他的失望，再提醒他现在该收起设备了。", "When the screen goes dark and your child gets upset, pause and breathe. Acknowledge the disappointment briefly and restate that it is time to put the device away.", [0], nil),
+        Passage("留出平静的空间", "Allow time to settle", "情绪最激动的时候，先不急着讲一大段道理。让孩子到熟悉、安全的地方缓一缓。等情绪平稳后，再一起想想下次关屏时可以怎么做。", "Wait until your child has settled in a familiar, safe place before talking at length. Later, talk together about what might help when screen time ends next time.", [0], nil),
+    ])
+
+}
+
+private extension ForYouLanguage {
+    func localized(_ simplified: String, _ english: String) -> String {
+        if code == "en" { return english }
+        if code != "zh-TW" { return simplified }
+        return simplified.applyingTransform(StringTransform("Simplified-Traditional"), reverse: false) ?? simplified
+    }
+}
+
+
+// One disclosure owns every paragraph with this section ID. Untitled
+// paragraphs from older payloads keep their original order and visibility.
+private func chapters(_ article: ForYouArticle) -> [[ForYouArticle.Section]] {
+    var groups: [[ForYouArticle.Section]] = []
+    for section in article.sections where section.role != "summary" && section.role != "intro" {
+        if let key = section.sectionID, groups.last?.first?.sectionID == key {
+            groups[groups.count - 1].append(section)
+        } else { groups.append([section]) }
+    }
+    return groups
+}
+
+// Local and delivered editions share the same chapter, credit, gallery and source controls.
+private struct SourcedReadingBody<Poster: View>: View {
+    let article: ForYouArticle
+    let language: ForYouLanguage
+    let short: Bool
+    @Binding var selectedFigure: ForYouArticle.Figure?
+    let showSources: ([ForYouArticle.Source], Bool) -> Void
+    let openArticleLink: (URL) -> Void
+    let poster: (URL) -> Poster
+    @State private var collapsed = Set<Int>()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if short { tips(article) } else { longArticle(article) }
+    }
+
+    @ViewBuilder private func sourceIntro(_ article: ForYouArticle) -> some View {
+        let count = article.links.count
+        if count > 0 {
+            Button { showSources(article.links, false) } label: {
+                HStack(spacing: 8) {
+                    Text(language.copy("Compiled by Nuri · \(count) sources", "Nuri 整理 · 参考 \(count) 篇内容", "Nuri 整理 · 參考 \(count) 篇內容"))
+                    NuriIcon(name: "chevron.right", size: 16)
+                }.font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary).frame(minHeight: 32)
+            }.buttonStyle(StableButtonStyle()).accessibilityIdentifier("push.read.allSources")
+        } else {
+            guideLabel
+        }
+    }
+
+    private var guideLabel: some View {
+        Text(language.copy("Nuri guide", "Nuri 导读", "Nuri 導讀"))
+            .font(NuriTheme.font(12)).foregroundColor(NuriTheme.secondary).frame(minHeight: 32)
+    }
+
+    private func paragraph(_ text: String) -> some View {
+        Text(text).font(NuriTheme.font()).lineSpacing(NuriMetrics.readerBodySpacing).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func readingText(_ block: ForYouArticle.Section) -> some View {
+        let lines = block.body.components(separatedBy: "\n\n").filter { !$0.isEmpty }
+        return VStack(alignment: .leading, spacing: 12) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { i, text in
+                let quote = text.hasPrefix("> ") || text.hasPrefix("“")
+                let heading = text.hasPrefix("## ") || text.hasPrefix("### ") ||
+                    (text.hasPrefix("**") && text.hasSuffix("**") && text.count > 4)
+                let plain = text.hasPrefix("> ") ? String(text.dropFirst(2)) : text
+                let cited = i == lines.count - 1 && !block.links.isEmpty
+                if cited, let first = block.links.first {
+                    let count = block.links.count
+                    ReadingParagraph(text: plain, source: first, count: count,
+                                     marker: "push.read.cite." + (block.blockID ?? "legacy"),
+                                     label: language.copy("View \(count) sources", "查看本段 \(count) 篇来源", "查看本段 \(count) 篇來源"),
+                                     onOpen: { showSources(block.links, true) })
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if quote {
+                    HStack(alignment: .top, spacing: 12) {
+                        Rectangle().fill(NuriTheme.accent.opacity(0.46)).frame(width: 3)
+                        Text(plain).font(NuriTheme.font(19, bold: true, serif: true)).lineSpacing(6)
+                            .foregroundColor(NuriTheme.accent)
+                    }.fixedSize(horizontal: false, vertical: true)
+                } else if heading {
+                    let label = text.hasPrefix("**") ? String(text.dropFirst(2).dropLast(2)) : String(text.dropFirst(text.hasPrefix("### ") ? 4 : 3))
+                    Text(label).font(NuriTheme.font(18, bold: true)).fixedSize(horizontal: false, vertical: true)
+                } else { paragraph(text) }
+            }
+            if let note = block.citationCaption { Text(note).font(NuriTheme.font(13)).foregroundColor(NuriTheme.secondary) }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func readingImages(_ figures: [ForYouArticle.Figure]) -> some View {
+        ForEach(figures) { figure in
+            VStack(alignment: .leading, spacing: 6) {
+                Button { selectedFigure = figure } label: {
+                    ReadingFigureView(figure: figure, fit: false)
+                        .aspectRatio(figure.inlineAspectRatio, contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: 18))
+                        .overlay(alignment: .bottomTrailing) {
+                            Image(systemName: "arrow.up.right.and.arrow.down.left").font(.system(size: 13))
+                                .frame(width: 30, height: 30).background(.white.opacity(0.85), in: Circle())
+                                .padding(10).accessibilityHidden(true)
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(StableButtonStyle()).accessibilityLabel(figure.alt)
+                .accessibilityHint(language.copy("Enlarge image", "放大图片", "放大圖片"))
+                .accessibilityIdentifier("push.read.art." + figure.id)
+                if let caption = figure.caption {
+                    if let url = figure.creditURL {
+                        Button { openArticleLink(url) } label: {
+                            Text(caption).font(NuriTheme.font(13)).foregroundColor(NuriTheme.accent)
+                        }.buttonStyle(.plain)
+                    } else {
+                        Text(caption).font(NuriTheme.font(13)).foregroundColor(NuriTheme.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    // The feed artwork may reuse the first step or chapter illustration.
+    // In the reader each image appears only at its owning block.
+    private func tips(_ article: ForYouArticle) -> some View {
+        let points = article.sections.filter { $0.role == "step" }
+        return VStack(alignment: .leading, spacing: 16) {
+            sourceIntro(article)
+            if let intro = article.sections.first(where: { $0.role == "intro" }) {
+                readingText(intro)
+                readingImages(intro.figures)
+            }
+            VStack(spacing: 0) {
+                ForEach(Array(points.enumerated()), id: \.offset) { index, point in
+                    HStack(alignment: .top, spacing: 12) {
+                        Text(String(format: "%02d", index + 1)).font(NuriTheme.font(14, bold: true))
+                            .foregroundColor(NuriTheme.accent).frame(width: 28, height: 28)
+                            .background(NuriTheme.accent.opacity(0.13), in: Circle())
+                        VStack(alignment: .leading, spacing: 8) {
+                            if let title = point.title {
+                                Text(title).font(NuriTheme.font(18, bold: true)).fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityAddTraits(.isHeader)
+                            }
+                            readingText(point)
+                            readingImages(point.figures)
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, index == points.count - 1 ? 0 : 21)
+                    }.background(alignment: .topLeading) {
+                        if index < points.count - 1 {
+                            Rectangle().fill(NuriTheme.accent.opacity(0.2)).frame(width: 1)
+                                .padding(.top, 36).padding(.bottom, 8).padding(.leading, 14)
+                        }
+                    }
+                }
+            }
+            if let note = article.sections.last, note.role == "caution" { readingText(note); readingImages(note.figures) }
+        }.modifier(CardSurface())
+    }
+
+    @ViewBuilder private func longArticle(_ article: ForYouArticle) -> some View {
+        let groups = chapters(article)
+        VStack(alignment: .leading, spacing: 16) {
+            sourceIntro(article)
+            if let intro = article.sections.first(where: { $0.role == "intro" }) {
+                readingImages(intro.figures)
+                readingText(intro)
+            } else if let image = article.item.image, !article.sections.contains(where: { $0.images.contains(image) }) {
+                poster(image)
+            }
+            VStack(spacing: 0) {
+                ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
+                    if let first = group.first, let title = first.title {
+                        Divider().overlay(NuriTheme.accent.opacity(0.2))
+                        chapter(group, title: title, index: index)
+                    } else {
+                        chapterContent(group)
+                    }
+                }
+            }
+        }.modifier(CardSurface())
+        if let summary = article.sections.last, summary.role == "summary" {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(summary.title ?? language.copy("Summary", "文章小结", "文章小結"))
+                    .font(NuriTheme.font(24, bold: true, serif: true)).foregroundColor(NuriTheme.title)
+                    .accessibilityAddTraits(.isHeader)
+                readingText(summary)
+                readingImages(summary.figures)
+            }.modifier(CardSurface())
+        }
+    }
+
+    private func chapter(_ group: [ForYouArticle.Section], title: String, index: Int) -> some View {
+        let expanded = !collapsed.contains(index)
+        let key = group.first?.sectionID.map { "push.read.chapter." + $0 } ?? "chapter-\(index)"
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+                    if expanded { collapsed.insert(index) } else { collapsed.remove(index) }
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Text(title).font(NuriTheme.font(18, bold: true)).multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    NuriIcon(name: expanded ? "minus" : "plus", size: 16)
+                        .frame(width: 28, height: 28)
+                        .background((expanded ? NuriTheme.accent : NuriTheme.ink).opacity(expanded ? 0.15 : 0.07), in: Circle())
+                }.padding(.vertical, 8).frame(minHeight: 66)
+                    .foregroundColor(NuriTheme.ink).contentShape(Rectangle()).transaction { $0.animation = nil }
+            }.buttonStyle(StableButtonStyle()).accessibilityIdentifier(key)
+                .accessibilityValue(expanded ? language.copy("Expanded", "已展开", "已展開") : language.copy("Collapsed", "已收拢", "已收攏"))
+            if expanded { chapterContent(group).transition(.identity) }
+        }
+    }
+
+    private func chapterContent(_ group: [ForYouArticle.Section]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(Array(group.enumerated()), id: \.offset) { _, section in
+                readingText(section)
+                readingImages(section.figures)
+            }
+        }.padding(.bottom, 20)
+    }
+
 }
 
 private struct P01ReadingView: View {
+    private struct SourceSelection: Identifiable {
+        let id = UUID()
+        let links: [ForYouArticle.Source]
+        var paragraph = false
+    }
+    @State private var selectedFigure: ForYouArticle.Figure?
+    @State private var activeSources: SourceSelection?
+    @Environment(\.openURL) private var openURL
     let reading: P01Reading
     let language: ForYouLanguage
     let autoplay: Bool
@@ -10122,6 +10322,7 @@ private struct P01ReadingView: View {
     }
 
     var body: some View {
+        let article = reading.edition.make(reading.preview(language), language)
         VStack(spacing: 0) {
             PushNavigationRow(title: language.pageTitle, label: language.copy("Back", "返回", "返回"),
                               identifier: "push-local-back") {
@@ -10148,30 +10349,29 @@ private struct P01ReadingView: View {
                     if voice.unavailable {
                         Text(language.copy("No voice installed for this language.", "设备上没有此语言的语音。", "裝置上沒有此語言的語音。"))
                     }
-                    Text(language.copy("Nuri collection", "Nuri 常备内容", "Nuri 常備內容"))
+                    Text(language.copy("From the sources", "资料摘编", "資料摘編"))
                         .font(NuriTheme.font(13)).foregroundStyle(NuriTheme.secondary)
                     Text(reading.title(language)).font(NuriTheme.font(30, bold: true, serif: true))
                         .foregroundStyle(NuriTheme.title).accessibilityAddTraits(.isHeader)
-                    Color.clear.aspectRatio(7.0/4.0, contentMode: .fit)
-                        .overlay { Image(reading.cover).resizable().scaledToFill() }
-                        .clipShape(RoundedRectangle(cornerRadius: 20)).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 20) {
-                        ForEach(Array(reading.paragraphs(language).enumerated()), id: \.offset) { index, paragraph in
-                            if index != 0 && reading == .conversation { Divider() }
-                            Text(paragraph).lineSpacing(6).fixedSize(horizontal: false, vertical: true)
-                        }
-                        if reading == .firstBite,
-                           let url = URL(string: "https://www.cdc.gov/infant-toddler-nutrition/foods-and-drinks/when-what-and-how-to-introduce-solid-foods.html") {
-                            Link(language.copy("CDC · Introducing solid foods", "CDC · 如何添加辅食", "CDC · 如何添加副食品"), destination: url)
-                                .font(NuriTheme.font(14)).foregroundStyle(NuriTheme.accent)
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(18)
-                        .background { ForYouSurface(radius: 24) }
+                    SourcedReadingBody(article: article, language: language, short: reading != .conversation,
+                                        selectedFigure: $selectedFigure,
+                                        showSources: { activeSources = SourceSelection(links: $0, paragraph: $1) },
+                                        openArticleLink: { openURL($0) }, poster: { _ in EmptyView() })
+                        .padding(.horizontal, -8)
                 }.padding(20)
             }
         }
         .font(NuriTheme.font(16)).foregroundColor(NuriTheme.ink)
         .background { ForYouBackdrop(asset: "PushUnifiedBackdrop") }
+        .sheet(item: $selectedFigure) { figure in
+            ReadingGallery(article, selected: figure, language: language) { selectedFigure = nil }
+        }
+        .sheet(item: $activeSources) { selection in
+            ReaderSourcesSheet(links: selection.links, reference: article.item.reference,
+                               service: ForYouService(token: "", language: language, aiAllowed: false),
+                               reading: true, paragraph: selection.paragraph) { activeSources = nil }
+                .modifier(PushSheetSize(height: 399))
+        }
         .onAppear { beginIfNeeded() }
         .onDisappear { voice.stop() }
         .onChange(of: phase) { state in
@@ -10230,7 +10430,7 @@ private enum PushLocalPick: String, Sendable, CaseIterable, Codable {
         switch self {
         case .audio: return l.copy("Rain sounds", "听见雨声", "聽見雨聲")
         case .echo: return l.copy("Rhythm", "节奏游戏", "節奏遊戲")
-        case .bearStory: return l.copy("Bedtime story", "睡前故事", "睡前故事")
+        case .bearStory: return l.copy("Picture hunt", "绘本寻宝", "繪本尋寶")
         case .picnic: return l.copy("Guess the sound", "听声猜猜", "聽聲猜猜")
         case .hello: return l.copy("First words", "开口表达", "開口表達")
         case .soup: return l.copy("Pretend play", "想象厨房", "想像廚房")
@@ -10261,140 +10461,195 @@ private enum PushLocalPick: String, Sendable, CaseIterable, Codable {
         case .film: return l.copy("Where did the star hide?", "小星星躲在哪朵云里？", "小星星躲在哪朵雲裡？")
         case .audio: return l.copy("Make a tiny rainstorm", "听一听，小雨变大雨", "聽一聽，小雨變大雨")
         case .echo: return l.copy("Can you echo my claps?", "谁来接住我的拍手声？", "誰來接住我的拍手聲？")
-        case .bearStory: return l.copy("A pillow for Bear", "小熊的枕头去哪儿了？", "小熊的枕頭去哪裡了？")
-        case .picnic: return l.copy("Who came to our picnic?", "野餐垫旁来了谁？", "野餐墊旁來了誰？")
-        case .hello: return l.copy("Three ways to say hello", "三种不一样的你好", "三種不一樣的你好")
-        case .soup: return l.copy("Stir a pot of pumpkin soup", "一起煮一锅南瓜汤", "一起煮一鍋南瓜湯")
+        case .bearStory: return l.copy("Can you find Bear in the book?", "绘本里的小熊在哪里？", "繪本裡的小熊在哪裡？")
+        case .picnic: return l.copy("Whose call is that?", "听一听，哪种动物在叫？", "聽一聽，哪種動物在叫？")
+        case .hello: return l.copy("How do we greet a new friend?", "见到新朋友，怎么打招呼？", "見到新朋友，怎麼打招呼？")
+        case .soup: return l.copy("What’s in your pretend kitchen?", "小厨房里，你在搅拌什么？", "小廚房裡，你在攪拌什麼？")
         case .stack: return l.copy("How tall can our tower grow?", "积木塔能搭多高？", "積木塔能搭多高？")
         case .wind: return l.copy("What makes the pinwheel turn?", "风车什么时候转得快？", "風車什麼時候轉得快？")
         case .slide: return l.copy("Where will the ball roll?", "小球会滚到哪里？", "小球會滾到哪裡？")
-        case .sprout: return l.copy("What grows after the rain?", "下过雨，什么冒出来了？", "下過雨，什麼冒出來了？")
+        case .sprout: return l.copy("What changes as a plant grows?", "小芽长大了，哪里变了？", "小芽長大了，哪裡變了？")
         case .bear: return l.copy("How does Bear feel?", "小熊的表情变了吗？", "小熊的表情變了嗎？")
         case .mirror: return l.copy("Can you copy my moves?", "你能变成我的镜子吗？", "你能變成我的鏡子嗎？")
         case .pattern: return l.copy("What comes after the blue block?", "蓝积木后面该放哪一块？", "藍積木後面該放哪一塊？")
         case .picture: return l.copy("Make up a new ending", "给绘本换个结局", "給繪本換個結局")
         case .goodbye: return l.copy("Invent a secret goodbye", "一起设计告别暗号", "一起設計告別暗號")
-        case .colors: return l.copy("How many colors can you find?", "房间里藏着几种颜色？", "房間裡藏著幾種顏色？")
+        case .colors: return l.copy("Can you guess by color?", "说出颜色，猜猜是哪样东西？", "說出顏色，猜猜是哪樣東西？")
+        }
+    }
+
+    // The original activity is a reading link, never a remote playback
+    // endpoint or the origin of the app's illustrations, narration or film.
+    var activitySource: (publisher: String, title: String, url: URL?) {
+        switch self {
+        case .audio:
+            return ("Sesame Workshop", "Sounds of Rain",
+                    URL(string: "https://sesameworkshop.org/wp-content/uploads/2025/09/SW25_NSF_KIT-1_SoundsofRain.pdf"))
+        case .echo, .activity:
+            return ("Sesame Workshop", "Math All Day Long",
+                    URL(string: "https://sesameworkshop.org/resources/math-throughout-school/"))
+        case .bearStory:
+            return ("Centers for Disease Control and Prevention", "Milestones by 2 Years",
+                    URL(string: "https://www.cdc.gov/act-early/milestones/2-years.html"))
+        case .picnic:
+            return ("UNICEF Parenting", "Screen-free activities for children",
+                    URL(string: "https://www.unicef.org/parenting/child-care/screen-free-activities"))
+        case .hello:
+            return ("Sesame Workshop", "Hello Song",
+                    URL(string: "https://sesameworkshop.org/resources/hello-song/"))
+        case .soup, .film:
+            return ("Center on the Developing Child at Harvard University", "5 Games to Play with Toddlers (18 months)",
+                    URL(string: "https://developingchild.harvard.edu/wp-content/uploads/2024/12/5-Games-to-Play-with-Toddlers_18_months.pdf"))
+        case .stack:
+            return ("Centers for Disease Control and Prevention", "Milestones by 15 Months",
+                    URL(string: "https://www.cdc.gov/act-early/milestones/15-months.html"))
+        case .wind:
+            return ("Early Science Matters", "Pinwheel Power in the Wind",
+                    URL(string: "https://earlysciencematters.org/lessons/pinwheel-power-in-the-wind/"))
+        case .slide:
+            return ("Early Science Matters", "Slide Experiments",
+                    URL(string: "https://earlysciencematters.org/lessons/slide-experiments/"))
+        case .sprout:
+            return ("Early Science Matters", "Plant Journal",
+                    URL(string: "https://earlysciencematters.org/lessons/plant-journal/"))
+        case .bear:
+            return ("Sesame Workshop", "Let’s Play a Game: Feelings Detective",
+                    URL(string: "https://sesameworkshop.org/resources/lets-play-a-game-feelings-detective/"))
+        case .mirror:
+            return ("The University of Texas at Austin · Drama-Based Pedagogy", "Mirrors",
+                    URL(string: "https://dbp.theatredance.utexas.edu/teaching-strategies/mirrors"))
+        case .pattern:
+            return ("Early Math Counts", "The Attributes of Patterns",
+                    URL(string: "https://earlymathcounts.org/the-attributes-of-patterns/"))
+        case .picture:
+            return ("Reading Rockets", "101 Activities to Engage Young Readers Around Books",
+                    URL(string: "https://www.readingrockets.org/topics/activities/articles/101-activities-engage-young-readers-around-books"))
+        case .goodbye:
+            return ("Sesame Workshop", "See You Later Alligator",
+                    URL(string: "https://sesameworkshop.org/resources/see-you-later-alligator/"))
+        case .colors:
+            return ("American Academy of Pediatrics", "Screen-Free Road Trip Activities for Kids of All Ages",
+                    URL(string: "https://www.healthychildren.org/English/family-life/power-of-play/Pages/Road-Trip-Play-Ideas-for-Backseat-Fun.aspx"))
         }
     }
 
     func lines(_ l: ForYouLanguage) -> [String] {
         switch self {
-        case .activity:
-            return [
-                l.copy("Sit together and draw a circle in the air. Ask your child to trace it with you.", "和孩子坐在一起，伸出手指，在空中画一个大圆。邀请孩子跟你一起画。", "和孩子坐在一起，伸出手指，在空中畫一個大圓。邀請孩子跟你一起畫。"),
-                l.copy("Look around without getting up. Can you spot a circle? Point to one together, like the face of a clock.", "坐在原地看看四周，哪里还藏着圆？一起指给对方看，比如墙上的钟面。", "坐在原地看看四周，哪裡還藏著圓？一起指給對方看，比如牆上的鐘面。"),
-                l.copy("Switch roles. Let your child choose a shape. Look for a match and ask them to check your guess.", "交换角色。请孩子画个形状，你来找。找到后让孩子看看，你猜对了吗？", "交換角色。請孩子畫個形狀，你來找。找到後讓孩子看看，你猜對了嗎？")
-            ]
         case .audio:
             return [
-                l.copy("Listen. A little drop of rain! Tap your palm once with one finger.", "听，落下一滴小雨点。用一根手指，轻轻点一下手心。", "聽，落下一滴小雨點。用一根手指，輕輕點一下手心。"),
-                l.copy("Here comes another drop. Tap twice. Can you hear the difference?", "又来一滴。哒，哒。这次点两下。听出来有什么不同了吗？", "又來一滴。噠，噠。這次點兩下。聽出來有什麼不同了嗎？"),
-                l.copy("It's raining harder! Pat your knees gently with both hands. Now slow down.", "雨下大了！两只手一起轻轻拍膝盖。再慢一点，慢一点。", "雨下大了！兩隻手一起輕輕拍膝蓋。再慢一點，慢一點。"),
-                l.copy("The rain has stopped. Let's be very quiet. What can you hear now?", "雨停了。我们安静一会儿。现在，你听到了什么？", "雨停了。我們安靜一會兒。現在，你聽到了什麼？")
-            ]
-        case .film:
-            return [
-                l.copy("Follow the star with your eyes.", "眼睛跟着小星星走。", "眼睛跟著小星星走。"),
-                l.copy("Point to its hiding place.", "指一指，它藏在哪里？", "指一指，它藏在哪裡？"),
-                l.copy("Behind the left cloud!", "在左边这朵云后面！", "在左邊這朵雲後面！"),
-                l.copy("Behind the right cloud!", "在右边这朵云后面！", "在右邊這朵雲後面！"),
-                l.copy("Behind the middle cloud!", "在中间这朵云后面！", "在中間這朵雲後面！")
+                l.copy("Clap softly. Can you make it sound like light rain?", "轻轻拍手，听起来像不像小雨？", "輕輕拍手，聽起來像不像小雨？"),
+                l.copy("Clap a little faster and louder as the rain picks up.", "雨点密起来了。拍得快一点，再响一点。", "雨點密起來了。拍得快一點，再響一點。"),
+                l.copy("For a downpour, pat your knees and stamp your feet.", "下大雨啦！拍拍膝盖，跺跺脚。", "下大雨啦！拍拍膝蓋，跺跺腳。"),
+                l.copy("Now let the rain fade. Pat your knees, then clap more and more softly until you stop.", "雨小了。换回拍膝盖，再慢慢拍手，越拍越轻，直到雨停。", "雨小了。換回拍膝蓋，再慢慢拍手，越拍越輕，直到雨停。")
             ]
         case .echo:
             return [
-                l.copy("Clap once, then leave a little space for an echo.", "拍一下手，留一点空白，等一等回声。", "拍一下手，留一點空白，等一等回聲。"),
-                l.copy("Your turn. Can you make that one clap come back?", "换你啦。能把刚才那一下拍手声送回来吗？", "換你啦。能把剛才那一下拍手聲送回來嗎？"),
-                l.copy("Now try a pair. Clap, clap. Let the echo answer.", "再试试两下，啪，啪。听听回声怎么答。", "再試試兩下，啪，啪。聽聽回聲怎麼答。"),
-                l.copy("Make up a rhythm of your own. This time, your grown-up is the echo.", "现在你来编一段节奏，这次让大人当你的回声。", "現在你來編一段節奏，這次讓大人當你的回聲。")
+                l.copy("Clap once. Give your partner a turn to copy you.", "拍一下手，等对方也拍一下。", "拍一下手，等對方也拍一下。"),
+                l.copy("Try two slow claps. Can your partner match them?", "再慢慢拍两下。对方能跟上这个节奏吗？", "再慢慢拍兩下。對方能跟上這個節奏嗎？"),
+                l.copy("Try the same two claps a little faster.", "还是拍两下，这次快一点。", "還是拍兩下，這次快一點。"),
+                l.copy("Switch leaders. Let your partner clap a rhythm for you to copy.", "交换一下。对方来拍一段节奏，你来当回声。", "交換一下。對方來拍一段節奏，你來當回聲。")
             ]
         case .bearStory:
             return [
-                l.copy("Bear put on his pajamas. But where was his little blue pillow?", "小熊换上睡衣。咦，蓝色的小枕头呢？", "小熊換上睡衣。咦，藍色的小枕頭呢？"),
-                l.copy("He peeked under the bed. A pair of slippers peeked back.", "他往床底下一瞧，一双小拖鞋也在瞧他。", "他往床底下一瞧，一雙小拖鞋也在瞧他。"),
-                l.copy("A blue corner poked out from under his blanket. What could it be?", "被子底下露出一个蓝色的小角。你猜那是什么？", "被子底下露出一個藍色的小角。你猜那是什麼？"),
-                l.copy("His pillow! Bear tucked it under his cheek and whispered, good night.", "是枕头！小熊把脸轻轻贴上去，小声说，晚安。", "是枕頭！小熊把臉輕輕貼上去，小聲說，晚安。")
+                l.copy("Pick a picture book with a bear in it. Open it together.", "找一本画着小熊的绘本，一起翻开。", "找一本畫著小熊的繪本，一起翻開。"),
+                l.copy("Look at the picture. Where’s the bear?", "看看这幅画，小熊在哪里？", "看看這幅畫，小熊在哪裡？"),
+                l.copy("Can you point to the bear on the page?", "伸出手指，指一指画里的小熊。", "伸出手指，指一指畫裡的小熊。"),
+                l.copy("Turn the page. Name something you see and invite your child to point to it.", "翻到下一页。说出图里一样东西的名字，请孩子指给你看。", "翻到下一頁。說出圖裡一樣東西的名字，請孩子指給你看。")
             ]
         case .picnic:
             return [
-                l.copy("We spread out our picnic blanket. Something chirps in the tree. Who is it?", "我们铺好了野餐垫。树上传来叽叽喳喳的声音，谁来了？", "我們鋪好了野餐墊。樹上傳來嘰嘰喳喳的聲音，誰來了？"),
-                l.copy("A bird! Now listen by the pond. Ribbit, ribbit.", "是小鸟！再听听池塘边，呱，呱。", "是小鳥！再聽聽池塘邊，呱，呱。"),
-                l.copy("A frog! A soft buzz passes over the flowers. What could that be?", "是青蛙！花丛上方传来轻轻的嗡嗡声，又是谁呢？", "是青蛙！花叢上方傳來輕輕的嗡嗡聲，又是誰呢？"),
-                l.copy("A bee. Now you make a sound, and we will guess who else came along.", "是蜜蜂。现在你来学个声音，让我们猜猜还有谁来野餐。", "是蜜蜂。現在你來學個聲音，讓我們猜猜還有誰來野餐。")
+                l.copy("Think of an animal you both know. Keep its name a secret.", "想一种你们都认识的动物，先别说出名字。", "想一種你們都認識的動物，先別說出名字。"),
+                l.copy("Make the sound it makes.", "学一学这种动物的叫声。", "學一學這種動物的叫聲。"),
+                l.copy("Can your partner guess the animal just by listening?", "只听声音，对方能猜出是哪种动物吗？", "只聽聲音，對方能猜出是哪種動物嗎？"),
+                l.copy("Now switch. Listen to your partner’s animal call and make a guess.", "交换一下，听听对方学的叫声，这次你来猜。", "交換一下，聽聽對方學的叫聲，這次你來猜。")
             ]
         case .hello:
             return [
-                l.copy("Imagine a friend at the door. Say hello in a tiny mouse voice.", "想象朋友站在门口。用小老鼠细细的声音说，你好。", "想像朋友站在門口。用小老鼠細細的聲音說，你好。"),
-                l.copy("Now say hello slowly, like a sleepy bear.", "现在学学刚睡醒的小熊，慢慢地说，你好。", "現在學學剛睡醒的小熊，慢慢地說，你好。"),
-                l.copy("Can you say hello without making a sound?", "如果不出声，你会怎么打招呼？", "如果不出聲，你會怎麼打招呼？"),
-                l.copy("A wave works too. Which hello will you use next time?", "挥挥手也可以。下次见面，你想用哪种方式打招呼？", "揮揮手也可以。下次見面，你想用哪種方式打招呼？")
+                l.copy("Imagine meeting someone for the first time. Lift a hand and wave.", "假装第一次见面。举起手，朝对方挥一挥。", "假裝第一次見面。舉起手，朝對方揮一揮。"),
+                l.copy("Say hello and introduce yourself by name.", "打声招呼，告诉对方你的名字。", "打聲招呼，告訴對方你的名字。"),
+                l.copy("Ask your new friend what their name is. Give them a turn to answer.", "问问新朋友叫什么名字，等他回答。", "問問新朋友叫什麼名字，等他回答。"),
+                l.copy("Talk about how it feels to meet someone new. Excited? A little nervous?", "聊聊见到新朋友时的心情。很兴奋？还是有点紧张？", "聊聊見到新朋友時的心情。很興奮？還是有點緊張？")
             ]
         case .soup:
             return [
-                l.copy("Imagine a big orange pumpkin. Draw its round belly in the air.", "想象一个橙色的大南瓜，在空中画出它圆滚滚的肚子。", "想像一個橙色的大南瓜，在空中畫出它圓滾滾的肚子。"),
-                l.copy("Our pretend pot is bubbling. Can you make a bubbling sound?", "想象中的小锅开始冒泡了。你能学学咕嘟咕嘟的声音吗？", "想像中的小鍋開始冒泡了。你能學學咕嘟咕嘟的聲音嗎？"),
-                l.copy("Pick up an imaginary spoon. Stir slowly, one circle, two circles.", "拿起想象中的勺子，慢慢搅，一圈，两圈。", "拿起想像中的湯匙，慢慢攪，一圈，兩圈。"),
-                l.copy("Who gets the first bowl? Tell them what you made.", "第一碗想送给谁？告诉他，你今天煮了什么。", "第一碗想送給誰？告訴他，你今天煮了什麼。")
+                l.copy("Let’s play kitchen. Imagine a bowl in front of you.", "一起玩小厨房的游戏。想象面前放着一只碗。", "一起玩小廚房的遊戲。想像面前放著一隻碗。"),
+                l.copy("Pretend to hold a spoon and stir the food in your bowl.", "假装拿着勺子，搅一搅碗里的食物。", "假裝拿著湯匙，攪一攪碗裡的食物。"),
+                l.copy("Ask your little cook what they’re stirring.", "问问小厨师，碗里搅的是什么？", "問問小廚師，碗裡攪的是什麼？"),
+                l.copy("Follow the cook’s lead. What shall we do next?", "跟着小厨师的主意玩下去。接下来要做什么呢？", "跟著小廚師的主意玩下去。接下來要做什麼呢？")
+            ]
+        case .film:
+            return [
+                l.copy("Watch the star move.", "看小星星往哪里跑。", "看小星星往哪裡跑。"),
+                l.copy("Point to the cloud hiding it.", "指一指，哪朵云把它藏起来了？", "指一指，哪朵雲把它藏起來了？"),
+                l.copy("There it is, on the left!", "看，它在左边！", "看，它在左邊！"),
+                l.copy("You found it on the right!", "这次在右边！", "這次在右邊！"),
+                l.copy("It’s in the middle!", "这次在中间！", "這次在中間！")
             ]
         case .stack:
             return [
-                l.copy("One red block lands on the ground.", "红积木落地，一块。", "紅積木落地，一塊。"),
-                l.copy("A yellow block on top makes two.", "黄色叠上去，两块。", "黃色疊上去，兩塊。"),
-                l.copy("Here comes the third! Point to the top block.", "第三块来了！指一指，哪一块在最上面？", "第三塊來了！指一指，哪一塊在最上面？")
+                l.copy("Watch the red block land.", "看，红积木落下来了。", "看，紅積木落下來了。"),
+                l.copy("The yellow block goes on top. How many now?", "上面又叠了一块黄积木。现在有几块？", "上面又疊了一塊黃積木。現在有幾塊？"),
+                l.copy("Here comes the blue one. Count from the bottom.", "蓝积木来了。从下面开始数一数。", "藍積木來了。從下面開始數一數。")
             ]
         case .wind:
             return [
-                l.copy("A breeze turns the pinwheel slowly.", "微风吹来，风车慢慢转。", "微風吹來，風車慢慢轉。"),
-                l.copy("The wind picks up. Watch the yellow blade speed up!", "风变大了。看，黄色叶片转得好快！", "風變大了。看，黃色葉片轉得好快！"),
-                l.copy("The wind fades. Where does the yellow blade stop?", "风渐渐停了。黄色叶片停在哪儿了？", "風漸漸停了。黃色葉片停在哪裡了？")
+                l.copy("Find the yellow blade as the pinwheel turns.", "风车慢慢转，找找黄色的叶片。", "風車慢慢轉，找找黃色的葉片。"),
+                l.copy("Watch the yellow blade. Is it moving faster now?", "看着黄色叶片。它转得更快了吗？", "看著黃色葉片。它轉得更快了嗎？"),
+                l.copy("It’s slowing down. Where will the blade stop?", "慢下来了。叶片会停在哪里？", "慢下來了。葉片會停在哪裡？")
             ]
         case .slide:
             return [
-                l.copy("A ball waits at the top of the slide.", "小球停在滑梯顶上。", "小球停在溜滑梯頂上。"),
-                l.copy("Follow the ball as it rolls downhill.", "跟着小球，看它往下滚。", "跟著小球，看它往下滾。"),
-                l.copy("It rolls into the grass and slows to a stop.", "小球滚到草地上，慢慢停住了。", "小球滾到草地上，慢慢停住了。")
+                l.copy("Look at the ball at the top. Where do you think it will stop?", "看看滑梯顶上的球。猜猜它会停在哪里？", "看看溜滑梯頂上的球。猜猜它會停在哪裡？"),
+                l.copy("Follow the white dot as the ball rolls down.", "小球往下滚，跟着白点看一看。", "小球往下滾，跟著白點看一看。"),
+                l.copy("How far does the ball roll across the grass?", "小球在草地上又滚了多远？", "小球在草地上又滾了多遠？")
             ]
         case .sprout:
             return [
-                l.copy("Raindrops patter on the soil.", "小雨点落在泥土上。", "小雨點落在泥土上。"),
-                l.copy("A green shoot reaches up.", "绿色的小芽向上长。", "綠色的小芽向上長。"),
-                l.copy("Two leaves open. Can you see the flower?", "两片叶子打开了。看见花朵了吗？", "兩片葉子打開了。看見花朵了嗎？")
+                l.copy("Watch the rain. We’ll see the plant grow in fast motion.", "下雨了。接下来我们快进看植物生长。", "下雨了。接下來我們快轉看植物生長。"),
+                l.copy("How has the green shoot changed?", "绿色的小芽有什么变化？", "綠色的小芽有什麼變化？"),
+                l.copy("Spot the leaves and the flower. Which appeared first?", "找找叶子和花。哪个先出现？", "找找葉子和花。哪個先出現？")
             ]
         case .bear:
             return [
-                l.copy("Bear looks sad. Look at the corners of his mouth.", "小熊有点难过。看看他的嘴角。", "小熊有點難過。看看他的嘴角。"),
-                l.copy("A heart floats closer. Bear opens his eyes wide.", "一颗爱心飘过来，小熊睁大了眼睛。", "一顆愛心飄過來，小熊睜大了眼睛。"),
-                l.copy("Bear smiles. Can you copy his smile?", "小熊笑了。你能学学他的笑脸吗？", "小熊笑了。你能學學他的笑臉嗎？")
+                l.copy("Look at Bear’s mouth. How might Bear feel?", "看看小熊的嘴角。它的心情可能怎么样？", "看看小熊的嘴角。牠的心情可能怎麼樣？"),
+                l.copy("A heart floats by. What do you notice about Bear’s eyes?", "爱心飘过来。小熊的眼睛有什么变化？", "愛心飄過來。小熊的眼睛有什麼變化？"),
+                l.copy("Try smiling like Bear. How is your smile different?", "学学小熊的笑脸。你的笑容跟它有什么不同？", "學學小熊的笑臉。你的笑容跟牠有什麼不同？")
+            ]
+        case .activity:
+            return [
+                l.copy("Turn clean-up time into a shape hunt. Start with circles.", "收拾东西时，一起玩找形状的游戏。先找圆形。", "收拾東西時，一起玩找形狀的遊戲。先找圓形。"),
+                l.copy("Look around. Can you point to something round, like a plate?", "看看四周，能指一指圆形的东西吗？比如一个圆盘子。", "看看四周，能指一指圓形的東西嗎？比如一個圓盤子。"),
+                l.copy("Try a rectangle next. Where can you see one on a book?", "再找长方形。书的哪个地方是长方形？", "再找長方形。書的哪個地方是長方形？")
             ]
         case .mirror:
             return [
-                l.copy("Sit facing each other. Raise one hand slowly.", "面对面坐好，慢慢举起一只手。", "面對面坐好，慢慢舉起一隻手。"),
-                l.copy("Let your child mirror you. Try a wave and a funny face.", "请孩子当镜子，跟你挥挥手，做个鬼脸。", "請孩子當鏡子，跟你揮揮手，做個鬼臉。"),
-                l.copy("Trade places. Let your child lead while you copy.", "交换角色。孩子带头做动作，你跟着学。", "交換角色。孩子帶頭做動作，你跟著學。")
+                l.copy("Face each other. Decide who will move first and who will be the mirror.", "两人面对面，商量好谁先做动作，谁来当镜子。", "兩人面對面，商量好誰先做動作，誰來當鏡子。"),
+                l.copy("Try brushing your teeth in slow motion. Can the mirror keep up?", "慢慢做出刷牙的动作，看看镜子能不能跟上。", "慢慢做出刷牙的動作，看看鏡子能不能跟上。"),
+                l.copy("Switch roles. Follow the other person’s movements without speaking.", "交换角色，不说话，跟着对方一起动。", "交換角色，不說話，跟著對方一起動。")
             ]
         case .pattern:
             return [
-                l.copy("Draw a red square and a blue square side by side.", "在纸上并排画一块红积木和一块蓝积木。", "在紙上並排畫一塊紅積木和一塊藍積木。"),
-                l.copy("Repeat the pair and leave a space. Ask what color comes next.", "再照样画一组，留个空位。下一块是什么颜色？", "再照樣畫一組，留個空位。下一塊是什麼顏色？"),
-                l.copy("Fill the gap together. Let your child choose two new colors.", "一起补上空位，再请孩子选两种新颜色接着画。", "一起補上空位，再請孩子選兩種新顏色接著畫。")
+                l.copy("Line up blocks in pairs, red then blue, red then blue.", "红积木、蓝积木，红积木、蓝积木，照这个顺序排成一行。", "紅積木、藍積木，紅積木、藍積木，照這個順序排成一行。"),
+                l.copy("Make a matching row underneath. What comes after the last blue block?", "在下面照样排一行。最后一块蓝积木后面，该接什么颜色？", "在下面照樣排一行。最後一塊藍積木後面，該接什麼顏色？"),
+                l.copy("Keep the pattern going. Now let your child start a new one for you to finish.", "接着排下去。再请孩子想一种新排法，你来接。", "接著排下去。再請孩子想一種新排法，你來接。")
             ]
         case .picture:
             return [
-                l.copy("Choose a familiar picture book. Stop before the last page.", "选一本熟悉的绘本，读到最后一页之前停下来。", "選一本熟悉的繪本，讀到最後一頁之前停下來。"),
-                l.copy("Point to a character. Ask where they might go next.", "指指画里的角色，问问孩子，接下来他会去哪儿？", "指指畫裡的角色，問問孩子，接下來他會去哪裡？"),
-                l.copy("Tell the ending together, then turn the page and compare.", "一起编完故事，再翻开最后一页，看看哪里不一样。", "一起編完故事，再翻開最後一頁，看看哪裡不一樣。")
+                l.copy("Choose a picture book and look at how the story ends.", "选一本绘本，一起看看故事最后发生了什么。", "選一本繪本，一起看看故事最後發生了什麼。"),
+                l.copy("Who is in the story? Where are they? What has happened so far?", "故事里都有谁？他们在哪里？之前发生了什么？", "故事裡都有誰？他們在哪裡？之前發生了什麼？"),
+                l.copy("Draw or write a different ending that still fits those characters and events.", "想一个和这些角色、情节相符的新结局，画下来或写下来。", "想一個和這些角色、情節相符的新結局，畫下來或寫下來。")
             ]
         case .goodbye:
             return [
-                l.copy("Pretend one of you is heading out. Choose a goodbye gesture.", "假装有一个人要出门，一起选个告别手势。", "假裝有一個人要出門，一起選個告別手勢。"),
-                l.copy("Pair it with a short phrase, like see you after snack time.", "配上一句简短的话，比如，点心时间过后见。", "配上一句簡短的話，比如，點心時間過後見。"),
-                l.copy("Swap roles. Let your child add one move to your goodbye.", "交换角色，让孩子给这个暗号再加一个动作。", "交換角色，讓孩子給這個暗號再加一個動作。")
+                l.copy("Choose a goodbye gesture together. Try a fist bump or a high five.", "一起选个告别手势。试试碰拳，或者击掌。", "一起選個告別手勢。試試碰拳，或者擊掌。"),
+                l.copy("Add a special handshake or a short rhyme.", "配上一个特别的握手动作，或一句押韵的短句。", "配上一個特別的握手動作，或一句押韻的短句。"),
+                l.copy("Practice your goodbye together. Use it again the next time you part.", "一起练一练，下次分别时就用这个暗号。", "一起練一練，下次分別時就用這個暗號。")
             ]
         case .colors:
             return [
-                l.copy("Pick one color on the pinwheel. Name it together.", "在风车上选一种颜色，一起说出它的名字。", "在風車上選一種顏色，一起說出它的名字。"),
-                l.copy("Point to something in the room that matches.", "请孩子在房间里指一指，哪样东西也是这个颜色？", "請孩子在房間裡指一指，哪樣東西也是這個顏色？"),
-                l.copy("Find a lighter or darker shade. Which do you like best?", "再找找更浅或更深的颜色，你们最喜欢哪一种？", "再找找更淺或更深的顏色，你們最喜歡哪一種？")
+                l.copy("Pick something you can both see. Keep its name to yourself.", "选一样你们都能看见的东西，先不说名字。", "選一樣你們都能看見的東西，先不說名字。"),
+                l.copy("Say what color it is. Let the other person guess.", "说出它的颜色，让对方猜猜是什么。", "說出它的顏色，讓對方猜猜是什麼。"),
+                l.copy("If they need another clue, describe its shape. Now trade places.", "还没猜到的话，再说说它的形状。然后交换角色。", "還沒猜到的話，再說說它的形狀。然後交換角色。")
             ]
         }
     }
@@ -10736,12 +10991,14 @@ private struct PushLocalReader: View {
                         .foregroundStyle(NuriTheme.title).accessibilityAddTraits(.isHeader)
                     if pick.isFilm {
                         filmPlayer
+                        adaptationLink
                     } else {
                         PushLocalCover(pick: pick).frame(height: 200).clipShape(RoundedRectangle(cornerRadius: 24))
                         control(voice.speaking, voice.finished, audio: true) {
                             if voice.speaking { voice.stop() }
                             else { voice.play(pick.lines(language), language: language) }
                         }
+                        adaptationLink
                         if voice.unavailable {
                             Text(language.copy("No voice installed for this language. Read the lines together.",
                                                "设备缺少此语言的语音，试着一起读下面的文字。", "裝置缺少此語言的語音，試著一起讀下面的文字。"))
@@ -10778,6 +11035,36 @@ private struct PushLocalReader: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
             if (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue { stop() }
+        }
+    }
+
+    @ViewBuilder private var adaptationLink: some View {
+        let source = pick.activitySource
+        if let url = source.url {
+            let description = pick.isFilm
+                ? language.copy("Animation adapted from", "动画改编自", "動畫改編自")
+                : language.copy("Activity adapted from", "活动改编自", "活動改編自")
+            Link(destination: url) {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(description + " · " + source.publisher)
+                            .font(NuriTheme.font(13)).foregroundColor(NuriTheme.secondary)
+                        Text(verbatim: source.title)
+                            .font(NuriTheme.font(15, bold: true)).foregroundColor(NuriTheme.ink)
+                    }
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Label(language.copy("Read source", "查看原文", "查看原文"), systemImage: "arrow.up.right")
+                        .font(NuriTheme.font(13, bold: true))
+                        .fixedSize()
+                        .foregroundColor(NuriTheme.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("push-local-source")
         }
     }
 
