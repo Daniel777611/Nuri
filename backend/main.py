@@ -61,7 +61,7 @@ from backend.nuri_core import audio_input as core_audio_input
 from backend.nuri_core import image_input as core_image_input
 from backend import apple_auth, google_auth, push_branches
 from backend import admin_content_pool, alpha_chat_media, alpha_nearby_events, alpha_realtime, alpha_usage, community, push_narration, reply_speech
-from backend import product_recommendations
+from backend import eleven_speech, product_recommendations
 from backend.product_comparison import ProductLookup, is_product_request, lookup_product_comparison, product_lookup_reply
 from backend.display_name import CHINESE_NAME_TOO_LONG, exceeds_chinese_name_limit, generated_display_name
 from backend import (
@@ -449,7 +449,7 @@ async def _protect_personalized_feed_cache(request: Request, call_next):
         community.PREFIX + community.alpha_community_avatars.PORTRAIT_ROUTE + "/"
     )
     if (is_private_feed or is_private_chat or is_private_family or is_private_community
-            or is_narration or path == _VOICE_PREVIEW_PATH):
+            or is_narration or path in {_VOICE_PREVIEW_PATH, "/api/voice/config"}):
         response.headers["Cache-Control"] = "private, no-store"
         if "authorization" not in {v.strip().lower() for v in response.headers.get("Vary", "").split(",")}:
             response.headers.add_vary_header("Authorization")
@@ -5468,13 +5468,14 @@ async def _load_finished_ai_reply(sb, session_id: str, message_id: str) -> dict:
 @api.post("/chat/sessions/{session_id}/messages/{message_id}/audio")
 async def read_chat_reply(session_id: str, message_id: str, part: int = Query(0, ge=0, le=120),
                           voice: reply_speech.Voice = reply_speech.VOICE,
+                          x_nuri_voice_consent: Optional[str] = Header(None),
                           uid: str = Depends(_req_uid)):
     if not runtime.alpha_features_available():
         raise HTTPException(404, "Reply audio is unavailable")
     sb = _require_chat_storage()
     await _load_owned_session(session_id, uid, sb)
     message = await _load_finished_ai_reply(sb, session_id, message_id)
-    return await _chat_audio_response(message["text"], part, voice, uid)
+    return await _chat_audio_response(message["text"], part, eleven_speech.select(voice, x_nuri_voice_consent), uid)
 
 
 async def _chat_audio_response(text, part, voice, uid):
@@ -5490,7 +5491,7 @@ async def _chat_audio_response(text, part, voice, uid):
     return JSONResponse(
         {"audio_base64": b64encode(audio).decode("ascii"), "mime_type": "audio/wav",
          "voice": voice, "has_more": part + 1 < len(pieces)},
-        headers={"Cache-Control": "private, no-store"},
+        headers={"Cache-Control": "private, no-store", "X-Nuri-Voice": voice},
     )
 
 
@@ -7436,9 +7437,10 @@ async def push_branch_photos(branch_id: uuid.UUID, message_id: uuid.UUID, index:
 
 @api.post("/chat/push-branches/{branch_id}/messages/{message_id}/audio")
 async def push_branch_audio(branch_id: uuid.UUID, message_id: uuid.UUID, part: int = Query(0, ge=0, le=120),
+                            x_nuri_voice_consent: Optional[str] = Header(None),
                             voice: reply_speech.Voice = reply_speech.VOICE, uid: str = Depends(_req_uid)):
     text = await push_branches.load_media(_push_chat_storage(), uid, str(branch_id), str(message_id), photo=False)
-    return await _chat_audio_response(text, part, voice, uid)
+    return await _chat_audio_response(text, part, eleven_speech.select(voice, x_nuri_voice_consent), uid)
 
 
 @api.put("/chat/push-branches/{branch_id}/messages/{message_id}/feedback")
@@ -8050,16 +8052,29 @@ async def _render_voice_piece(text: str, uid: str, body: VoicePreviewRequest) ->
         raise HTTPException(503, "Narration is temporarily unavailable") from None
 
 
+@api.get("/voice/config")
+async def voice_config(uid: str = Depends(_req_uid)):
+    if not runtime.alpha_features_available():
+        raise HTTPException(404)
+    if eleven_speech.enabled():
+        return {"voice": "anna_su", "provider": "elevenlabs", "consent_version": eleven_speech.CONSENT}
+    return {"voice": reply_speech.VOICE, "provider": "openai", "consent_version": None}
+
+
 @api.post("/voice/preview")
-async def preview_voice(body: VoicePreviewRequest, uid: str = Depends(_req_uid)):
+async def preview_voice(body: VoicePreviewRequest, uid: str = Depends(_req_uid),
+                        x_nuri_voice_consent: Optional[str] = Header(None)):
     _require_voice_consent(body.ai_consent_version)
+    body.voice = eleven_speech.select(body.voice, x_nuri_voice_consent)
     audio = await _render_voice_piece(_VOICE_PREVIEW_TEXT[body.locale], uid, body)
     return Response(audio, media_type="audio/wav", headers={"X-Nuri-Voice": body.voice})
 
 
 @api.post("/push/narration")
-async def read_push_narration(body: PushNarrationRequest, uid: str = Depends(_req_uid)):
+async def read_push_narration(body: PushNarrationRequest, uid: str = Depends(_req_uid),
+                              x_nuri_voice_consent: Optional[str] = Header(None)):
     _require_voice_consent(body.ai_consent_version)
+    body.voice = eleven_speech.select(body.voice, x_nuri_voice_consent)
     if body.daily_post_id or body.content_version or body.narration_mode == "podcast":
         if not body.daily_post_id or not body.content_version:
             raise HTTPException(422, "Narration requires an edition")

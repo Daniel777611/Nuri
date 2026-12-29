@@ -90,6 +90,49 @@ function webKit({ deferMicrophone = false, withMeters = false } = {}) {
     resolvePermission: () => resolveMicrophone() };
 }
 
+test("Anna uses native playback only; barge-in, late completion and hang-up do not commit unheard text", async () => {
+  const view = webKit();
+  const rtc = view.window.nuriRealtime;
+  await rtc.start();
+  await rtc.answer("v=0\nm=audio remote", true, "zh-CN", true, "anna_su");
+  view.connectPeer();
+  view.openChannel();
+  view.stats().peer.ontrack({track: {}, streams: [view.remoteStream]});
+  assert.equal(view.stats().played, 0);
+  const spoken = () => view.events.filter(x => x.type === "speak_text").at(-1);
+  assert.match(spoken().text, /Nuri/);
+  const play = (id, state) => rtc.playback(id, state);
+  play(spoken().requestId, "started");
+  play(spoken().requestId, "ended");
+  assert.equal(view.track.enabled, true);
+  function respond(id) {
+    view.model({ type: "input_audio_buffer.committed", item_id: "user_" + id });
+    assert.deepEqual(view.commands.at(-1).response.output_modalities, ["text"]);
+    view.model({ type: "response.created", response: { id } });
+    view.model({ type: "response.done", response: { id, status: "completed", output: [
+      { type: "message", id: "ai_" + id, role: "assistant", content: [{type: "output_text", text: id}] }
+    ] } });
+    assert.equal(spoken().text, id);
+    play(spoken().requestId, "started");
+    return spoken().requestId;
+  }
+  const first = respond("interrupted");
+  view.model({ type: "input_audio_buffer.speech_started" });
+  assert.ok(view.events.some(x => x.type === "stop_speech" && x.requestId === first));
+  view.model({ type: "input_audio_buffer.speech_stopped" });
+  const second = respond("complete");
+  play(first, "ended");
+  assert.equal(view.events.some(x => x.type === "transcript"), false);
+  play(second, "ended");
+  assert.deepEqual(view.events.find(x => x.type === "transcript").entries.map(x => x.text), ["complete"]);
+  const last = respond("hanging_up");
+  rtc.finish();
+  assert.ok(view.events.some(x => x.type === "stop_speech" && x.requestId === last));
+  play(last, "ended");
+  assert.equal(view.events.filter(x => x.type === "transcript").length, 1);
+  rtc.close();
+});
+
 test("a consented audio-only call negotiates SDP, receives speech and releases the microphone", async () => {
   const view = webKit();
   assert.equal(view.stats().askMicCount, 0, "mounting the secure WebView does not record");

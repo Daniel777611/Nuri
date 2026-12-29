@@ -8,7 +8,7 @@ import hmac
 from collections import Counter, OrderedDict, deque
 from time import monotonic
 
-from backend import reply_speech, runtime
+from backend import eleven_speech, reply_speech, runtime
 
 MAX_TEXT_CHARS = 24_000
 MAX_PARTS = 121
@@ -86,7 +86,9 @@ def _observe(task: asyncio.Task[bytes]) -> None:
 
 async def render_part(text: str, uid: str, locale: str, voice: reply_speech.Voice = reply_speech.VOICE) -> bytes:
     account = hmac.digest(runtime.JWT_SECRET.encode(), uid.encode(), "sha256")
-    key_input = "\0".join((reply_speech.MODEL, voice,
+    model = (eleven_speech.MODEL + ":" + eleven_speech.VOICE_ID
+             if voice == "anna_su" else reply_speech.MODEL)
+    key_input = "\0".join((model, voice,
                            reply_speech.NARRATION_STYLE_VERSION, locale, text))
     key = hashlib.sha256(account + key_input.encode()).digest()
     now = monotonic()

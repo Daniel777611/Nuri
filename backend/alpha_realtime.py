@@ -1,7 +1,7 @@
 """Alpha-only, authenticated SDP signaling for Nuri's embedded WebRTC call.
 
-The app holds the account credential. Audio streams directly between WebKit
-and the provider over WebRTC; Alpha's server only negotiates and ends a call.
+The app holds the account credential. For Anna, input still uses WebRTC;
+only completed reply text goes to the native authenticated narration player.
 """
 
 import asyncio
@@ -19,12 +19,12 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import anyio
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 import httpx
 from pydantic import BaseModel, Field, StrictBool, field_validator
 
-from backend import alpha_usage, alpha_voice_context, alpha_voice_transcript, quota, reply_speech, runtime
+from backend import alpha_usage, alpha_voice_context, alpha_voice_transcript, eleven_speech, quota, reply_speech, runtime
 from backend.nuri_core import CorePorts, dialogue
 from backend.nuri_core.dialogue_reply import DIRECT_BASE, NURI_PERSONA, get_style_rules_ctx
 
@@ -49,6 +49,7 @@ _WEBRTC_SCRIPT = r"""
   let callLocale, greeted = false, greetingResponseId;
   let manualTurns = false, waitingForCommit = false, queuedTurn = false;
   let managedResponse, responseStartTimer, responseSequence = 0;
+  let useAnna = false, spokenTurn, playbackTimer;
   const openingLines = {
     en: "Hi, I’m Nuri. Go ahead whenever you’re ready. I’m listening.",
     "zh-CN": "嗨，我是 Nuri。你可以直接说，我在听。",
@@ -132,13 +133,18 @@ _WEBRTC_SCRIPT = r"""
 
   function sendResponse(greeting) {
     const eventId = "nuri_response_" + ++responseSequence;
+    if (useAnna && greeting) {
+      managedResponse = { eventId, greeting };
+      speakText(openingLines[callLocale], []);
+      return true;
+    }
     const response = greeting ? {
       conversation: "none",
       input: [],
       output_modalities: ["audio"],
       metadata: { nuri_kind: "greeting" },
       instructions: "Speak this exact line, in a friendly, natural voice, with no extra words: " + openingLines[callLocale],
-    } : {};
+    } : useAnna ? { output_modalities: ["text"] } : {};
     managedResponse = { eventId, greeting, audioStarted: false, drained: false, done: false };
     try {
       remoteEvents.send(JSON.stringify({ type: "response.create", event_id: eventId, response }));
@@ -170,6 +176,43 @@ _WEBRTC_SCRIPT = r"""
     advanceDialogue();
   }
 
+  // The native app, not the WebView, has the user's bearer token. Record
+  // the answer only when the last authenticated WAV segment has drained.
+  function speakText(text, entries) {
+    if (!text || text.length > 8192 || spokenTurn) return fail("playback");
+    const requestId = managedResponse.eventId;
+    spokenTurn = { requestId, entries, started: false };
+    playbackTimer = setTimeout(() => fail("playback"), 35000);
+    emit("speak_text", { requestId, text });
+  }
+
+  function stopSpeech() {
+    if (!spokenTurn) return;
+    const { requestId } = spokenTurn;
+    spokenTurn = undefined;
+    nuriActive = false;
+    clearTimeout(playbackTimer);
+    emit("stop_speech", { requestId });
+  }
+
+  function playback(requestId, result) {
+    if (!useAnna || state !== "connected" || finishing ||
+        !spokenTurn || requestId !== spokenTurn.requestId) return;
+    if (result === "error") return fail("playback");
+    if (result === "started" && !spokenTurn.started) {
+      clearTimeout(playbackTimer);
+      spokenTurn.started = nuriActive = true;
+      emit("speaking");
+    } else if (result === "ended" && spokenTurn.started) {
+      for (const item of spokenTurn.entries) recordTranscript(item.id, "ai", item.text);
+      spokenTurn = undefined;
+      nuriActive = false;
+      emit("listening");
+      finishResponse();
+    }
+    syncActivity();
+  }
+
   function audioDrained(responseId) {
     if (!managedResponse || typeof responseId !== "string" || managedResponse.id !== responseId) return;
     managedResponse.drained = true;
@@ -178,6 +221,7 @@ _WEBRTC_SCRIPT = r"""
 
   function close() {
     state = "closed";
+    stopSpeech();
     clearTimeout(maxTimer);
     clearTimeout(disconnectedTimer);
     clearTimeout(finishTimer);
@@ -206,6 +250,7 @@ _WEBRTC_SCRIPT = r"""
     let detail;
     try { detail = JSON.parse(event.data); } catch { return; }
     if (!detail || typeof detail !== "object") return;
+    if (useAnna && detail.type?.startsWith?.("output_audio_buffer.")) return;
     switch (detail.type) {
       case "input_audio_buffer.committed":
         reserveTranscript(detail.item_id, "user");
@@ -241,6 +286,25 @@ _WEBRTC_SCRIPT = r"""
       case "response.done": {
         const completed = [];
         const response = detail.response;
+        if (useAnna) {
+          if (!managedResponse?.id || response?.id !== managedResponse.id ||
+              state !== "connected" || finishing || spokenTurn) return;
+          if (managedResponse.interrupted || userActive || response.status === "cancelled") {
+            finishResponse();
+            return;
+          }
+          if (response.status !== "completed") return fail("playback");
+          for (const item of Array.isArray(response.output) ? response.output : []) {
+            if (item?.type !== "message" || item.role !== "assistant" ||
+                (item.status ?? "completed") !== "completed") continue;
+            const text = (Array.isArray(item.content) ? item.content : [])
+              .filter(p => p?.type === "output_text" && typeof p.text === "string")
+              .map(p => p.text).join(" ").trim();
+            if (text) completed.push({ id: item.id, text });
+          }
+          speakText(completed.map(item => item.text).join("\n"), completed);
+          return;
+        }
         if (response && (!greetingResponseId || response.id !== greetingResponseId) &&
             response.metadata?.nuri_kind !== "greeting") {
           for (const item of Array.isArray(response?.output) ? response.output : []) {
@@ -267,6 +331,14 @@ _WEBRTC_SCRIPT = r"""
       case "input_audio_buffer.speech_started":
         userActive = true;
         waitingForCommit = manualTurns;
+        if (useAnna && managedResponse) {
+          if (spokenTurn) {
+            stopSpeech();
+            finishResponse();
+          } else {
+            managedResponse.interrupted = true;
+          }
+        }
         if (!manualTurns) nuriActive = false;
         if (!nuriActive) emit("listening");
         break;
@@ -318,6 +390,7 @@ _WEBRTC_SCRIPT = r"""
   function finish() {
     if (state === "closed" || finishing) return;
     finishing = true;
+    stopSpeech();
     const waitForInput = state === "connected" && userActive;
     microphone?.getTracks().forEach(track => track.stop());
     if (!transcriptEnabled || state !== "connected") return done();
@@ -369,7 +442,7 @@ _WEBRTC_SCRIPT = r"""
       peer.addTrack(input, stream);
       attachMeter("user", stream);
       peer.ontrack = ({ track, streams }) => {
-        if (state === "closed") return;
+        if (state === "closed" || useAnna) return;
         audio.srcObject = streams[0] ?? new MediaStream([track]);
         attachMeter("nuri", audio.srcObject);
         void audio.play().catch(() => fail("playback"));
@@ -390,6 +463,7 @@ _WEBRTC_SCRIPT = r"""
             break;
           case "disconnected":
             state = "disconnected";
+            if (useAnna && managedResponse) return fail("connection");
             input.enabled = false;
             userActive = false;
             nuriActive = false;
@@ -412,18 +486,20 @@ _WEBRTC_SCRIPT = r"""
     } catch { fail("connection"); }
   }
 
-  async function answer(sdp, saveTranscript = false, locale, clientControlsTurns = false) {
+  async function answer(sdp, saveTranscript = false, locale, clientControlsTurns = false, voice) {
     if (state !== "awaiting-answer" || typeof sdp !== "string") return;
     transcriptEnabled = saveTranscript === true;
     callLocale = Object.prototype.hasOwnProperty.call(openingLines, locale) ? locale : undefined;
     manualTurns = clientControlsTurns === true;
+    useAnna = voice === "anna_su";
+    if (useAnna && (!manualTurns || !callLocale)) return fail("playback");
     state = "connecting";
     try {
       await peer.setRemoteDescription({ type: "answer", sdp });
     } catch { fail("connection"); }
   }
 
-  window.nuriRealtime = Object.freeze({ start, answer, close, finish });
+  window.nuriRealtime = Object.freeze({ start, answer, close, finish, playback });
   window.addEventListener("pagehide", close);
   document.addEventListener("visibilitychange", () => { if (document.hidden) fail("ended"); });
 })();
@@ -542,6 +618,10 @@ def _session(
             "locate the user, check prices or purchase products. Never claim to have done so."
         )
     instructions += "\n\nDelivery: " + reply_speech.VOICE_DELIVERY[voice]
+    if voice == "anna_su":
+        instructions += ("\nReturn only the words to be spoken by the separate narrator. "
+                         "No stage directions, sound effects, markup or speaker labels. "
+                         "Use a few short conversational sentences per turn.")
     if context:
         instructions += (
             "\n\nThese are the family's confirmed account profile, any allowed memories and prior conversation. "
@@ -574,6 +654,10 @@ def _session(
             "output": {"voice": voice},
         },
     }
+    if voice == "anna_su":
+        session["output_modalities"] = ["text"]
+        session["max_output_tokens"] = 768
+        del session["audio"]["output"]
     if save_transcript:
         session["audio"]["input"]["transcription"] = {"model": "gpt-4o-mini-transcribe"}
     return session
@@ -756,6 +840,8 @@ async def _exchange(uid: str, offer: _Offer, sb, load_owned_session) -> dict:
     }
     if offer.manual_turns:
         result["manual_turns"] = True
+    if offer.voice == "anna_su":
+        result["voice"] = "anna_su"
     if offer.save_transcript:
         expires = int(time.time()) + alpha_voice_transcript.PROOF_TTL
         result["transcript"] = {"expires": expires, "proof": _sign(
@@ -776,7 +862,12 @@ def build_router(require_user, *, load_owned_session=None) -> APIRouter:
         return HTMLResponse(_HTML, headers=_HTML_HEADERS)
 
     @router.post("/chat/realtime/call")
-    async def start_call(offer: _Offer, uid: str = Depends(require_user)):
+    async def start_call(offer: _Offer, uid: str = Depends(require_user),
+                         x_nuri_voice_consent: str | None = Header(None)):
+        if offer.voice == "anna_su":
+            eleven_speech.select(offer.voice, x_nuri_voice_consent)
+            if not offer.manual_turns:
+                raise HTTPException(422, "Selected voice requires managed playback")
         sb = runtime.get_supabase()
         if offer.save_transcript:
             if not offer.session_id:

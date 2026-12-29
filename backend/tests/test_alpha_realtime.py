@@ -44,6 +44,30 @@ def _install(monkeypatch, upstream_handler, alpha=True, sb=None, load_owned_sess
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://isolated.test")
 
 
+def test_anna_manual_call_negotiates_text_only_after_consent(monkeypatch):
+    seen = []
+    def provider(request):
+        seen.append(request.url.path)
+        wire = request.content.decode()
+        assert '"output_modalities": ["text"]' in wire and '"voice":' not in wire
+        assert "xi-api-key" not in request.headers
+        return httpx.Response(201, text=_AUDIO_ANSWER, headers={"Location": "/v1/realtime/calls/rtc_anna"})
+
+    async def scenario():
+        monkeypatch.setattr(voice.eleven_speech, "enabled", lambda: True)
+        async with _install(monkeypatch, provider) as client:
+            headers = {"x-fake-account": "owner"}
+            body = {"locale": "zh-CN", "sdp": _AUDIO_OFFER, "voice": "anna_su", "manual_turns": True}
+            assert (await client.post(_CALL, json=body, headers=headers)).status_code == 403
+            headers["X-Nuri-Voice-Consent"] = "elevenlabs-v1"
+            assert (await client.post(_CALL, json={**body, "manual_turns": False}, headers=headers)).status_code == 422
+            response = await client.post(_CALL, json=body, headers=headers)
+            assert response.status_code == 200 and response.json()["voice"] == "anna_su"
+            assert seen == ["/v1/realtime/calls"]
+
+    asyncio.run(scenario())
+
+
 def test_non_alpha_and_unsigned_requests_never_reach_provider(monkeypatch):
     def unexpected(_request):
         raise AssertionError("Provider must stay untouched")

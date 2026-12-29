@@ -17,15 +17,16 @@ from typing import Literal
 
 from websockets.asyncio.client import connect
 
-from backend import runtime
+from backend import eleven_speech, runtime
 
-Voice = Literal["marin", "coral", "cedar", "echo"]
+Voice = Literal["marin", "coral", "cedar", "echo", "anna_su"]
 VOICE: Voice = "marin"
 MODEL = "gpt-realtime-2.1-mini"
 PCM_RATE = 24000
 MAX_AUDIO_BYTES = 2_640_000  # 55 seconds of 24 kHz mono PCM
 NARRATION_STYLE_VERSION = "natural-reading-2"
 VOICE_DELIVERY: dict[Voice, str] = {
+    "anna_su": "Use warm, clear, conversational sentences with natural pauses.",
     "marin": "A gentle, warm delivery with soft emphasis.",
     "coral": "A bright, clear delivery with light emphasis on important words.",
     "cedar": "A warm, conversational delivery with expressive but restrained phrasing.",
@@ -167,8 +168,9 @@ async def _read_events(socket, text: str, *, locale: str | None = None, voice: V
             return output.getvalue()
 
 
-def _render_identity(text: str, user_id: str) -> str:
-    if not text or len(text) > 475 or not runtime.OPENAI_API_KEY:
+def _render_identity(text: str, user_id: str, voice: Voice) -> str:
+    available = eleven_speech.enabled() if voice == "anna_su" else runtime.OPENAI_API_KEY
+    if not text or len(text) > 475 or not available:
         raise SpeechUnavailable()
     return hmac.new(
         runtime.JWT_SECRET.encode("utf-8"), user_id.encode("utf-8"), hashlib.sha256,
@@ -176,7 +178,7 @@ def _render_identity(text: str, user_id: str) -> str:
 
 
 async def synthesize_reply(text: str, user_id: str, voice: Voice = VOICE) -> bytes:
-    opaque_id = _render_identity(text, user_id)
+    opaque_id = _render_identity(text, user_id, voice)
     now = monotonic()
     if now - _requests.get(opaque_id, -60) < 1 or _slots.locked():
         raise SpeechBusy()
@@ -188,7 +190,7 @@ async def synthesize_reply(text: str, user_id: str, voice: Voice = VOICE) -> byt
 
 
 async def synthesize_narration(text: str, user_id: str, locale: str, voice: Voice = VOICE) -> bytes:
-    opaque_id = _render_identity(text, user_id)
+    opaque_id = _render_identity(text, user_id, voice)
     if _slots.locked():
         raise SpeechBusy()
     return await _render(text, opaque_id, locale=locale, voice=voice)
@@ -197,6 +199,8 @@ async def synthesize_narration(text: str, user_id: str, locale: str, voice: Voic
 async def _render(text: str, opaque_id: str, *, locale: str | None = None, voice: Voice = VOICE) -> bytes:
     try:
         async with _slots, asyncio.timeout(24):
+            if voice == "anna_su":
+                return await eleven_speech.render(text)
             async with connect(
                 f"wss://api.openai.com/v1/realtime?model={MODEL}",
                 additional_headers={
@@ -206,5 +210,7 @@ async def _render(text: str, opaque_id: str, *, locale: str | None = None, voice
                 open_timeout=6, close_timeout=1, max_size=512_000,
             ) as socket:
                 return await _read_events(socket, text, locale=locale, voice=voice)
-    except Exception as exc:
-        raise SpeechUnavailable() from exc
+    except eleven_speech.ProviderBusy:
+        raise SpeechBusy() from None
+    except Exception:
+        raise SpeechUnavailable() from None
