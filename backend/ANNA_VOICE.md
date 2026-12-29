@@ -5,8 +5,13 @@ server-only ELEVENLABS_API_KEY for the approved workspace via secret storage;
 never package it in a client or copy it from another project. Select the library
 voice Anna Su – Trustworthy, Clear and Natural (r6qgCCGI7RWKXCagm158).
 Confirm the subscription and API entitlement using a short synthetic line.
-Enable NURI_ALPHA_VOICE=anna_su only after both the entitlement and native
-client are verified. Unset the switch to roll back. Never substitute a
+In the international Alpha preview, set NURI_VOICE_CHECK_SHA to a single
+reviewed 40-character commit when validating a new key. Only a build of
+that exact commit runs the short fixed Chinese check (one billable call per
+matching build; clear the selector before a redeploy). Check the preflight
+result before allowing client rollout. NURI_ALPHA_VOICE=anna_su advertises
+the opt-in capability; do not roll out new clients before native verification.
+Unset the switch to roll back. Never substitute a
 different voice on a failed Anna request.
 
 * Authenticated GET /api/voice/config returns voice, provider and consent_version.

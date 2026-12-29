@@ -8784,6 +8784,7 @@ async def health(request: Request):
     if request.url.hostname == "nuri-git-testing-backend-alpha-ordashtech.vercel.app":
         report["alpha_features_available"] = runtime.alpha_features_available()
         if report["alpha_features_available"]:
+            report["anna_su_configured"] = eleven_speech.enabled()
             from backend.feed import push_policy
             report["push_policy"] = push_policy.VERSION
             report["push_cadence"] = push_service.five_daily.VERSION
