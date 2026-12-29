@@ -88,3 +88,25 @@ def test_no_redirect_or_retry(isolated):
     with pytest.raises(SystemExit, match="HTTP 302"):
         probe.check(env)
     assert len(calls) == 1
+
+
+def test_explicit_preview_selector_requires_matching_checkout_and_isolated_settings(isolated, monkeypatch):
+    env, _, calls = isolated
+    sha = env["VERCEL_GIT_COMMIT_SHA"]
+    env = {k: v for k, v in env.items() if not k.startswith("VERCEL_")}
+    env.update(NURI_ALPHA_VOICE="anna_su", NURI_VOICE_CHECK_SHA=probe.PREVIEW_SCOPE + sha)
+    monkeypatch.setattr(probe, "checked_out_sha", lambda: "c" * 40)
+    probe.check(env)
+    monkeypatch.setattr(probe, "checked_out_sha", lambda: sha)
+    for k, v in {
+        "VERCEL_ENV": "production", "VERCEL_GIT_REPO_OWNER": "other",
+        "VERCEL_GIT_REPO_SLUG": "other", "VERCEL_GIT_COMMIT_REF": "main",
+        "VERCEL_GIT_COMMIT_SHA": "b" * 40, "NURI_ALPHA_FEATURES": "0",
+        "NURI_ALPHA_VOICE": "", "SUPABASE_URL": "https://else.invalid",
+        "NURI_VOICE_CHECK_SHA": "other:" + sha,
+    }.items():
+        with pytest.raises(SystemExit):
+            probe.check({**env, k: v})
+    assert not calls
+    probe.check(env)
+    assert len(calls) == 1

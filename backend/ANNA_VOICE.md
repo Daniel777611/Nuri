@@ -6,7 +6,11 @@ never package it in a client or copy it from another project. Select the library
 voice Anna Su – Trustworthy, Clear and Natural (r6qgCCGI7RWKXCagm158).
 Confirm the subscription and API entitlement using a short synthetic line.
 In the international Alpha preview, set NURI_VOICE_CHECK_SHA to a single
-reviewed 40-character commit when validating a new key. Only a build of
+reviewed 40-character commit when validating a new key. For builders with no
+injected Git metadata, first verify the dashboard environment, branch, repository
+and Git SHA, then prefix the SHA with `ordashtech/nuri:preview:Testing-Backend-Alpha:`
+in the Preview branch override only. This mode also requires the actual Git
+checkout, isolated database, Alpha flag and selected voice. Only a build of
 that exact commit runs the short fixed Chinese check (one billable call per
 matching build; clear the selector before a redeploy). Check the preflight
 result before allowing client rollout. NURI_ALPHA_VOICE=anna_su advertises

@@ -12,6 +12,12 @@ from urllib.parse import urlsplit
 from backend import eleven_wire as wire
 
 
+# The dashboard may scope a selector to this exact Preview branch even when
+# its builder does not inject VERCEL_GIT_*. Only that explicit selector format
+# authorizes using the checkout as independent proof of the reviewed commit.
+PREVIEW_SCOPE = "ordashtech/nuri:preview:Testing-Backend-Alpha:"
+
+
 def checked_out_sha():
     try:
         return subprocess.check_output(
@@ -23,21 +29,32 @@ def checked_out_sha():
 
 
 def check(env):
-    sha = env.get("NURI_VOICE_CHECK_SHA", "").strip()
-    if not sha:
+    selection = env.get("NURI_VOICE_CHECK_SHA", "").strip()
+    if not selection:
         print("Alpha voice preflight: not selected")
         return
-    actual = env.get("VERCEL_GIT_COMMIT_SHA", "").strip() or checked_out_sha()
+    scoped = selection.startswith(PREVIEW_SCOPE)
+    sha = selection[len(PREVIEW_SCOPE):] if scoped else selection
+    if not re.fullmatch("[0-9a-f]{40}", sha):
+        raise SystemExit("Alpha voice preflight: invalid selector")
+    injected = env.get("VERCEL_GIT_COMMIT_SHA", "").strip()
+    actual = checked_out_sha() if scoped or not injected else injected
     if not re.fullmatch("[0-9a-f]{40}", actual):
         raise SystemExit("Alpha voice preflight: missing Git revision")
     if sha != actual:
         print("Alpha voice preflight: another revision selected")
         return
+    def matches(name, expected):
+        value = env.get(name, "")
+        return (scoped and not value) or value == expected
+
     checks = {
-        "preview": env.get("VERCEL_ENV") == "preview",
-        "branch": env.get("VERCEL_GIT_COMMIT_REF") == "Testing-Backend-Alpha",
-        "owner": env.get("VERCEL_GIT_REPO_OWNER", "").lower() == "daniel777611",
-        "repository": env.get("VERCEL_GIT_REPO_SLUG", "").lower() == "nuri",
+        "revision": not injected or injected == actual,
+        "preview": matches("VERCEL_ENV", "preview"),
+        "branch": matches("VERCEL_GIT_COMMIT_REF", "Testing-Backend-Alpha"),
+        "owner": matches("VERCEL_GIT_REPO_OWNER", "Daniel777611"),
+        "repository": matches("VERCEL_GIT_REPO_SLUG", "Nuri"),
+        "provider": not scoped or env.get("NURI_ALPHA_VOICE") == "anna_su",
         "alpha": env.get("NURI_ALPHA_FEATURES") == "1",
         "database": env.get("SUPABASE_URL", "").rstrip("/") == "https://kyxnnrmyzmdutqylsxpw.supabase.co",
         "voice": bool(env.get("ELEVENLABS_API_KEY", "").strip()),
