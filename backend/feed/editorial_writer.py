@@ -129,19 +129,26 @@ def _numbers_supported(copy: str, evidence: str) -> bool:
 
 
 def _validate(data: object, sources: list[dict], content_type: str, locale: str) -> dict | None:
+    def reject(rule, position=0):
+        execution_trace.emit("写作校验拦截", "skip", reason=rule, template=content_type, position=position)
+        return None
+
     # A provider can ignore response_format. Never silently discard a status,
     # review decision or publication claim outside the editorial draft schema.
     if not isinstance(data, dict) or not data.keys() <= SCHEMA["properties"].keys():
-        return None
+        return reject("顶层字段不合规")
     title, summary = _text(data.get("title"), 120), _text(data.get("summary"), 480)
     script = _text(data.get("podcast_script"), 2400)
     blocks = data.get("blocks")
+    execution_trace.emit("写作版型检查", "info", template=content_type, has_title=bool(title),
+                         has_summary=bool(summary), has_script=bool(script),
+                         blocks=len(blocks) if isinstance(blocks, list) else -1, sources=len(sources))
     if not title or not summary or not script or not isinstance(blocks, list) or not 1 <= len(blocks) <= 20:
-        return None
+        return reject("标题摘要脚本或段数不合规")
     supplied_subtype = data.get("subtype")
     has_subtype = "subtype" in data
     if has_subtype and supplied_subtype is not None and not isinstance(supplied_subtype, str):
-        return None
+        return reject("子型字段格式不符")
     if content_type in SUBTYPES:
         # Old drafts had neither subtype nor headings. Infer the layout only
         # for that legacy shape; new model drafts must declare their subtype.
@@ -150,21 +157,21 @@ def _validate(data: object, sources: list[dict], content_type: str, locale: str)
             if content_type == "U1" else "synthesis"
         )
         if subtype not in SUBTYPES[content_type]:
-            return None
+            return reject("不支持的文章子型")
     elif supplied_subtype is not None:
-        return None
+        return reject("非图文不应含子型")
     else:
         subtype = None
     if locale == "en" and not re.search(r"[A-Za-z]", title + summary):
-        return None
+        return reject("英文版缺英文")
     if locale != "en" and not re.search(r"[\u3400-\u9fff]", title + summary):
-        return None
+        return reject("中文版缺中文")
     output, used, ids, chapters = [], set(), set(), set()
     headings = {}
     for position, block in enumerate(blocks):
         if (not isinstance(block, dict)
                 or not block.keys() <= SCHEMA["properties"]["blocks"]["items"]["properties"].keys()):
-            return None
+            return reject("段落字段不合规", position + 1)
         bid, text, kind = block.get("block_id"), _text(block.get("text"), 1200), block.get("kind")
         indices, quotes = block.get("source_indices"), block.get("evidence_quotes")
         if (not isinstance(bid, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", bid)
@@ -174,68 +181,68 @@ def _validate(data: object, sources: list[dict], content_type: str, locale: str)
                 or any(type(i) is not int or i < 0 or i >= len(sources) for i in indices)
                 or len(indices) != len(set(indices))
                 or not isinstance(quotes, list)):
-            return None
+            return reject("段落标识类型正文或来源索引不合规", position + 1)
         cited = set()
         for evidence in quotes:
             if (not isinstance(evidence, dict)
                     or not evidence.keys() <= SCHEMA["properties"]["blocks"]["items"]["properties"]["evidence_quotes"]["items"]["properties"].keys()):
-                return None
+                return reject("引句结构异常", position + 1)
             index, quote = evidence.get("source_index"), evidence.get("quote")
             if (type(index) is not int or index not in indices or index in cited
                     or not isinstance(quote, str) or not 8 <= len(quote.strip()) <= 180
                     or quote.strip() not in sources[index]["text"]):
-                return None
+                return reject("引句来源编号长度或逐字匹配失败", position + 1)
             cited.add(index)
         if cited != set(indices):
-            return None
+            return reject("引句没有覆盖每一处来源", position + 1)
         if not _numbers_supported(text, " ".join(sources[i]["text"] for i in indices)):
-            return None
+            return reject("段内数值缺少依据", position + 1)
         chapter_id, chapter_title = block.get("chapter_id"), block.get("chapter_title")
         heading = block.get("heading")
         image_requested = block.get("image_requested", False)
         if (content_type in {"U1", "U2"}
                 and ((kind == "intro" and position != 0)
                      or (kind == "caution" and position != len(blocks) - 1))):
-            return None
+            return reject("引言或提醒位置不合规", position + 1)
         if (type(image_requested) is not bool or (image_requested and not (
                 (position == 0 and kind == "intro") or
                 (content_type == "U2" and kind == "section" and isinstance(chapter_id, str)
                  and chapter_id not in chapters)))
                 or (block["image_required"] and image_requested)):
-            return None
+            return reject("可选图位置或标记冲突", position + 1)
         if content_type == "U1" and kind == "step":
             if subtype != "visual_steps" or not block["image_required"]:
-                return None
+                return reject("步骤图位缺失或子型不符", position + 1)
             if heading is None and not has_subtype:
                 # Legacy drafts did not have a heading field. Use the first
                 # clause of their own sourced step, never invent a new claim.
                 heading = re.split(r"[，,。.!?？；;:]", text, maxsplit=1)[0]
             heading = _text(heading, 100)
             if not heading:
-                return None
+                return reject("步骤缺少标题", position + 1)
         elif heading not in (None, ""):
-            return None
+            return reject("非步骤不应设置步骤标题", position + 1)
         if block["image_required"] and (content_type != "U1" or kind != "step"):
-            return None
+            return reject("非步骤不应要求强制插图", position + 1)
         if content_type == "U2" and kind == "section":
             if not isinstance(chapter_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", chapter_id):
-                return None
+                return reject("章节编号不合规", position + 1)
             if chapter_id in chapters:
                 if (output[-1].get("chapter_id") != chapter_id
                         or chapter_title not in (None, "", headings[chapter_id])):
-                    return None
+                    return reject("章节不连续或标题不一致", position + 1)
                 chapter_title = None
             else:
                 chapter_title = _text(chapter_title, 100)
                 if not chapter_title:
-                    return None
+                    return reject("章节缺标题", position + 1)
                 headings[chapter_id] = chapter_title
                 chapters.add(chapter_id)
         elif chapter_id is not None or chapter_title is not None:
-            return None
+            return reject("非章节不应设置章节字段", position + 1)
         elif content_type == "U2" and ((kind == "summary" and position != len(blocks) - 1)
                                        or (kind == "intro" and chapters)):
-            return None
+            return reject("小结或引言顺序错误", position + 1)
         ids.add(bid)
         used.update(indices)
         item = {"block_id": bid, "kind": kind, "text": text,
@@ -245,15 +252,20 @@ def _validate(data: object, sources: list[dict], content_type: str, locale: str)
             item["heading"] = heading
         if kind == "section":
             item.update(chapter_id=chapter_id, chapter_title=chapter_title)
+        execution_trace.emit("段落与引用校验", "ok", position=position + 1, kind=kind,
+                             sources=len(indices), quotes=len(quotes), characters=len(text),
+                             requires_image=block["image_required"], requests_image=image_requested)
         output.append(item)
     if not _numbers_supported(" ".join((title, summary, script)), " ".join(sources[i]["text"] for i in used)):
-        return None
+        return reject("标题摘要或脚本数字缺少依据")
     if (content_type == "U1" and subtype == "visual_steps" and not any(row["kind"] == "step" for row in output)
             or content_type == "U1" and subtype == "quick_tip" and not any(row["kind"] == "tip" for row in output)
             or content_type == "U2" and (not chapters or output[-1]["kind"] != "summary")
             or content_type == "U6" and not any(row["kind"] == "activity" for row in output)
             or len(sources) > 1 and len(used) < 2):
-        return None
+        return reject("缺少必要版型结构或来源覆盖不足")
+    execution_trace.emit("文稿与引用校验", "ok", chapters=len(chapters), blocks=len(output),
+                         sources=len(used), template=content_type)
     return {"title": title, "summary": summary, "subtype": subtype,
             "blocks": output, "podcast_script": script}
 

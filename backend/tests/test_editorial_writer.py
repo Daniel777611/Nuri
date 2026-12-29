@@ -79,6 +79,22 @@ def _write(**kwargs):
     return asyncio.run(writer.write_edition(**args))
 
 
+def test_trace_pinpoints_position_without_logging_text_or_model_fields(fake, monkeypatch):
+    calls = []
+    monkeypatch.setattr(writer.execution_trace, "emit", lambda *a, **kw: calls.append((a, kw)))
+    client, _ = fake
+    assert _write()
+    assert any(a[0] == "段落与引用校验" and kw["position"] == 1 for a, kw in calls)
+    client.data["blocks"][0]["evidence_quotes"][0]["quote"] = "not present in any source"
+    assert _write() is None
+    assert any(a[0] == "写作校验拦截" and kw["position"] == 1 and "逐字" in kw["reason"] for a, kw in calls)
+    client.data["blocks"] = []
+    assert _write() is None
+    assert any(a[0] == "写作版型检查" and kw["blocks"] == 0 for a, kw in calls)
+    assert all(value not in repr(calls) for value in (
+        "not present in any source", QUOTE_A, SOURCES[0]["url"], client.data["title"]))
+
+
 def test_one_configured_async_model_call_with_grounded_multisource_output(fake):
     client, usage = fake
     original = deepcopy(SOURCES)
