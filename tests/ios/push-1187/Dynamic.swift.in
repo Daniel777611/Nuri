@@ -1,0 +1,151 @@
+// Runs inside the isolated AlphaForYou.swift compilation unit. The home and
+// reader must already have opened the real synthetic shapeU2Snake detail.
+private extension ForYouDetail {
+    @MainActor
+    func checkDynamicPicks() throws -> String {
+        typealias F = RouteFixture
+        typealias Row = RouteFixture.Row
+        enum Failure: Error {
+            case shape, heading, sectionText, duration, deepLabel, cover, version, synopsis
+            case deliveryRepeat, recycledRepeat, discovery, duplicate, changedText, sameDay, saved, differentAccount, activity, privacy
+        }
+        let zh = ForYouLanguage("zh-CN")
+        func read(_ row: Row, kind: ForYouKind = .personalized,
+                  context: ForYouReference? = nil) throws -> ForYouArticle? {
+            let bytes = try JSONSerialization.data(withJSONObject: row)
+            let wire = try JSONDecoder().decode(ForYouWireCard.self, from: bytes)
+            return service.article(wire, kind: kind, context: context)
+        }
+        let delivery = "今天就能做：把“语言与沟通”变成一个日常小练习"
+        let specific = "一起拼纸火车的三个办法"
+        var preview = F.peerCard()
+        preview["title"] = specific
+        preview["delivery_title"] = delivery
+        guard let guide = try read(preview), guide.item.title == specific else { throw Failure.heading }
+        guard guide.item.displayLabel(zh) == "图文导读" else { throw Failure.synopsis }
+
+        // Exactly 1,000 Chinese body characters, not counting intro, headings
+        // or conclusion. No model generation or external text is involved.
+        var row = F.card()
+        guard var blocks = row["blocks"] as? [Row], blocks.count == 14 else { throw Failure.shape }
+        let tokens = ["橙","黄","绿","青","蓝","紫","灰","白","金","银","粉","红"]
+        var expected: [String] = []
+        for i in tokens.indices {
+            let text = "这是" + tokens[i] + "色的车厢。"
+            let length = i < 4 ? 84 : 83
+            let body = String(String(repeating: text, count: 12).prefix(length))
+            expected.append(body)
+            blocks[i + 1]["text"] = body
+        }
+        row["blocks"] = blocks
+        row["delivery_title"] = delivery
+        row["reading_minutes"] = 1
+        guard expected.joined().count == 1_000, let full = try read(row),
+              full.item.title == F.name, full.orderedReading, full.item.reference.edition != nil
+        else { throw Failure.shape }
+        let paragraphs = full.sections.filter { $0.role == "section" }
+        guard paragraphs.map({ $0.body }) == expected,
+              chapters(full).map({ $0.count }) == [3,3,4,2],
+              full.sections.allSatisfy({ !$0.links.isEmpty }),
+              full.sections.last?.body == F.ending, full.links.count == 3
+        else { throw Failure.sectionText }
+        guard (full.readingMinutes ?? 0) >= 3, full.item.shelfMinutes == full.readingMinutes
+        else { throw Failure.duration }
+        guard full.item.displayLabel(zh) == "深度图文" else { throw Failure.deepLabel }
+        guard full.figures.count == 1, full.sections.first?.figures.first?.cover == true,
+              paragraphs.allSatisfy({ $0.figures.isEmpty }) else { throw Failure.cover }
+        var revised = row
+        revised["content_version"] = "next"
+        guard try read(revised, context: full.item.reference) == nil else { throw Failure.version }
+        var restricted = row
+        restricted["publishable"] = false
+        guard try read(restricted) == nil else { throw Failure.privacy }
+
+        let calendar = Calendar.current
+        let now = calendar.startOfDay(for: Date()).addingTimeInterval(3600)
+        let yesterday = calendar.startOfDay(for: now).addingTimeInterval(-1)
+        var seen = full.item
+        seen.seenAt = yesterday
+        var alternate = row
+        alternate["id"] = "new-row"
+        alternate["title"] = "另一个标题"
+        alternate["recommendation_id"] = "new-recommendation"
+        alternate["content_id"] = "new-content"
+        guard let copy = try read(alternate)?.item, copy.id != seen.id,
+              let key = seen.contentFingerprint, copy.contentFingerprint == key
+        else { throw Failure.duplicate }
+        var history = ForYouHistory()
+        history.recent = [seen]
+        guard history.freshPicks([copy], at: now).isEmpty else { throw Failure.duplicate }
+        var different = row
+        different["id"] = "another-row"
+        different["content_id"] = "different-content"
+        different["recommendation_id"] = "other-recommendation"
+        blocks[1]["text"] = "今天来画折纸小船，轮流为它选择停靠的地方。"
+        different["blocks"] = blocks
+        guard let changed = try read(different)?.item, changed.contentFingerprint != key,
+              history.freshPicks([copy, changed], at: now).map({ $0.id }) == [changed.id]
+        else { throw Failure.changedText }
+        guard ForYouHistory().freshPicks([copy], at: now).first?.id == copy.id
+        else { throw Failure.differentAccount }
+        seen.seenAt = now
+        history.recent = [seen]
+        guard history.freshPicks([seen], at: now).first?.id == seen.id else { throw Failure.sameDay }
+        history.saved = [copy]
+        guard history.freshPicks([seen,copy], at: now).map({ $0.id }) == [copy.id],
+              history.saved.first?.reference.link().key == copy.reference.link().key
+        else { throw Failure.saved }
+
+        let event: Row = [
+            "id":"meeting", "title":"折纸工作坊", "kind":"dated_event", "event_source_verified":true,
+            "source_url":"https://events.offline.invalid/origami", "starts_at":"2032-01-15T12:00:00Z",
+            "ends_at":"2032-01-15T13:00:00Z", "start_date":"2032-01-15", "time_zone":"UTC",
+            "venue_name":"示例馆", "address":"Demo", "age_label":"Adults",
+            "match_reason":"示例", "description":"示例活动", "summary":"折纸活动"
+        ]
+        guard var activity = try read(event, kind: .localActivity)?.item else { throw Failure.activity }
+        activity.seenAt = yesterday
+        history.recent = [activity]
+        guard history.freshPicks([activity], at: now).first?.id == activity.id else { throw Failure.activity }
+
+        // A synopsis-only delivery and a full reader can share the same edition.
+        var notice = seen
+        notice.seenAt = yesterday
+        notice.deliveryID = "sample-delivery"
+        notice.contentFingerprint = nil
+        var delivered = ForYouHistory()
+        delivered.deliveries = [notice]
+        guard delivered.freshPicks([seen], at: now).isEmpty else { throw Failure.deliveryRepeat }
+        var past = seen
+        past.seenAt = calendar.date(byAdding: .day, value: -16, to: now)!
+        var recycled = ForYouHistory()
+        recycled.recent = [past]
+        guard !recycled.freshPicks([seen], at: now).isEmpty else { throw Failure.sameDay }
+        past.lastRecommendedAt = yesterday
+        recycled.remember([past])
+        guard recycled.freshPicks([seen], at: now).isEmpty else { throw Failure.recycledRepeat }
+        var legacy = guide.item
+        legacy.image = URL(string: "https://media.offline.invalid/earlier")
+        var replacement = legacy
+        replacement.image = nil
+        replacement.contentFingerprint = "changed"
+        var reused = ForYouHistory()
+        reused.remember([legacy])
+        reused.remember([replacement])
+        guard reused.recent.first?.image == nil, replacement.supplementing(from: legacy).image == nil
+        else { throw Failure.cover }
+        var library = preview
+        library["headline_source"] = "category_fallback"
+        library["resources"] = [["kind":"article", "title":"具体标题", "url":"https://texts.offline.invalid/article"]]
+        guard try read(library)?.item.title == "具体标题" else { throw Failure.heading }
+        guard Set(PushEditorialTopic.discovery(on: now).prefix(3).map(\.id)).isDisjoint(
+              with: PushEditorialTopic.discovery(on: yesterday).prefix(3).map(\.id)) else { throw Failure.discovery }
+
+        var privateItem = full.item
+        privateItem.sessionCover = Data("synthetic-private-cover".utf8)
+        let roundTrip = try JSONDecoder().decode(ForYouItem.self, from: JSONEncoder().encode(privateItem))
+        guard roundTrip.sessionCover == nil, roundTrip.reference.edition == full.item.reference.edition
+        else { throw Failure.privacy }
+        return "dynamic=ok body=1000 minutes=\(full.readingMinutes ?? 0) titles+labels=ok cross-day+same-day+changed+saved+activity=ok cover+edition+privacy=ok"
+    }
+}
