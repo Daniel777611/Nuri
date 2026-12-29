@@ -1667,7 +1667,8 @@ def _log_slow_stage(stage: str):
             print(f"[perf] daily_post stage={stage} duration_ms={elapsed_ms}")
 
 
-async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[datetime] = None, locale: Optional[str] = None) -> dict:
+async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[datetime] = None,
+                         locale: Optional[str] = None, retry_empty: bool = False) -> dict:
     """Today's card for this parent, generating it on the first request of
     their day. The answer is always a state the home screen can render."""
     now = now or _now()
@@ -1709,7 +1710,7 @@ async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[
 
     if row and not pulled:
         wait = _retry_after(row, now)
-        if wait is not None:
+        if wait is not None and not (retry_empty and row.get("status") == "empty"):
             state = "pending" if row.get("status") == "pending" else "empty"
             return {**base, "state": state, "retry_after_s": 5 if state == "pending" else wait}
     try:
@@ -1743,15 +1744,19 @@ async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[
             print(f"[warn] daily post save failed: {type(exc).__name__}")
             return False
 
+    from backend import execution_trace as xt
+    xt.emit("图文生成占位", "ok", retry_empty=retry_empty)
     spent = search_pool.start_counting()
     try:
         with _log_slow_stage("generation"):
             card, plan = await _generate(user_id, children, profile, day, store, now)
     except Exception as exc:
+        xt.emit("图文生成", "error", error=type(exc).__name__, searches=spent[0])
         print(f"[warn] daily post generation failed: {type(exc).__name__}")
         await finish(status="failed", error=generation_error(exc), queries={"searches": spent[0]})
         return {**base, "state": "empty", "retry_after_s": FAILED_RETRY_S}
 
+    xt.emit("图文生成", "ok" if card else "skip", searches=spent[0], has_plan=bool(plan))
     queries = ({"zh": plan.query_zh, "en": plan.query_en, "why": plan.why, "searches": spent[0],
                 **push_policy.receipt(plan, card)}
                if plan else None)

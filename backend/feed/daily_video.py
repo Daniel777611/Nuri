@@ -846,6 +846,7 @@ async def _profile(user_id: str) -> tuple[dict, list[dict], str]:
 
 async def get_daily_video(
     user_id: str, tz_name: Optional[str], *, now: Optional[datetime] = None, locale: Optional[str] = None,
+    retry_empty: bool = False,
 ) -> dict:
     """Today's video for this parent, generating it on the first request of
     their day. Always a state the home screen can render."""
@@ -885,7 +886,7 @@ async def get_daily_video(
         return {**base, "state": "ready", "card": public_card(row, nickname=nickname, locale=locale)}
     if row:
         wait = dp._retry_after(row, now)
-        if wait is not None:
+        if wait is not None and not (retry_empty and row.get("status") == "empty"):
             state = "pending" if row.get("status") == "pending" else "empty"
             return {**base, "state": state, "retry_after_s": 5 if state == "pending" else wait}
     try:
@@ -915,11 +916,15 @@ async def get_daily_video(
 
     spent = search_pool.start_counting()
     try:
+        from backend import execution_trace as xt
+        xt.emit("视频生成占位", "ok", retry_empty=retry_empty)
         card, plan = await _generate(user_id, children, profile, day, store, now)
     except Exception as exc:
+        xt.emit("视频生成", "error", error=type(exc).__name__, searches=spent[0])
         print(f"[warn] daily video generation failed: {type(exc).__name__}")
         await finish(status="failed", error=dp.generation_error(exc), queries={"searches": spent[0]})
         return {**base, "state": "empty", "retry_after_s": dp.FAILED_RETRY_S}
+    xt.emit("视频生成", "ok" if card else "skip", searches=spent[0], has_plan=bool(plan))
     queries = None
     if plan:
         query_zh, query_en = video_queries(plan)

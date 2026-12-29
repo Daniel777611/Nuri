@@ -13,7 +13,7 @@ from hashlib import sha256
 import anyio
 from PIL import Image, ImageOps
 
-from backend import runtime, llm_usage
+from backend import runtime, llm_usage, execution_trace as xt
 
 # Frame sizes in the Nuri push UX file, not source-media dimensions.
 FRAMES = {"intro": (338, 251), "step": (339, 226), "chapter": (338, 251), "podcast": (128, 128),
@@ -253,7 +253,21 @@ async def attach(blocks: list[dict], template: str, *, title="", edition=None, o
         image = await _once(owner, context, caption(edition, block, slot), slot)
         return dict(image, context=context) if image else None
 
-    images = await asyncio.gather(*(pick(b, slot) for b, slot in slots))
+    async def traced_pick(position, block, slot):
+        started = time.monotonic()
+        xt.emit("图位选材", "start", position=position+1, role=slot,
+                required=position < len(required), model=public_model())
+        try:
+            asset = await pick(block, slot)
+        except Exception as exc:
+            xt.emit("图位选材", "error", position=position+1, role=slot, error=type(exc).__name__)
+            raise
+        xt.emit("图位选材", "ok" if asset else "skip", position=position+1, role=slot,
+                source=("original" if asset.get("origin") == "original" else "generated") if asset else "missing",
+                elapsed_ms=int(1000*(time.monotonic()-started)))
+        return asset
+
+    images = await asyncio.gather(*(traced_pick(i, b, slot) for i, (b, slot) in enumerate(slots)))
     assets, seen = [], set()
     for i, ((block, slot), asset) in enumerate(zip(slots, images)):
         if asset and asset.get("origin") == "original":
@@ -277,4 +291,5 @@ async def attach(blocks: list[dict], template: str, *, title="", edition=None, o
                 return None
             continue
         assets.append(art)
+    xt.emit("图位绑定与验图", "ok", count=len(assets), required=len(required))
     return assets

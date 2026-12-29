@@ -79,7 +79,9 @@ def valid_edition(edition, sources):
 async def _choose(role, model, task, candidates, limit):
     """The model may select eligible indices; it can never expand scope."""
     if not candidates or not runtime.aoai:
+        execution_trace.emit("AI选材", "skip", role=role, count=len(candidates or []))
         return []
+    execution_trace.emit("AI选材", "start", role=role, model=model, count=len(candidates), limit=limit)
     started = time.monotonic()
     try:
         response = await runtime.aoai.with_options(timeout=9, max_retries=0).chat.completions.create(
@@ -91,9 +93,13 @@ async def _choose(role, model, task, candidates, limit):
                                 duration_ms=int((time.monotonic() - started) * 1000))
         picks = json.loads(response.choices[0].message.content)["indices"]
         if not isinstance(picks, list) or any(type(i) is not int or not 0 <= i < len(candidates) for i in picks):
+            execution_trace.emit("AI选材", "error", role=role, reason="invalid_selection")
             return []
-        return list(dict.fromkeys(picks))[:limit]
-    except Exception:
+        selected = list(dict.fromkeys(picks))[:limit]
+        execution_trace.emit("AI选材", "ok" if selected else "skip", role=role, selected=len(selected))
+        return selected
+    except Exception as exc:
+        execution_trace.emit("AI选材", "error", role=role, error=type(exc).__name__)
         return []
 
 
@@ -151,6 +157,8 @@ async def collect(plan, rows, locale, exclude, now, *, allow_web, minimum=2):
                 continue
             seen.add(key)
             sources.append(src)
+    execution_trace.emit("已审与搜索来源过滤", "ok" if len(sources) >= minimum else "skip",
+                         reviewed=len(reviewed), web=len(web), remaining=len(sources), minimum=minimum)
     if len(sources) < minimum:
         return [], {}
     options = [{"topic": ds.topic_of(plan, locale), "host": urlsplit(s.url).hostname,
@@ -181,6 +189,8 @@ async def compile_card(plan, rows, locale, exclude, standing, now, *, allow_web,
             if not problem and template == "U2" and edition.get("subtype") != "experience" and len(
                     {i for b in edition["blocks"] for i in b["source_indices"]}) < 2:
                 problem = "insufficient_sources"
+        execution_trace.emit("文稿质量检查", "ok" if not problem else "skip", reason=problem or "validated",
+                             attempt=attempt+1, template=template)
         if not problem:
             break
         execution_trace.emit("图文质量检查", "skip", reason=problem, count=len(sources))

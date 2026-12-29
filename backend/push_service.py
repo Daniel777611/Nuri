@@ -264,6 +264,7 @@ async def _generate_care_event_impl(
             xt.emit("关怀候选", "error", reason="policy_unavailable", error=type(exc).__name__)
             return None
     signals = await anyio.to_thread.run_sync(lambda: care.latest_signals(sb, uid, now=now))
+    xt.emit("关怀信号读取", "ok", has_signals=not signals.is_empty())
     if signals.is_empty():
         xt.emit("关怀候选", "skip", reason="no_signals")
         return None
@@ -274,14 +275,18 @@ async def _generate_care_event_impl(
         profile, children = await core_family_store.load_profile(uid)
         nickname = (profile or {}).get("nickname", "") or ""
         child_names = [c.get("nickname") or "" for c in children or []]
+        xt.emit("家庭档案读取", "ok", child_count=len(child_names))
     except Exception:
-        pass
+        xt.emit("家庭档案读取", "fallback", reason="unavailable")
 
     prompt = care.build_prompt(signals, nickname)
     title = body = ""
     try:
+        xt.emit("关怀模型生成", "start", model=CARE_MODEL)
         text = await anyio.to_thread.run_sync(lambda: compose_care_text(prompt))
+        xt.emit("关怀模型生成", "ok" if text else "skip", model=CARE_MODEL, chars=len(text or ""))
         title, body = care.parse_completion(care.scrub_names(text, child_names))
+        xt.emit("去姓名与格式校验", "ok" if title and body else "skip")
     except Exception as exc:  # noqa: BLE001 - a failed line must not fail the run
         log.warning("care composition failed: %s", type(exc).__name__)
         xt.emit("关怀写作", "error", reason="model_failed", error=type(exc).__name__)
@@ -613,6 +618,7 @@ def _sent_today(sb: Any, uid: str, prefs: dict, moment: datetime, *, strict=Fals
             sb.table("notification_events")
             .select("id", count="exact", head=True)
             .eq("user_id", uid).in_("status", ["sent", "partial"])
+            .or_("data->>cadence.is.null,data->>cadence.neq.alpha-trial-1229")
             .gte("updated_at", _iso(local_midnight)).execute().count
         )
         if strict and count is None:
@@ -727,6 +733,9 @@ async def dispatch_due_notifications(
             uid, event_id = event["user_id"], event["id"]
             data = event.get("data") or {}
             daily = data.get("cadence") == five_daily.VERSION
+            if data.get("cadence") == "alpha-trial-1229":
+                await _finish(sb, event_id, "cancelled", "daily_schedule_only")
+                continue
             if data.get("test_burst") and push_policy.enabled():
                 await _finish(sb, event_id, "cancelled", "daily_schedule_only")
                 counters["skipped_prefs"] += 1

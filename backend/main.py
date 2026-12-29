@@ -8534,13 +8534,17 @@ async def internal_alpha_local_activities_tick(
             return {"ok": True, "state": "paused"}
         if not push_apns.configured():
             return {"ok": True, "state": "apns_unconfigured"}
-        from backend.feed import supply_worker
+        from backend.feed import alpha_push_trial, supply_worker
         started = time.monotonic()
-        result = await push_service.five_daily.tick(sb, datetime.now(timezone.utc))
-        counts = await push_service.dispatch_due_notifications(sb, batch_size=30, scope="alpha_daily")
-        if supply_worker.enabled():
-            await supply_worker.prebuild(sb, datetime.now(timezone.utc), started=started)
-        return {**result, **counts}
+        async def routine():
+            result = await push_service.five_daily.tick(sb, datetime.now(timezone.utc))
+            counts = await push_service.dispatch_due_notifications(sb, batch_size=30, scope="alpha_daily")
+            if supply_worker.enabled():
+                await supply_worker.prebuild(sb, datetime.now(timezone.utc), started=started)
+            return {**result, **counts}
+
+        normal, _ = await asyncio.gather(routine(), alpha_push_trial.tick(sb, datetime.now(timezone.utc)))
+        return normal
     if body.action == "dispatch_community":
         if not scheduled:
             return {"ok": True, "state": "paused"}

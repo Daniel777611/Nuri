@@ -23,6 +23,10 @@ PARENT_B = {"X-Test-Parent": "family-b"}
 
 
 class FixtureQuery:
+    def or_(self, expression):
+        assert expression == "data->>cadence.is.null,data->>cadence.neq.alpha-trial-1229"
+        return self._filter("data->>cadence", lambda v: v != "alpha-trial-1229")
+
     def __init__(self, rows, table):
         self.rows = rows
         self.table = table

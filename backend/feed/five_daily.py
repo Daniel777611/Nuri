@@ -179,7 +179,8 @@ def content_conflict(item, rows, now):
 
 
 def too_close(rows, now):
-    return any(row["status"] in {"sent", "partial"} and
+    return any((row.get("data") or {}).get("cadence") != "alpha-trial-1229" and
+               row["status"] in {"sent", "partial"} and
                (policy.moment(row.get("updated_at")) or now) > now - GAP for row in rows)
 
 
