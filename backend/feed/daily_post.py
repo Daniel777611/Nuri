@@ -72,7 +72,7 @@ REPEAT_WINDOW_DAYS = 60
 
 #: A generation that has not finished in this long crashed; the next request
 #: may take the day over.
-PENDING_STALE_S = 120
+PENDING_STALE_S = 330  # outlive the 300s serverless invocation, including artwork
 #: After this long, generation tries no further plan. Home waits 60 s for the
 #: request that generates, so the last plan has to start well before that.
 GENERATION_BUDGET_S = 40
@@ -89,7 +89,8 @@ def enabled() -> bool:
     raw = os.getenv("DAILY_POST_ENABLED")
     if raw is not None and raw.strip().lower() in {"0", "false", "no", "off"}:
         return False
-    return bool(runtime.oai) and bool(os.getenv("TAVILY_API_KEY"))
+    return bool(runtime.oai) and (bool(os.getenv("TAVILY_API_KEY"))
+                                  or push_policy.catalog_mode() in {"dual", "reviewed"})
 
 
 # ── Post URLs ────────────────────────────────────────────────────────────────
@@ -1604,7 +1605,7 @@ class DailyPostStore:
         """Take over a stale or retryable row. Conditional on nobody having
         touched it since it was read, so only one retry runs."""
         res = self.sb.table(self.table).update({"status": "pending", "updated_at": now.isoformat()}) \
-            .eq("id", row["id"]).eq("updated_at", row["updated_at"]).execute()
+            .eq("id", row["id"]).eq("status", row["status"]).eq("updated_at", row["updated_at"]).execute()
         return bool(res.data)
 
     def mark(self, user_id: str, row_id: str, column: str, now: datetime) -> bool:
@@ -1620,7 +1621,7 @@ class DailyPostStore:
 
     def finish(self, row_id: str, *, status: str, now: datetime, card: Optional[dict] = None,
                basis: Optional[str] = None, queries: Optional[dict] = None, error: str = "") -> None:
-        self.sb.table(self.table).update({
+        result = self.sb.table(self.table).update({
             "status": status,
             "card": card,
             "source_url": (card or {}).get("source_url"),
@@ -1629,10 +1630,20 @@ class DailyPostStore:
             "query": queries,
             "error": error[:500] or None,
             "updated_at": now.isoformat(),
-        }).eq("id", row_id).execute()
+        }).eq("id", row_id).eq("status", "pending").eq("updated_at", now.isoformat()).execute()
+        if not result.data:
+            raise RuntimeError("daily_claim_lost")
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────
+
+def generation_error(exc: Exception) -> str:
+    """Retain operational codes, never the provider body, URL or query."""
+    if isinstance(exc, search_budget.SearchBudgetSpent):
+        return "SearchBudgetSpent: search limit"
+    match = re.match(r"tavily HTTP ([0-9]{3})\b", str(exc))
+    return type(exc).__name__ + (f": HTTP {match[1]}" if match else "")
+
 
 def _retry_after(row: dict, now: datetime) -> Optional[int]:
     """Seconds until this row may be regenerated; None when it may be now."""
@@ -1737,8 +1748,8 @@ async def get_daily_post(user_id: str, tz_name: Optional[str], *, now: Optional[
         with _log_slow_stage("generation"):
             card, plan = await _generate(user_id, children, profile, day, store, now)
     except Exception as exc:
-        print(f"[warn] daily post generation failed: {type(exc).__name__}: {exc}")
-        await finish(status="failed", error=f"{type(exc).__name__}: {exc}", queries={"searches": spent[0]})
+        print(f"[warn] daily post generation failed: {type(exc).__name__}")
+        await finish(status="failed", error=generation_error(exc), queries={"searches": spent[0]})
         return {**base, "state": "empty", "retry_after_s": FAILED_RETRY_S}
 
     queries = ({"zh": plan.query_zh, "en": plan.query_en, "why": plan.why, "searches": spent[0],
@@ -1825,7 +1836,8 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
                     and context.get("state") != "privacy_off" and all(p.decision.get("personal") for p in shortlist))
         choice = (await editorial.prioritize(shortlist))[0] if personal else shortlist[0]
         kind = editorial.reader_template(choice)
-        async with asyncio.timeout(85):
+        # Include source screening, a bounded rewrite and concurrent artwork.
+        async with asyncio.timeout(230):
             card = await editorial.compile_card(choice, catalog, locale, exclude, standing, now,
                                                 allow_web=bool(personal and budget_left), template=kind,
                                                 owner=user_id)
@@ -1850,9 +1862,15 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
                     continue
                 if catalog is not None:
                     summary = await daily_summary.reviewed_summary(catalog, plan, locale, exclude, standing, now)
+                    if (not summary and push_policy.catalog_mode() == "dual"
+                            and plan.shared_search and plan.decision and plan.decision.get("personal")
+                            and context.get("external_research_allowed") is True
+                            and context.get("state") not in {"privacy_off", "unavailable"}):
+                        plan.source, plan.review = "search", ()
+                        summary = await daily_summary.summary_for(plan, locale, exclude, standing, now=now)
                 else:
                     summary = await daily_summary.summary_for(plan, locale, exclude, standing, now=now)
-                xt.emit("整合多源摘要", "ok" if summary else "skip", reviewed=catalog is not None)
+                xt.emit("整合多源摘要", "ok" if summary else "skip", reviewed=plan.source == "reviewed")
             except search_budget.SearchBudgetSpent as exc:
                 refused = exc
                 continue

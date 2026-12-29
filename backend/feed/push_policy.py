@@ -37,16 +37,27 @@ def enabled() -> bool:
 
 
 def catalog_mode() -> str:
-    """Opting into reviewed-only must never turn into a web fallback."""
+    """Use both independent sources only on the confirmed Alpha test target."""
     from backend.nuri_core import reviewed_content
+    from backend.feed import supply_catalog
+
     if not enabled():
         return "search"
-    if not reviewed_content.enabled():
-        return "search" if os.getenv("NURI_REVIEWED_CONTENT_ENABLED") != "1" else "unavailable"
     from backend.feed import reader_delivery
     if reader_delivery.enabled():
         return "reviewed"
-    return "dual" if os.getenv("NURI_PUSH_CATALOG") == "dual" else "reviewed"
+    configured = (os.getenv("NURI_PUSH_CATALOG") or "").strip().lower()
+    reviewed_flag = os.getenv("NURI_REVIEWED_CONTENT_ENABLED")
+    reviewed_ready = supply_catalog.enabled() or reviewed_content.enabled()
+    if configured == "reviewed" or not configured and reviewed_flag == "1":
+        return "reviewed" if reviewed_ready else "unavailable"
+    if configured == "dual":
+        return "dual" if reviewed_ready else "search"
+    if configured or reviewed_flag is not None:
+        return "search"  # Explicit alternative or opt-out never enables a private source.
+    if reviewed_content.enabled():
+        return "reviewed"
+    return "dual" if supply_catalog.enabled() else "search"
 
 
 def fits(text: str, months: int | None) -> bool:
@@ -372,12 +383,24 @@ async def current(uid, row, kind, day, now):
 
 
 async def catalog():
+    from backend.feed import supply_catalog
     from backend.nuri_core import reviewed_content
-    if catalog_mode() == "unavailable":
+    mode = catalog_mode()
+    if mode == "unavailable":
         return []
-    if not (enabled() and reviewed_content.enabled()):
+    if mode == "search":
         return None
-    return await anyio.to_thread.run_sync(reviewed_content.fetch_available)
+    if supply_catalog.enabled():
+        try:
+            return await anyio.to_thread.run_sync(supply_catalog.fetch)
+        except Exception:
+            return []
+    if reviewed_content.enabled():
+        try:
+            return await anyio.to_thread.run_sync(reviewed_content.fetch_available)
+        except Exception:
+            return []
+    return [] if mode == "reviewed" else None
 
 
 def reviewed(rows, plan, locale, now, types):

@@ -436,7 +436,7 @@ async def _protect_personalized_feed_cache(request: Request, call_next):
         re.search(r"/feed/[^/]+/(?:detail|research)$", path)
     )
     is_private_chat = path.startswith(("/api/chat/", "/api/family-plans"))
-    if path == "/admin/execution-traces" or path.startswith("/admin/execution-traces/"):
+    if path in {"/admin/execution-traces", "/admin/content-production"} or path.startswith("/admin/execution-traces/"):
         response.headers["Cache-Control"] = "private, no-store"
         response.headers["Vary"] = "x-admin-key, X-Nuri-Dashboard-Source"
     # Apply on errors too: a gateway or browser must not reuse a signed-out
@@ -8534,8 +8534,12 @@ async def internal_alpha_local_activities_tick(
             return {"ok": True, "state": "paused"}
         if not push_apns.configured():
             return {"ok": True, "state": "apns_unconfigured"}
+        from backend.feed import supply_worker
+        started = time.monotonic()
         result = await push_service.five_daily.tick(sb, datetime.now(timezone.utc))
         counts = await push_service.dispatch_due_notifications(sb, batch_size=30, scope="alpha_daily")
+        if supply_worker.enabled():
+            await supply_worker.prebuild(sb, datetime.now(timezone.utc), started=started)
         return {**result, **counts}
     if body.action == "dispatch_community":
         if not scheduled:
@@ -8716,7 +8720,7 @@ async def discover_nearby_events(body: alpha_nearby_events.NearbyEventsRequest, 
 
 
 app.include_router(api)
-from backend import admin_execution_traces
+from backend import admin_execution_traces, admin_content_production
 
 
 def _trace_dashboard_db(source):
@@ -8726,6 +8730,7 @@ def _trace_dashboard_db(source):
 
 
 app.include_router(admin_execution_traces.make_router(_require_admin, _trace_dashboard_db))
+app.include_router(admin_content_production.make_router(_require_admin, _trace_dashboard_db))
 app.add_middleware(execution_trace.TraceMiddleware)
 app.include_router(admin_content_pool.make_router(_require_admin))
 app.include_router(family_plans.build_router(
@@ -8766,6 +8771,11 @@ async def health(request: Request):
             report["push_slots"] = push_service.five_daily.COUNT
             from backend.feed import editorial
             report["push_catalog"] = push_policy.catalog_mode()
+            from backend.feed import editorial_writer, supply_worker
+            report["push_prebuild"] = supply_worker.enabled()
+            report["push_prebuild_minutes"] = int(supply_worker.LEAD.total_seconds() / 60)
+            report["push_writer_deadline_s"] = editorial_writer._u12_timeout_s()
+            report["push_search_refresh"] = "daily-utc"
             report["push_editorial"] = "dual-reader-v2" if editorial.enabled() else "off"
             report["push_shelf"] = alpha_shelf.VERSION
             report["push_daily_enabled"] = bool(runtime.DAILY_PUSH_ENABLED)

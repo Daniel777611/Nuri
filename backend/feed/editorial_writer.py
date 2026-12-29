@@ -9,16 +9,19 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import math
 import os
 import re
 import time
 from urllib.parse import urlsplit
 
-from backend import llm_usage, runtime
+from backend import execution_trace, llm_usage, runtime
 
 
 MODEL = os.getenv("EDITORIAL_WRITER_MODEL", "gpt-5.5").strip() or "gpt-5.5"
 TIMEOUT_S = float(os.getenv("EDITORIAL_WRITER_TIMEOUT_S", "35"))
+U12_TIMEOUT_DEFAULT_S = 90.0
+U12_TIMEOUT_MAX_S = 100.0
 LOCALES = {"zh-CN": "Simplified Chinese", "zh-TW": "Traditional Chinese", "en": "English"}
 KINDS = {
     "U1": {"intro", "step", "tip", "caution"},
@@ -255,6 +258,15 @@ def _validate(data: object, sources: list[dict], content_type: str, locale: str)
             "blocks": output, "podcast_script": script}
 
 
+def _u12_timeout_s() -> float:
+    """A separate bounded deadline leaves the other templates unchanged."""
+    try:
+        seconds = float(os.getenv("EDITORIAL_WRITER_U12_TIMEOUT_S", str(U12_TIMEOUT_DEFAULT_S)))
+    except ValueError:
+        return U12_TIMEOUT_DEFAULT_S
+    return min(seconds, U12_TIMEOUT_MAX_S) if math.isfinite(seconds) and seconds > 0 else U12_TIMEOUT_DEFAULT_S
+
+
 async def write_edition(*, sources: list[dict], locale: str, content_type: str, topic: str) -> dict | None:
     """Draft one source-backed edition, or return None without publishing it.
 
@@ -265,8 +277,12 @@ async def write_edition(*, sources: list[dict], locale: str, content_type: str, 
     if (cleaned is None or content_type not in KINDS or locale not in LOCALES
             or not isinstance(topic, str) or not 3 <= len(topic.strip()) <= 120
             or "@" in topic or "http" in topic.lower() or runtime.aoai is None):
+        execution_trace.emit("写作结果", "skip", reason="input_rejected", template=content_type)
         return None
     model = MODEL
+    timeout_s = _u12_timeout_s() if content_type in {"U1", "U2"} else TIMEOUT_S
+    model_options = ({"reasoning_effort": "low"}
+                     if content_type in {"U1", "U2"} and model.startswith("gpt-5.5") else {})
     started = time.perf_counter()
     usage, error = None, None
     try:
@@ -290,19 +306,33 @@ async def write_edition(*, sources: list[dict], locale: str, content_type: str, 
                        if content_type == "U1" else
                        "引言、三至五个有独立标题的章节和独立小结，正文共800至1600字。"
                        "展开情境、依据和适用边界，不要把同一建议换词复述。")
-        async with asyncio.timeout(TIMEOUT_S):
-            response = await runtime.aoai.with_options(timeout=TIMEOUT_S, max_retries=0).chat.completions.create(
+        async with asyncio.timeout(timeout_s):
+            response = await runtime.aoai.with_options(timeout=timeout_s, max_retries=0).chat.completions.create(
                 model=model, store=False,
                 messages=[{"role": "system", "content": prompt},
                           {"role": "user", "content": json.dumps({"topic": topic.strip(), "sources": cleaned}, ensure_ascii=False)}],
                 response_format={"type": "json_schema", "json_schema": {
                     "name": "editorial_edition", "strict": True, "schema": SCHEMA,
                 }},
+                **model_options,
             )
         usage = getattr(response, "usage", None)
-        return _validate(json.loads(response.choices[0].message.content or "{}"), cleaned, content_type, locale)
+        result = _validate(json.loads(response.choices[0].message.content or "{}"), cleaned, content_type, locale)
+        if result is None:
+            error = "InvalidStructure"
+            execution_trace.emit("写作结果", "error", reason="invalid_structure", template=content_type)
+        else:
+            execution_trace.emit("写作结果", "ok", reason="validated", template=content_type)
+        return result
     except Exception as exc:
         error = type(exc).__name__
+        if isinstance(exc, TimeoutError) or error in {"APITimeoutError", "ReadTimeout", "ConnectTimeout"}:
+            outcome, reason = "timeout", "deadline_exceeded"
+        elif isinstance(exc, (json.JSONDecodeError, IndexError, KeyError, AttributeError, TypeError)):
+            outcome, reason = "error", "invalid_structure"
+        else:
+            outcome, reason = "error", "provider_failure"
+        execution_trace.emit("写作结果", outcome, reason=reason, template=content_type)
         return None
     finally:
         await llm_usage.arecord("feed.editorial_writer", model, usage=usage, error=error,

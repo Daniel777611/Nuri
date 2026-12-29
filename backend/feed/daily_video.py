@@ -71,8 +71,7 @@ def enabled() -> bool:
         return False
     if os.getenv("TAVILY_API_KEY"):
         return True
-    from backend.nuri_core import reviewed_content
-    return push_policy.enabled() and reviewed_content.enabled()
+    return push_policy.catalog_mode() in {"reviewed", "dual"}
 
 
 class VideoStore(dp.DailyPostStore):
@@ -918,8 +917,8 @@ async def get_daily_video(
     try:
         card, plan = await _generate(user_id, children, profile, day, store, now)
     except Exception as exc:
-        print(f"[warn] daily video generation failed: {type(exc).__name__}: {exc}")
-        await finish(status="failed", error=f"{type(exc).__name__}: {exc}", queries={"searches": spent[0]})
+        print(f"[warn] daily video generation failed: {type(exc).__name__}")
+        await finish(status="failed", error=dp.generation_error(exc), queries={"searches": spent[0]})
         return {**base, "state": "empty", "retry_after_s": dp.FAILED_RETRY_S}
     queries = None
     if plan:
@@ -993,7 +992,10 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
                 refs[vid] = push_policy.review_ref(item)
                 approved.append(Candidate(vid, item["title_zh"], item.get("summary_zh") or "", locale))
             sources.append(("reviewed", approved, refs))
-        if mode in {"search", "dual"}:
+        if mode in {"search", "dual"} and (not push_policy.enabled() or (
+                plan.shared_search and plan.decision and plan.decision.get("personal")
+                and context.get("external_research_allowed") is True
+                and context.get("state") not in {"privacy_off", "unavailable"})):
             # Search is independent of the private editorial catalog. A hit
             # never writes to that catalog or inherits its approval label.
             sources.append(("online", None, {}))

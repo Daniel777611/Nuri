@@ -1,26 +1,17 @@
-"""Shared search results for the daily cards.
+"""Share public-topic search results within one UTC day.
 
-Every parent's daily post and daily video used to cost their own Tavily
-searches, about 44 a day for ten accounts against a free plan of 1000 a month.
-Most of those searches were the same words — the coarse profile plan is an age
-band and one concern — and the same words bring back nearly the same posts the
-next day. So a search's results are kept in `content_search_pool` for
-TTL_DAYS and any parent whose plan produces the same words reads them from
-there. Measured on October's rows: about 6–7 searches a day per kind instead of
-about 14 recorded (and more with fallbacks).
-
-Only the search is shared. Each parent's card is still picked from the results
-by the model, against their own child, their standing memories and the posts
-they have already been shown.
-
-A stale row is still better than nothing: when the day's search budget is spent
-or Tavily refuses, a pool entry of any age is used instead of failing the card.
+The next UTC day actively searches again. The bounded cache survives only as
+an offline/budget fallback; it never becomes an indefinitely old source.
+Personal selection remains outside this shared search pool.
 """
 
 from __future__ import annotations
 
+import asyncio
+import math
 import os
 import re
+import threading
 from contextvars import ContextVar
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -28,19 +19,22 @@ from typing import Awaitable, Callable, Optional
 
 import anyio
 
-from backend import runtime
+from backend import execution_trace as xt, runtime
 from backend.feed import search_budget
 
 TABLE = "content_search_pool"
 DEFAULT_TTL_DAYS = 7
+_locks_guard = threading.Lock()
+_locks: dict[tuple[int, str, str, str], tuple[asyncio.Lock, int]] = {}
 
 
 def ttl_days() -> float:
-    """CONTENT_POOL_TTL_DAYS; 0 turns sharing off (every card searches again)."""
+    """Maximum fallback age, capped at seven days; zero disables sharing."""
     try:
-        return max(0.0, float(os.getenv("CONTENT_POOL_TTL_DAYS", "")))
+        value = float(os.getenv("CONTENT_POOL_TTL_DAYS", ""))
     except ValueError:
         return float(DEFAULT_TTL_DAYS)
+    return max(0.0, min(float(DEFAULT_TTL_DAYS), value)) if math.isfinite(value) else float(DEFAULT_TTL_DAYS)
 
 
 def query_key(query: str) -> str:
@@ -131,8 +125,68 @@ async def _quietly(fn, what: str):
     try:
         return await anyio.to_thread.run_sync(fn)
     except Exception as exc:  # noqa: BLE001
-        print(f"[warn] content pool {what} failed: {type(exc).__name__}: {str(exc)[:200]}")
+        print(f"[warn] content pool {what} failed: {type(exc).__name__}")
         return None
+
+
+def _hold_lock(kind: str, lang: str, key: str) -> tuple[tuple[int, str, str, str], asyncio.Lock]:
+    identity = (id(asyncio.get_running_loop()), kind, lang, key)
+    with _locks_guard:
+        lock, users = _locks.get(identity, (asyncio.Lock(), 0))
+        _locks[identity] = (lock, users + 1)
+    return identity, lock
+
+
+def _release_lock(identity: tuple[int, str, str, str], lock: asyncio.Lock) -> None:
+    with _locks_guard:
+        current, users = _locks[identity]
+        if current is lock:
+            if users == 1:
+                del _locks[identity]
+            else:
+                _locks[identity] = (lock, users - 1)
+
+
+def _cached(row: Optional[dict], now: datetime, ttl: float) -> tuple[list, bool]:
+    fetched = _parse((row or {}).get("fetched_at"))
+    if not fetched or fetched > now or not ttl or now - fetched >= timedelta(days=ttl):
+        return [], False
+    results = from_json(row.get("results"))
+    return results, bool(results)
+
+
+async def _search_once(kind, lang, key, fetch, now, sb, ttl, cache_only):
+    row = await _quietly(lambda: _load(sb, kind, lang, key), "read") if sb and key and ttl else None
+    cached, usable = _cached(row, now, ttl)
+    fetched = _parse((row or {}).get("fetched_at"))
+    same_day = bool(usable and fetched and fetched.astimezone(timezone.utc).date()
+                    == now.astimezone(timezone.utc).date())
+    if same_day:
+        await _quietly(lambda: _bump(sb, kind, lang, key, int(row.get("uses") or 0)), "count")
+        xt.emit("内容检索", "ok", mode="cache", kind=kind, count=len(cached))
+        return cached
+    if cache_only:
+        xt.emit("内容检索", "ok" if usable else "skip", mode="stale" if usable else "miss",
+                kind=kind, count=len(cached), external=False)
+        return cached
+    try:
+        await search_budget.spend(kind)
+        _count_one()
+        results = await fetch()
+    except Exception as exc:
+        budget = isinstance(exc, search_budget.SearchBudgetSpent)
+        xt.emit("内容检索", "skip" if budget else "error", mode="budget" if budget else "web",
+                kind=kind, count=0)
+        if usable:
+            xt.emit("内容检索", "ok", mode="stale", kind=kind, count=len(cached))
+            return cached
+        raise
+    xt.emit("内容检索", "ok" if results else "skip", mode="web" if results else "miss",
+            kind=kind, count=len(results), external=True)
+    # Empty searches are not retained; a later attempt should be able to find new work.
+    if sb and key and ttl and results:
+        await _quietly(lambda: _save(sb, kind, lang, key, to_json(results), now), "write")
+    return results
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────
@@ -141,38 +195,16 @@ async def search(
     kind: str, query: str, lang: str, fetch: Callable[[], Awaitable[list]],
     *, now: Optional[datetime] = None, shared: bool = True, cache_only: bool = False,
 ) -> list:
-    """Results for these words: from the pool while fresh, else one budgeted
-    provider request whose results then go into the pool.
-
-    `fetch` sends the request itself; the budget is taken here, only when the
-    pool can't answer. A spent budget or a provider failure falls back to a
-    pool entry of any age, and raises only when there is none.
-    """
+    """Search once per public topic and UTC day, with a bounded stale fallback."""
     now = now or datetime.now(timezone.utc)
     key = query_key(query)
     sb = runtime.get_supabase() if shared else None
-    row = await _quietly(lambda: _load(sb, kind, lang, key), "read") if sb and key else None
-
     ttl = ttl_days()
-    fetched = _parse((row or {}).get("fetched_at"))
-    if row and ttl and fetched and now - fetched < timedelta(days=ttl):
-        await _quietly(lambda: _bump(sb, kind, lang, key, int(row.get("uses") or 0)), "count")
-        return from_json(row.get("results"))
-
-    if cache_only:
-        return []
+    if not (sb and key and ttl):
+        return await _search_once(kind, lang, key, fetch, now, sb, ttl, cache_only)
+    identity, lock = _hold_lock(kind, lang, key)
     try:
-        await search_budget.spend(kind)
-        _count_one()
-        results = await fetch()
-    except Exception as exc:
-        if row is not None:
-            print(f"[warn] content pool: {type(exc).__name__}, using the {kind} results from {row.get('fetched_at')}")
-            return from_json(row.get("results"))
-        raise
-    # Nothing found is not kept: a week of "nothing" for these words would
-    # cost more than the one search it saves.
-    if sb and key and results:
-        payload = to_json(results)
-        await _quietly(lambda: _save(sb, kind, lang, key, payload, now), "write")
-    return results
+        async with lock:
+            return await _search_once(kind, lang, key, fetch, now, sb, ttl, cache_only)
+    finally:
+        _release_lock(identity, lock)

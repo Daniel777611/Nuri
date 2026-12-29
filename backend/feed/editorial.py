@@ -184,6 +184,12 @@ async def compile_card(plan, rows, locale, exclude, standing, now, *, allow_web,
         if not problem:
             break
         execution_trace.emit("图文质量检查", "skip", reason=problem, count=len(sources))
+        # A timeout or malformed response is not a shortage of evidence.
+        # Reuse already screened sources for the one existing rewrite slot.
+        if not attempt and sources and problem == "draft_invalid" and (
+                len(sources) >= 2 or template == "U2"):
+            execution_trace.emit("原来源重写", "start", count=len(sources))
+            continue
         if (attempt or not locale.startswith("zh") or not allow_web or not plan.shared_search
                 or rows is not None and push_policy.catalog_mode() != "dual"
                 or not await dp.has_search_budget("post")):

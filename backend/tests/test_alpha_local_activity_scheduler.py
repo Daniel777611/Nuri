@@ -116,6 +116,7 @@ def test_community_dispatch_uses_its_rpc_independent_of_nearby_activities(rig, m
 
 
 def test_daily_five_requires_scheduler_and_cannot_claim_other_queues(rig, monkeypatch):
+    from backend.feed import supply_worker
     db, generated, client = rig
     calls = []
 
@@ -129,6 +130,12 @@ def test_daily_five_requires_scheduler_and_cannot_claim_other_queues(rig, monkey
         calls.append("dispatch")
         return {"claimed": 1}
 
+    async def prebuild(sb, now, *, started):
+        assert sb is db and started > 0
+        calls.append("prebuild")
+
+    monkeypatch.setattr(supply_worker, "enabled", lambda: True)
+    monkeypatch.setattr(supply_worker, "prebuild", prebuild)
     monkeypatch.setattr(push_service.five_daily, "tick", prepare)
     monkeypatch.setattr(push_service, "dispatch_due_notifications", dispatch)
     body = {"action": "daily_five"}
@@ -137,7 +144,7 @@ def test_daily_five_requires_scheduler_and_cannot_claim_other_queues(rig, monkey
     assert not calls
     db.enabled = True
     assert client.post(PATH, headers=AUTH, json=body).json() == {"ok": True, "claimed": 1, "queued": 1}
-    assert calls == ["prepare", "dispatch"] and not generated and not db.rpc_calls
+    assert calls == ["prepare", "dispatch", "prebuild"] and not generated and not db.rpc_calls
 
 
 def test_fixed_city_probe_reads_no_family_or_queue(rig, monkeypatch):

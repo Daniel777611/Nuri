@@ -217,14 +217,19 @@ async def prepare(sb, uid, prefs, now):
         return False
     xt.emit("推送授权与频控", "ok")
 
+    from backend.feed import supply_worker
+    phase = await supply_worker.at_slot(sb, uid, index, slot, now) if index < cap(prefs) else "fallback"
+    if phase == "defer":
+        xt.emit("等候备稿", "skip", slot=index + 1)
+        return False
     item = None
-    if index == 0:
+    if index == 0 and phase == "normal":
         post = await service._featured_post(sb, uid)
         if post:
             title, body = care.post_message(post)
             item = service._event_row(uid, care.KIND_DAILY_POST, title, body, day.isoformat(),
                                       slot, care.post_intro(post), {"daily_post_id": post["id"]})
-    elif index == 2:
+    elif index == 2 and phase == "normal":
         video = await service._daily_video(sb, uid)
         if video:
             title, body = care.video_message(video)

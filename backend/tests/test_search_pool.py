@@ -97,11 +97,13 @@ def _search(query="9 month old starting solids moms", *, fetch, now=NOW, kind="p
 def test_the_second_parent_with_the_same_words_does_not_search(db):
     calls = []
     first = _search(fetch=_fetcher(calls))
-    second = _search("  9 Month old starting  solids moms ", fetch=_fetcher(calls), now=NOW + timedelta(days=2))
+    second = _search("  9 Month old starting  solids moms ", fetch=_fetcher(calls), now=NOW + timedelta(hours=2))
     assert len(calls) == 1 and db.spent == ["post"]
     # The pooled copy comes back as the same results, images included.
     assert second == first
     assert db.tables["content_search_pool"][0]["uses"] == 2
+    newer = _search(fetch=_fetcher(calls, [_result(2)]), now=NOW + timedelta(days=2))
+    assert newer == [_result(2)] and len(calls) == 2
 
 
 def test_a_pooled_search_is_searched_again_after_the_ttl(db, monkeypatch):
@@ -139,8 +141,10 @@ def test_a_spent_budget_falls_back_to_a_stale_entry(db):
     calls = []
     first = _search(fetch=_fetcher(calls))
     db.budget_left = 0
-    stale = _search(fetch=_fetcher(calls), now=NOW + timedelta(days=30))
+    stale = _search(fetch=_fetcher(calls), now=NOW + timedelta(days=3))
     assert stale == first and len(calls) == 1
+    with pytest.raises(search_budget.SearchBudgetSpent):
+        _search(fetch=_fetcher(calls), now=NOW + timedelta(days=30))
 
 
 def test_a_spent_budget_with_nothing_pooled_raises(db):
@@ -155,7 +159,9 @@ def test_an_outage_falls_back_to_a_stale_entry_and_otherwise_raises(db):
     calls = []
     first = _search(fetch=_fetcher(calls))
     outage = SearchUnavailable("tavily HTTP 432: usage limit")
-    assert _search(fetch=_fetcher(calls, error=outage), now=NOW + timedelta(days=8)) == first
+    assert _search(fetch=_fetcher(calls, error=outage), now=NOW + timedelta(days=6)) == first
+    with pytest.raises(SearchUnavailable):
+        _search(fetch=_fetcher(calls, error=outage), now=NOW + timedelta(days=8))
     with pytest.raises(SearchUnavailable):
         _search("toddler tantrums moms", fetch=_fetcher(calls, error=outage))
 
