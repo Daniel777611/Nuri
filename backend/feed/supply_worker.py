@@ -85,11 +85,14 @@ async def _build(sb, uid, prefs, index, day, now):
     kind = KINDS[index][0]
     async with xt.run("push", "每日内容预备", uid=uid):
         privacy = await slots.privacy_for(uid)
-        if (not privacy or not privacy.get("daily_push") or
-                await anyio.to_thread.run_sync(lambda: service._sent_today(
-                    sb, uid, prefs, now, strict=True)) >= slots.cap(prefs)):
-            xt.emit("提前备稿", "skip", kind=kind, result="not_allowed")
-            xt.finish("skipped", "未获授权或达到上限")
+        if not privacy or privacy.get("daily_push") is not True:
+            xt.emit("提前备稿", "skip", kind=kind, result="no_permission", reason="未获每日推送授权")
+            xt.finish("skipped", "未获每日推送授权")
+            return False
+        if await anyio.to_thread.run_sync(lambda: service._sent_today(
+                sb, uid, prefs, now, strict=True)) >= slots.cap(prefs):
+            xt.emit("提前备稿", "skip", kind=kind, result="daily_cap", reason="已达每日推送上限")
+            xt.finish("skipped", "已达每日推送上限")
             return False
         locale = locales.normalize_preferred_locale(privacy.get("language"))
         zone = str(service._zone(prefs))

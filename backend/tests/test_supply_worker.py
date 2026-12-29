@@ -63,6 +63,21 @@ async def test_private_or_busy_worker_does_not_make_a_card(monkeypatch):
     dp.get_daily_post.assert_not_awaited()
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("allowed,marker", [(False, "no_permission"), (True, "daily_cap")])
+async def test_skip_reason_and_no_provider_work(monkeypatch, allowed, marker):
+    setup_worker(monkeypatch)
+    monkeypatch.setattr(slots, "privacy_for", AsyncMock(return_value={"daily_push": allowed}))
+    monkeypatch.setattr(service, "_sent_today", Mock(return_value=5))
+    monkeypatch.setattr(dp, "get_daily_post", AsyncMock())
+    monkeypatch.setattr(worker.xt, "emit", Mock())
+    assert not await worker._build(_DB(), UID, PREFS, 0, NOW.date(), NOW)
+    skip, = [call for call in worker.xt.emit.call_args_list if call.args == ("提前备稿", "skip")]
+    assert skip.kwargs["result"] == marker and skip.kwargs["reason"]
+    assert service._sent_today.call_count == int(allowed)
+    dp.get_daily_post.assert_not_awaited()
+
+
 @pytest.mark.parametrize("subtype,miss", [("visual_steps", False), ("experience", False), ("experience", True)])
 def test_cron_to_same_version_home_without_dispatch(monkeypatch, flow, subtype, miss):
     setup_worker(monkeypatch)

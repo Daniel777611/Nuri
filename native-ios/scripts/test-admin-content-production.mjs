@@ -83,6 +83,10 @@ export function registerProductionTests(serveAsset = asset) {
         }
       });
       await page.goto(origin + "/admin");
+      // A new Alpha browser profile starts at the consent sheet. No AI access is needed.
+      const decline = page.getByRole("button", { name: "Do not allow", exact: true });
+      await decline.click({ timeout: 10000 });
+      await expect(decline).toHaveCount(0);
       const panel = page.getByTestId("content-production");
       const toggle = panel.getByText("内容生产监控", { exact: true });
       const result = panel.getByTestId("production-report");
