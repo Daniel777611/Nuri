@@ -106,16 +106,21 @@ def card_text(card):
 
 
 def eligible_text(plan, text):
+    return not eligibility_issue(plan, text)
+
+
+def eligibility_issue(plan, text):
+    """Bounded diagnostics only: never put the copy or the family context into a trace."""
     if not fits(text, plan.age_months):
-        return False
+        return "适龄检查未通过"
     if plan.blocked & topic_ids(text):
-        return False
+        return "命中不再推荐的话题"
     # A generic developmental topic must not smuggle in sleep interventions.
     if plan.need_id not in SLEEP and SLEEP_CONTENT.search(text):
-        return False
+        return "非睡眠选题混入睡眠指导"
     if plan.style == "gentle" and re.search(r"哭声免疫|哭聲免疫|cry it out|ferber|extinction", text, re.I):
-        return False
-    return True
+        return "不符合家庭偏好的引导方式"
+    return ""
 
 
 def scoped_inputs(children, child_id, texts, memories):

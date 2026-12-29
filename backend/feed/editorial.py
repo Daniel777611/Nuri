@@ -222,10 +222,13 @@ async def compile_card(plan, rows, locale, exclude, standing, now, *, allow_web,
         b["source_indices"] = [used.index(i) for i in b["source_indices"]]
     body = "\n".join([edition["title"], edition["summary"], edition["podcast_script"],
                       *(text for b in blocks for text in (b.get("heading"), b.get("chapter_title"), b["text"]) if text)])
-    if not push_policy.eligible_text(plan, body):
+    issue = push_policy.eligibility_issue(plan, body)
+    execution_trace.emit("图文整稿适配", "skip" if issue else "ok", reason=issue)
+    if issue:
         return None
     if standing and await anyio.to_thread.run_sync(
             lambda: ds.standing_guard.conflicts(body, standing, call_site="feed.daily_post_standing_check")):
+        execution_trace.emit("图文和家庭记忆复核", "skip", reason="家庭记忆冲突")
         return None
     points = [b for b in blocks if b["kind"] in {"tip", "step", "section"}]
     if not points:
@@ -240,7 +243,9 @@ async def compile_card(plan, rows, locale, exclude, standing, now, *, allow_web,
         source["source_version"] = digest(selected[i].url, selected[i].text)
     edition = {**edition, "template": template}
     if not valid_edition(edition, card["sources"]):
+        execution_trace.emit("图文版本可读性", "skip", reason="版本或引用无效")
         return None
+    execution_trace.emit("图文版本可读性", "ok")
     edition.update(art_contract="context-v2", art_locale=locale,
                    art_sources=[[s["url"], s["source_version"]] for s in card["sources"]])
     edition["art"] = await editorial_art.attach(blocks, template, title=edition["title"],

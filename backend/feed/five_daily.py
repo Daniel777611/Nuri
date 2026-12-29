@@ -107,19 +107,28 @@ async def idea_plans(uid, day, now, locale):
 
 
 async def idea(uid, slot, now, privacy, previous, rows=()):
-    from backend import push_service as service
+    from backend import push_service as service, execution_trace as xt
     locale = locales.normalize_preferred_locale(privacy.get("language"))
     lang = {"zh-CN": 0, "zh-TW": 1, "en": 2}[locale]
-    for plan in await idea_plans(uid, slot.date(), now, locale):
+    plans = await idea_plans(uid, slot.date(), now, locale)
+    xt.emit("备选话题规划", "ok" if plans else "skip", count=len(plans))
+    for plan in plans:
         topic = plan.need_id
         body = IDEAS[topic][lang]
-        if topic in previous or not policy.eligible_text(plan, body):
+        if topic in previous:
+            xt.emit("备选话题筛选", "skip", reason="近期已用话题")
+            continue
+        issue = policy.eligibility_issue(plan, body)
+        if issue:
+            xt.emit("备选话题筛选", "skip", reason=issue)
             continue
         candidate = service._event_row(uid, care.KIND_CARE, TITLE[lang], body, slot.date().isoformat(),
                                        slot, body, {"idea": topic, "context": plan.decision["context"],
                                                     "personal": plan.decision["personal"], "locale": locale})
         if not content_conflict(candidate, rows, now):
+            xt.emit("备选话题筛选", "ok")
             return candidate
+        xt.emit("备选话题筛选", "skip", reason="近期内容重复")
     return None
 
 

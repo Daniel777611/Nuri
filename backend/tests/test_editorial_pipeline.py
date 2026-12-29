@@ -167,6 +167,19 @@ def test_unfulfillable_slot_stops_before_image_generation(editorial):
     art.illustrate.assert_not_awaited()
 
 
+def test_video_draft_checked_separately_from_family_suitability(editorial, monkeypatch):
+    seen = []
+    monkeypatch.setattr(ed.execution_trace, "emit", lambda *a, **kw: seen.append((a, kw)))
+    plan = editorial.plan
+    card = dict(title="Reading", source_url=dv.watch_url("abcdef01234"), description="sample" * 12)
+    editorial.draft.update(summary="Read.", blocks=[dict(kind="guide", text="Only for 2-4 months")])
+    monkeypatch.setattr(policy, "fits", lambda text, months: False)
+    assert not asyncio.run(dv._write_guide(card, plan, "en"))
+    assert seen[-1] == (("视频导读适配", "skip"), {"reason": "适龄检查未通过"})
+    assert not policy.eligible_text(plan, "Only for 2-4 months")
+    assert "months" not in repr(seen) and card["source_url"] not in repr(seen)
+
+
 def test_video_guide_metadata_only_and_same_edition_on_home_and_detail(editorial, monkeypatch):
     plan = editorial.plan
     plan.concern = "private family text"

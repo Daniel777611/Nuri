@@ -516,6 +516,7 @@ def pick_video(
     candidates: list[Candidate], *, concern: str, child_age_context: str, locale: str,
     standing: Sequence[str] = (), query: str = "",
 ) -> Optional[dict]:
+    from backend import execution_trace as xt
     if not candidates:
         return None
     if SCORE_MODE == "llm":
@@ -525,14 +526,18 @@ def pick_video(
         )
     else:
         scores = rule_scores(candidates, query=query or concern)
+    xt.emit("视频评分", "ok" if scores else "skip", mode=SCORE_MODE, count=len(scores or []))
     for _ in range(STANDING_ATTEMPTS):
         pick = choose_video(scores, candidates, locale)
         if not pick or not standing:
+            xt.emit("视频排序和记忆复核", "ok" if pick else "skip", has_memory=bool(standing))
             return pick
         if not standing_guard.conflicts(
             video_text(pick), standing, call_site="feed.daily_video_standing_check",
         ):
+            xt.emit("视频排序和记忆复核", "ok", has_memory=True)
             return pick
+        xt.emit("视频排序和记忆复核", "skip", reason="家庭记忆冲突")
         struck = candidates.index(pick["candidate"])
         scores = [row for row in scores if row.get("index") != struck]
     return None
@@ -946,16 +951,21 @@ async def get_daily_video(
 
 async def _write_guide(card, plan, locale):
     """Only public video metadata goes to the writer. Never infer a transcript."""
+    from backend import execution_trace as xt
     from backend.feed import editorial_writer, push_content
 
     source = {"url": card["source_url"], "title": card["title"], "text": card["description"]}
     draft = await editorial_writer.write_edition(
         sources=[source], content_type="U4", locale=locale, topic=source["title"][:120])
     if not draft:
+        xt.emit("视频导读适配", "skip", reason="写作无有效结果")
         return False
     guide = "\n".join(b["text"] for b in draft["blocks"] if b["kind"] == "guide")
-    if not guide or not push_policy.eligible_text(plan, guide + "\n" + draft["summary"]):
+    issue = push_policy.eligibility_issue(plan, guide + "\n" + draft["summary"]) if guide else "缺少导读正文"
+    if issue:
+        xt.emit("视频导读适配", "skip", reason=issue)
         return False
+    xt.emit("视频导读适配", "ok", characters=len(guide))
     card.update(summary=draft["summary"], key_points=guide, guide_scope="description",
                 guide_source_version=push_content.digest(source), author_kind="nuri")
     return True
@@ -1042,6 +1052,7 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
                 if use_writer and plan.shared_search and plan.decision and plan.decision.get("personal"):
                     if (len((candidate.description or "").strip()) < 60
                             or len(candidate.title.strip()) < 4):
+                        xt.emit("视频写作素材", "skip", reason="简介或标题过短")
                         continue
                     if not await _write_guide(card, plan, locale):
                         return None, plan
@@ -1052,8 +1063,11 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
                         )
                     except Exception as exc:
                         print(f"[warn] daily video key points failed: {type(exc).__name__}")
-                if plan.decision and not push_policy.eligible_text(plan, push_policy.card_text(card)):
-                    continue
+                if plan.decision:
+                    issue = push_policy.eligibility_issue(plan, push_policy.card_text(card))
+                    xt.emit("视频整卡适配", "skip" if issue else "ok", reason=issue)
+                    if issue:
+                        continue
                 plan.source = origin
                 plan.review = (refs[card["video_id"]],) if origin == "reviewed" else ()
                 card["_source_kind"] = origin
@@ -1062,6 +1076,7 @@ async def _generate(user_id, children, profile, day, store, now) -> tuple[Option
                 return card, plan
     if refused:
         raise refused
+    xt.emit("视频选材结束", "skip", reason="没有合格候选或时间预算耗尽")
     return None, (plans[0] if plans else None)
 
 
