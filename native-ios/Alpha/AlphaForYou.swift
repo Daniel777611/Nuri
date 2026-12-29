@@ -532,15 +532,19 @@ private enum P01Art {
     ]
 
     static func match(_ title: String, summary: String?, event: Bool = false) -> String {
+        options(title, summary: summary, event: event).first ?? (event ? "PushShelfCover5" : "PushShelfCover0")
+    }
+
+    static func options(_ title: String, summary: String?, event: Bool) -> [String] {
         for text in [title, String((summary ?? "").prefix(160))] where !text.isEmpty {
             let normalized = text.lowercased()
             for (terms, images) in themes where terms.contains(where: { normalized.contains($0) }) {
                 // Venue photographs must come from the venue. Only use
                 // illustrations for missing event art.
-                if let name = images.first(where: { !event || $0.hasPrefix("PushShelf") }) { return name }
+                return images.filter { !event || $0.hasPrefix("PushShelf") }
             }
         }
-        return event ? "PushShelfCover5" : "PushShelfCover0"
+        return []
     }
 
     static func alternates(for asset: String) -> [String] {
@@ -559,6 +563,7 @@ private extension ForYouItem {
     }
 
     var isBundled: Bool { localPick != nil || p01Reading != nil }
+    var isActivity: Bool { reference.kind == .localActivity }
 }
 
 private extension PushLocalPick {
@@ -674,9 +679,16 @@ private struct ForYouPage: View {
     private func leadRows(_ cards: [ForYouItem]) -> [Lead] {
         let matches = matchingGuides(cards)
         guard !matches.isEmpty else { return cards.map(Lead.article) }
-        var rows = cards.filter { !$0.isBundled }.map(Lead.article)
-        rows += matches.map(Lead.guide)
+        // Public U6 links and authenticated events have the same placement.
+        // Neither can consume an editorial slot on All.
+        let mixed = filter == .all
+        var rows = cards.filter { !$0.isBundled && !(mixed && $0.isActivity) }.map(Lead.article)
+        rows += matches.filter { !(mixed && $0.isActivity) }.map(Lead.guide)
         rows += cards.filter(\.isBundled).prefix(max(0, 3 - rows.count)).map(Lead.article)
+        if mixed {
+            rows += cards.filter(\.isActivity).map(Lead.article)
+            rows += matches.filter(\.isActivity).map(Lead.guide)
+        }
         return rows
     }
 
@@ -807,8 +819,13 @@ private struct ForYouPage: View {
 
     // Keep this separate from the live feed and from all metrics. Reusing a
     // recommendation must not refresh its age or make it a delivery for today.
+    private var needsPrevious: Bool {
+        let rows = currentPicks
+        return filter == .all ? rows.allSatisfy(\.isActivity) : rows.isEmpty
+    }
+
     private var historyLookup: [String] {
-        guard let loadID, currentPicks.isEmpty, remotePrevious[filter] == nil,
+        guard let loadID, needsPrevious, remotePrevious[filter] == nil,
               service.aiAllowed || (filter == .events && eventHistoryAllowed) else { return [] }
         let refs = previousCandidates.filter { $0.reference.kind != .personalized }
         return [loadID.uuidString, filter.rawValue] + refs.prefix(5).map { $0.reference.playbackKey }
@@ -840,7 +857,7 @@ private struct ForYouPage: View {
         let probe = ForYouService(token: service.token, language: language, aiAllowed: false)
         let originals = previousCandidates.filter { $0.reference.kind != .personalized }.prefix(5)
         for original in originals {
-            guard !Task.isCancelled, loadID == generation, currentPicks.isEmpty else { return }
+            guard !Task.isCancelled, loadID == generation, filter == lane, needsPrevious else { return }
             let key = original.reference.playbackKey
             if checked[key] != nil || excludedEditions.contains(key) { continue }
             do {
@@ -868,50 +885,73 @@ private struct ForYouPage: View {
         }
     }
 
-    private enum PickSource { case current, previous, library }
-
     // A starter is a presentation choice, never a delivery, a new date on an
     // old issue or an ID to send back to the recommendation service.
-    private var selection: (rows: [ForYouItem], source: PickSource) {
-        var rows = currentPicks
-        var source = PickSource.current
+    private var selection: (rows: [ForYouItem], previousIDs: Set<String>) {
+        let live = currentPicks
+        let mixed = filter == .all
+        // Activity batches arrive independently. Keep the reading carousel
+        // stable while those requests finish, including a pending history read.
+        var rows = mixed ? live.filter { !$0.isActivity } : live
+        var events = mixed ? live.filter(\.isActivity) : []
+        var previousIDs = Set<String>()
         if rows.isEmpty {
-            rows = previousPicks
-            source = .previous
+            let prior = previousPicks
+            rows = mixed ? prior.filter { !$0.isActivity } : prior
+            previousIDs.formUnion(rows.map(\.id))
+            if mixed && events.isEmpty {
+                events = prior.filter(\.isActivity)
+                previousIDs.formUnion(events.map(\.id))
+            }
         }
         if rows.isEmpty {
-            rows = visibleToday.filter { $0.topicSelected == true && filter.includes($0) }
-            source = .library
+            rows = visibleToday.filter {
+                $0.topicSelected == true && filter.includes($0) && !(mixed && $0.isActivity)
+            }
         }
-        var ids = Set(rows.map(\.id))
-        var names = Set(rows.map { P01Topic.key($0.title) })
+        // Fill only missing editorial slots. Preserve live event order and IDs
+        // and keep bundled items out of the delivery history.
+        let options = offlinePicks
+        var ids = Set((rows + events).map(\.id))
+        var names = Set((rows + events).map { P01Topic.key($0.title) })
+        var reserved = Set(rows.map(\.p01CoverAsset))
+        for item in options where rows.count < 3 {
+            guard !reserved.contains(item.p01CoverAsset), ids.insert(item.id).inserted,
+                  names.insert(P01Topic.key(item.title)).inserted else { continue }
+            reserved.insert(item.p01CoverAsset)
+            rows.append(item)
+        }
+        rows += events
         var images = Set<String>()
         for n in rows.indices {
             let cover = rows[n].p01CoverAsset
             let event = rows[n].reference.kind == .localActivity
             if images.contains(cover) {
-                let alternatives = P01Art.alternates(for: cover)
-                rows[n].p01StandIn = alternatives.first {
-                    !images.contains($0) && (!event || $0.hasPrefix("PushShelf"))
-                }
+                // A shared fallback asset cannot identify the event's subject.
+                let alternatives = event
+                    ? P01Art.options(rows[n].title, summary: rows[n].summary, event: true)
+                    : P01Art.alternates(for: cover)
+                rows[n].p01StandIn = alternatives.first { !images.contains($0) }
             }
             images.insert(rows[n].p01CoverAsset)
         }
-        let options = offlinePicks
-        for item in options where rows.count < 3 {
-            guard !images.contains(item.p01CoverAsset), ids.insert(item.id).inserted,
-                  names.insert(P01Topic.key(item.title)).inserted else { continue }
-            images.insert(item.p01CoverAsset)
-            rows.append(item)
-        }
-        return (rows, source)
+        return (rows, previousIDs)
     }
 
     private var picks: [ForYouItem] { selection.rows }
 
     // A reviewed guide opens its own public URL. Live topics preserve their
     // complete authorization context. Only missing slots use on-device material.
-    private func visibleTopics(excluding cards: [ForYouItem]) -> [P01Topic] {
+    private func visibleTopics(excluding eligibleCards: [ForYouItem], displayed leads: [Lead]? = nil) -> [P01Topic] {
+        let shown = leads ?? leadRows(eligibleCards)
+        let cards = shown.compactMap { row -> ForYouItem? in
+            if case .article(let card) = row { return card }
+            return nil
+        }
+        let displayed = shown.compactMap { row -> ForYouPublicGuide? in
+            if case .guide(let guide) = row { return guide }
+            return nil
+        }
         var topics = [P01Topic]()
         var ids = Set(cards.map(\.id))
         var names = Set(cards.map { P01Topic.key($0.title) })
@@ -937,7 +977,6 @@ private struct ForYouPage: View {
         for item in highlights(excluding: cards) where topics.count < 3 {
             add(P01Topic(item: item))
         }
-        let displayed = matchingGuides(cards)
         var usedURLs = Set((cards + topics.compactMap(\.item)).flatMap(\.displaySources))
         usedURLs.formUnion(displayed.map { ForYouItem.sourceKey($0.url) })
         names.formUnion(displayed.map { P01Topic.key($0.title) })
@@ -1131,10 +1170,11 @@ private struct ForYouPage: View {
     }
 
     private var content: some View {
-        let (cards, origin) = selection
-        let topics = visibleTopics(excluding: cards)
-        let mixedDates = origin == .previous || (focusedItem != nil && homeFocus?.day != AlphaHomeDays().today)
-        let heading = origin == .previous ? language.copy("Recent picks", "近期推荐", "近期推薦")
+        let (cards, previousIDs) = selection
+        let leads = leadRows(cards)
+        let topics = visibleTopics(excluding: cards, displayed: leads)
+        let mixedDates = !previousIDs.isEmpty || (focusedItem != nil && homeFocus?.day != AlphaHomeDays().today)
+        let heading = !previousIDs.isEmpty ? language.copy("Recent picks", "近期推荐", "近期推薦")
             : mixedDates ? language.copy("For you", "推荐给您", "推薦給您")
             : language.copy("Today’s picks", "今日推荐", "今日推薦")
         return VStack(alignment: .leading, spacing: 0) {
@@ -1151,10 +1191,10 @@ private struct ForYouPage: View {
                 .padding(.bottom, 8)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
-                    ForEach(Array(leadRows(cards).enumerated()), id: \.element.id) { index, row in
+                    ForEach(Array(leads.enumerated()), id: \.element.id) { index, row in
                         switch row {
                         case .article(let item):
-                            todayCard(item, index: index, previous: origin == .previous)
+                            todayCard(item, index: index, previous: previousIDs.contains(item.id))
                         case .guide(let guide):
                             publicCard(guide, index: index)
                         }
@@ -1173,7 +1213,7 @@ private struct ForYouPage: View {
                                           artLabel: topic.item?.sessionCover == nil ? nil : illustrationLabel, compactArt: true)
                     if let guide = topic.guide {
                         Link(destination: guide.url) {
-                            topicRow(topic.title, subtitle: topic.subtitle, artwork: publicArt(guide, compact: true))
+                            topicRow(topic.title, subtitle: topic.subtitle, artwork: publicArt(guide, compact: true, legacyAsset: topic.coverAsset))
                         }
                             .buttonStyle(.plain)
                             .accessibilityHint(language.copy("Open original article", "打开原文", "開啟原文"))
@@ -1241,13 +1281,13 @@ private struct ForYouPage: View {
         language.copy("AI illustration", "AI 示意图", "AI 示意圖")
     }
 
-    private func publicArt(_ guide: ForYouPublicGuide, compact: Bool) -> PushArtwork {
+    private func publicArt(_ guide: ForYouPublicGuide, compact: Bool, legacyAsset: String? = nil) -> PushArtwork {
         let asset = compact ? guide.thumbnail ?? guide.cover : guide.cover
         let art = asset.flatMap { $0.expiresAt > Date() ? $0 : nil }
         // No bearer token, page scraping, saved copy, or fallback to an unapproved slot.
         return PushArtwork(primary: art?.url, page: nil, purpose: .cover,
                            edition: art.flatMap { PushEdition($0.cacheKey, guide.version) },
-                           fallbackAsset: guide.version == nil ? P01Art.match(guide.title, summary: guide.subtitle) : nil,
+                           fallbackAsset: guide.version == nil ? legacyAsset : nil,
                            artLabel: art.map { $0.generated ? illustrationLabel : $0.credit },
                            compactArt: compact, artAlt: art?.alt)
     }
@@ -4084,7 +4124,15 @@ private struct ForYouService: Sendable {
         let response: PreviousEnvelope = try await AlphaAPI().get(path, token: token)
         guard response.category == filter.category, response.day == days.today else { return [] }
         var cards: [ForYouItem] = []
-        for entry in response.items.prefix(12) {
+        // Apply the three-card budget after prioritizing non-event entries.
+        // An events-first response may still have a readable post further down.
+        let entries = response.items.prefix(12)
+        var ordered = Array(entries)
+        if filter == .all {
+            let activity = ForYouKind.localActivity.rawValue
+            ordered = entries.filter { $0.value?.kind != activity } + entries.filter { $0.value?.kind == activity }
+        }
+        for entry in ordered {
             try Task.checkCancellation()
             guard let row = entry.value, row.is_history, row.day < days.today,
                   Self.dateOnly(row.day), let kind = ForYouKind(rawValue: row.kind),
@@ -4166,7 +4214,7 @@ private struct ForYouService: Sendable {
                 let expiry = row.valid_until == nil ? Date.distantFuture : Self.stamp(row.valid_until)
                 guard let expiry, expiry > now else { return nil }
                 return ForYouPublicGuide(url: url, title: title, subtitle: subtitle,
-                                         cover: nil, thumbnail: nil, version: nil, validUntil: expiry)
+                                         cover: nil, thumbnail: nil, version: nil, validUntil: expiry, isActivity: false)
             }
 
             guard current, row.locale == language.code, let template = row.push_template,
@@ -4218,7 +4266,7 @@ private struct ForYouService: Sendable {
             guard (row.cover == nil && row.image_url == nil && row.visual_required != true) || cover != nil,
                   (row.thumbnail == nil && row.thumbnail_url == nil) || thumbnail != nil else { return nil }
             return ForYouPublicGuide(url: url, title: title, subtitle: subtitle,
-                                     cover: cover, thumbnail: thumbnail, version: version, validUntil: expiry)
+                                     cover: cover, thumbnail: thumbnail, version: version, validUntil: expiry, isActivity: template == "U6")
         }
 
         var seen = Set<String>(), images = Set<URL>()
@@ -5260,6 +5308,7 @@ private struct ForYouPublicGuide: Sendable {
     let cover, thumbnail: P01PublicImage?
     let version: String?
     let validUntil: Date
+    let isActivity: Bool
     var isCurrent: Bool {
         Date() < validUntil && cover?.isCurrent != false && thumbnail?.isCurrent != false
     }
