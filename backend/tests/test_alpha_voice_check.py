@@ -1,9 +1,16 @@
 import base64
 import json
+from pathlib import Path
 
 import pytest
 
 from backend.scripts import alpha_voice_check as probe
+
+
+def test_vercel_accepts_build_command_length():
+    config = Path(__file__).resolve().parents[2] / "vercel.json"
+    command = json.loads(config.read_text(encoding="utf-8"))["buildCommand"]
+    assert len(command) <= 256
 
 
 @pytest.fixture
