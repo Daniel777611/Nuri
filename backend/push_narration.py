@@ -11,7 +11,9 @@ from time import monotonic
 from backend import eleven_speech, reply_speech, runtime
 
 MAX_TEXT_CHARS = 24_000
-MAX_PARTS = 121
+# Each nonempty part consumes at least one input character. Keep the request
+# bound tied to the full-text limit; the route checks the actual part count.
+MAX_PARTS = MAX_TEXT_CHARS
 _CACHE_LIMIT = 24 * 1024 * 1024
 _CACHE_TTL = 15 * 60
 _ACCOUNT_WINDOW = 60
@@ -68,6 +70,8 @@ def _admit(account: bytes, now: float) -> None:
 async def _generate(key: bytes, account: bytes, text: str, uid: str, locale: str, voice: reply_speech.Voice) -> bytes:
     try:
         audio = await reply_speech.synthesize_narration(text, uid, locale, voice)
+        if not audio:
+            raise reply_speech.SpeechUnavailable()
         _cache_result(key, audio)
         return audio
     finally:

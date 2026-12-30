@@ -8092,6 +8092,8 @@ async def read_push_narration(body: PushNarrationRequest, uid: str = Depends(_re
         raise HTTPException(404, "Narration part is unavailable")
 
     audio = await _render_voice_piece(parts[body.part], uid, body)
+    if not audio:
+        raise HTTPException(503, "Narration is temporarily unavailable")
     return Response(audio, media_type="audio/wav", headers={
         "X-Nuri-Voice": body.voice,
         "X-Nuri-Narration-Part-Count": str(len(parts)),

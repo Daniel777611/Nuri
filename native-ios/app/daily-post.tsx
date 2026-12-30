@@ -13,6 +13,7 @@ import { CardList, CenteredCard, NuriButton, NuriText, MenuRow } from "@/src/uiu
 import { FinalArticle, type ArticleSource } from "@/src/uiuxfinal/Article";
 import { StateCard } from "@/src/uiux48/StateCard";
 import { api, type DailyPostCard } from "@/src/api";
+import { AnnaVoicePanel } from "@/src/components/AnnaVoicePanel";
 import { dailyPostGreeting, dailyPostSummarySources, dailyPostTag, isSummaryCard } from "@/src/components/DailyPostCard";
 import { dailyPostSourceUrl, externalSourceUrl } from "@/src/externalContent";
 import { socialPostThumbnail } from "@/src/recommendationMedia";
@@ -221,7 +222,7 @@ export default function DailyPostScreen() {
     onTalk={talkItThrough}
     busy={openingChat}
     sourceBusy={openingSource}
-    notice={<>{failureNotice}{sourceFailure?<NuriText secondary testID="daily-post-source-error">{t("外部内容暂时无法打开，请稍后再试")}</NuriText>:null}</>}
+    notice={<><AnnaVoicePanel card={card} />{failureNotice}{sourceFailure?<NuriText secondary testID="daily-post-source-error">{t("外部内容暂时无法打开，请稍后再试")}</NuriText>:null}</>}
     allowSavePreview={process.env.EXPO_PUBLIC_FLOW_PROTOTYPE==="1"}
   />;
 }

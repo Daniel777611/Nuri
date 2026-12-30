@@ -60,6 +60,7 @@ def test_anna_manual_call_negotiates_text_only_after_consent(monkeypatch):
             body = {"locale": "zh-CN", "sdp": _AUDIO_OFFER, "voice": "anna_su", "manual_turns": True}
             assert (await client.post(_CALL, json=body, headers=headers)).status_code == 403
             headers["X-Nuri-Voice-Consent"] = "elevenlabs-v1"
+            assert (await client.post(_CALL, json={**body, "voice": "marin"}, headers=headers)).status_code == 422
             assert (await client.post(_CALL, json={**body, "manual_turns": False}, headers=headers)).status_code == 422
             response = await client.post(_CALL, json=body, headers=headers)
             assert response.status_code == 200 and response.json()["voice"] == "anna_su"

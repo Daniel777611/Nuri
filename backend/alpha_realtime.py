@@ -864,8 +864,12 @@ def build_router(require_user, *, load_owned_session=None) -> APIRouter:
     @router.post("/chat/realtime/call")
     async def start_call(offer: _Offer, uid: str = Depends(require_user),
                          x_nuri_voice_consent: str | None = Header(None)):
-        if offer.voice == "anna_su":
+        if x_nuri_voice_consent is not None or offer.voice == "anna_su":
             eleven_speech.select(offer.voice, x_nuri_voice_consent)
+            # An opted-in client must negotiate managed playback explicitly.
+            # Never open an OpenAI audio session for a mismatched voice offer.
+            if offer.voice != "anna_su":
+                raise HTTPException(422, "Voice and playback mode do not match")
             if not offer.manual_turns:
                 raise HTTPException(422, "Selected voice requires managed playback")
         sb = runtime.get_supabase()

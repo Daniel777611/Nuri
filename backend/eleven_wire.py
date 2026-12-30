@@ -30,7 +30,7 @@ def _wav(payload: dict, text: str) -> bytes:
     if "".join(alignment.get("characters") or []) != text:
         raise ProviderUnavailable()
     pcm = base64.b64decode(payload["audio_base64"], validate=True)
-    if not pcm or len(pcm) % 2 or len(pcm) > MAX_PCM:
+    if not pcm or len(pcm) % 2 or len(pcm) > MAX_PCM or not any(pcm):
         raise ProviderUnavailable()
     out = io.BytesIO()
     with wave.open(out, "wb") as wav:

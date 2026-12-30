@@ -277,6 +277,10 @@ export type DailyPostSource = {
 
 export type DailyPostCard = {
   id: string;
+  content_version?: string;
+  read_aloud_text?: string;
+  podcast_script?: string;
+  playback_mode?: string;
   /** Pass to startSession({ card_id }) to talk it through with NURI. */
   card_id: string;
   day: string;

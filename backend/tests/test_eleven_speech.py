@@ -71,7 +71,9 @@ def test_does_not_retry_redirect_or_substitute_another_voice(configured, status)
     assert seen == ["api.elevenlabs.io"]
 
 
-@pytest.mark.parametrize("pcm,aligned", [(b"", "1–2"), (b"\0", "1–2"), (b"\0\0", "12")])
+@pytest.mark.parametrize("pcm,aligned", [
+    (b"", "1–2"), (b"\0", "1–2"), (b"\0\0", "12"), (bytes(48000), "1–2"),
+])
 def test_rejects_invalid_audio_or_changed_numbers(pcm, aligned):
     with pytest.raises(anna.ProviderUnavailable):
         anna._wav({"audio_base64": base64.b64encode(pcm).decode(),

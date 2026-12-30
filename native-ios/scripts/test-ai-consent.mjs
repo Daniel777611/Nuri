@@ -358,6 +358,7 @@ function uiFixture(f, locale, { returnTo, canGoBack = false } = {}) {
 function headerFixture(f, locale) {
   const routes = [];
   const Controls = load("../src/components/NativePageControls.tsx", {
+    "@/src/localActivities": { localActivityTitle: () => "Local activities" },
     "react/jsx-runtime": { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) },
     "react-native": { Pressable: "Pressable", Text: "Text", View: "View", StyleSheet: { create: (styles) => styles } },
     "@expo/vector-icons": { Ionicons: "Icon" },

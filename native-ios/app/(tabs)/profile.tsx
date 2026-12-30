@@ -4,6 +4,7 @@ import AppleSignInButton from "@/src/components/AppleSignInButton";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAccountScope, useAccountState } from "@/src/useAccountState";
 import { useAIConsent } from "@/src/useAIConsent";
+import { AnnaVoicePanel } from "@/src/components/AnnaVoicePanel";
 import {
   View,
   Text,
@@ -305,6 +306,7 @@ export default function Profile() {
       {showLocalActivities || showNativeNearby ? row(localActivityTitle(locale), "nearby") : null}
       {process.env.EXPO_PUBLIC_RELEASE_FLAVOR==="live-alpha"?<MenuRow label={copy("社区偏好","Community preferences")} onPress={()=>router.push({pathname:"/community",params:{uiState:"preferences"}})} testID="profile-community-preferences" />:null}
       {row(copy("我的收藏","Favorites"),"favorites")}
+      <AnnaVoicePanel />
       <View style={{marginVertical:16}}><SettingsDivider/></View>
       <MenuRow label={copy("通知设置","Notification settings")} onPress={()=>router.push("/notification-settings")} />{row(copy("语言","Language"),"language")}{row(copy("隐私与 AI","Privacy & AI"),"privacy")}{row(copy("账号与安全","Account & security"),"account")}
       <View style={{flex:1,minHeight:32}} />

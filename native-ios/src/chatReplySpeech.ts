@@ -1,5 +1,6 @@
 import { NativeModules, Platform } from "react-native";
 import { apiRequest } from "./api";
+import { playWebVoice, stopWebVoice, webAnnaAvailable } from "./webAnna";
 
 type ReplySpeechBridge = {
   play: (base64Audio: string) => Promise<boolean>;
@@ -10,9 +11,13 @@ const bridge = Platform.OS === "ios" && process.env.EXPO_PUBLIC_RELEASE_FLAVOR =
   ? NativeModules.NuriReplySpeechBridge as ReplySpeechBridge | undefined
   : undefined;
 
-export const replySpeechAvailable = Boolean(bridge?.play && bridge?.stop);
+export const replySpeechAvailable = webAnnaAvailable || Boolean(bridge?.play && bridge?.stop);
 
 export async function speakReply(sessionId: string, messageId: string, isCurrent: () => boolean) {
+  if (webAnnaAvailable) {
+    await playWebVoice({ kind: "reply", session: sessionId, message: messageId }, isCurrent);
+    return;
+  }
   if (!bridge || !replySpeechAvailable || !isCurrent()) return;
   const path = `/chat/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/audio`;
   for (let part = 0; isCurrent(); part += 1) {
@@ -28,5 +33,6 @@ export async function speakReply(sessionId: string, messageId: string, isCurrent
 }
 
 export function stopReplySpeech() {
+  if (webAnnaAvailable) stopWebVoice();
   if (replySpeechAvailable) bridge?.stop();
 }

@@ -69,6 +69,7 @@ export function requiresAIConsent(path: string, init?: RequestInit): boolean {
   // report_chat_message) and must work even after AI permission is withdrawn.
   if (method === "POST" && /^\/chat\/sessions\/[^/]+\/messages\/[^/]+\/report$/.test(route)) return false;
   if (route === "/chat/main/preview" || route === "/chat/main/checkin" || route === "/chat/transcribe") return true;
+  if (method === "POST" && (route === "/voice/preview" || route === "/push/narration")) return true;
   if (route.startsWith("/chat") && method !== "GET" && method !== "DELETE") return true;
   if (/^\/notifications\/[^/]+\/open$/.test(route)) return true;
   if (route === "/tasks/insights") return true;

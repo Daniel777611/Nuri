@@ -61,6 +61,7 @@ import { colors, radius, spacing, type } from "@/src/theme";
 import { useT, translate } from "@/src/i18n";
 import { shortResourceSummary } from "@/src/resourceSummary";
 import { replySpeechAvailable, speakReply, stopReplySpeech } from "@/src/chatReplySpeech";
+import { allowVoice, hasVoicePermission, webAnnaAvailable } from "@/src/webAnna";
 import { useAIConsent } from "@/src/useAIConsent";
 import { AlphaRealtimeVoiceButton, type SavedVoiceMessage } from "@/src/components/AlphaRealtimeVoiceButton";
 import { ChatMediaCarousel } from "@/src/components/ChatMediaCarousel";
@@ -408,6 +409,13 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
       stopReadingReply();
       return;
     }
+    if (webAnnaAvailable && !hasVoicePermission()) {
+      if (!window.confirm(locale === "en"
+        ? "Allow Nuri to send the text you choose to play to ElevenLabs for Anna Su speech in this tab? You can disable it in Profile. Requests already sent may finish."
+        : translate(locale, "是否允许 Nuri 将你点选朗读的文字发送给 ElevenLabs，用 Anna Su 合成语音？仅本次网页会话有效，可在个人资料中关闭。已发送的请求可能仍会完成。"))) return;
+      allowVoice(voiceConsent);
+      if (!hasVoicePermission()) return;
+    }
     const playback = { id: message.id };
     replyPlayback.current = playback;
     setReadingReplyId(message.id);
@@ -423,7 +431,7 @@ export default function ChatDetail({ sessionId, embedded = false, initialDraft, 
         if (current(ticket)) setReadingReplyId(null);
       }
     }
-  }, [capture, current, id, locale, setReadingReplyId, setToastMsg, stopReadingReply, voiceConsent.status]);
+  }, [capture, current, id, locale, setReadingReplyId, setToastMsg, stopReadingReply, voiceConsent]);
   const [feedbackSavingIds, setFeedbackSavingIds] = useState<Set<string>>(new Set());
   const feedbackSavingRef = useRef<Set<string>>(new Set());
   const scrollRef = useRef<ScrollView>(null);

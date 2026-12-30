@@ -37,3 +37,23 @@ different voice on a failed Anna request.
 * Before rollout, verify new/old clients, interrupted speech, withdrawal, mixed
   Mandarin/English, long texts, correct voice, cost and first-audio latency.
   Offline tests mock the vendor; character alignment is not acoustic validation.
+
+## International Alpha playback contract
+
+The web profile offers an authenticated preview on the existing Alpha branch
+origin only. ElevenLabs consent stays in memory for that tab and account.
+Chat uses the original message audio route. Reading and podcast requests
+send the entire owned edition with the same locale, mode and version on
+every part. A provider, voice, consent, edition or audio mismatch must stop
+playback, never switch to the device voice. Managed calls require both
+`voice=anna_su` and `manual_turns=true` with the voice consent header.
+
+On `POST /api/push/narration`, the 24,000 character limit still applies.
+Use zero-based `part` up to the actual `X-Nuri-Narration-Part-Count` minus
+one and `X-Nuri-Narration-Has-More: true|false` (not 1|0). There is no
+121-part cap on this route. Never shorten a versioned text to fit a part.
+The separate reply-audio route still uses the original JSON protocol.
+
+Test the exported Alpha app with `node --test scripts/test-anna-web.mjs`
+from native-ios (optionally set NURI_ANNA_DIST). It uses isolated fixtures
+and intercepts network traffic; it does not test credits or perceived sound.
