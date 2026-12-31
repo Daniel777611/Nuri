@@ -25,13 +25,13 @@ struct AlphaRealtimeVoicePanel: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var call: AlphaRealtimeCall
 
-    init(token: String, sessionID: String, presented: Bool, allowed: Bool, locale: String, voice: AlphaVoice,
+    init(token: String, sessionID: String, presented: Bool, allowed: Bool, locale: String,
          onClose: @escaping () -> Void, onTranscriptSaved: @escaping ([AlphaSavedVoiceMessage]) -> Void,
          onUnauthorized: @escaping () -> Void) {
         self.presented = presented
         self.allowed = allowed
         self.onClose = onClose
-        _call = StateObject(wrappedValue: AlphaRealtimeCall(token: token, sessionID: sessionID, locale: locale, voice: voice,
+        _call = StateObject(wrappedValue: AlphaRealtimeCall(token: token, sessionID: sessionID, locale: locale,
                                                            onSaved: onTranscriptSaved, onUnauthorized: onUnauthorized))
     }
 
@@ -54,13 +54,15 @@ struct AlphaRealtimeVoicePanel: View {
             }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: presented)
-        .onAppear { call.setPresented(presented, allowed: allowed, dismiss: onClose) }
+        .onAppear {
+            call.sceneChanged(scenePhase, allowed: allowed)
+            call.setPresented(presented, allowed: allowed, dismiss: onClose)
+        }
         .onChange(of: presented) { call.setPresented($0, allowed: allowed, dismiss: onClose) }
         .onChange(of: allowed) { if !$0 { call.endForNavigation(keepTranscript: false) } }
-        .onChange(of: scenePhase) { value in
-            if value == .background || (value == .inactive && !call.awaitingMicrophone) {
-                call.endForNavigation(keepTranscript: allowed)
-            }
+        .onChange(of: scenePhase) { call.sceneChanged($0, allowed: allowed) }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            call.resumeAfterPermission()
         }
         .onDisappear { call.endForNavigation(keepTranscript: allowed, dismiss: false) }
     }
@@ -240,11 +242,11 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
     }
 
     private enum ConnectionStep {
-        case preparingMicrophone, loadingClient, exchangingOffer, openingAudio
+        case authorizing, preparingMicrophone, loadingClient, exchangingOffer, openingAudio
     }
 
     private enum ConnectionFailure {
-        case preparation, signaling, audio, quota
+        case preparation, signaling, audio, quota, rateLimited, authorization, voiceMismatch, speech
     }
 
     static let ink = Color(red: 61/255, green: 51/255, blue: 64/255)
@@ -264,12 +266,24 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
     private let token: String
     private let sessionID: String
     private let locale: String
-    private let voice: AlphaVoice
+    private var voiceGrant: AlphaVoiceGrant?
+    private var preparation: Task<Void, Never>?
+    private var exchange: Task<Void, Never>?
+    private let speaker = AlphaSegmentPlayer()
+    private var speechTask: Task<Void, Never>?
+    private var speechID: String?
+    // The terminal WebKit callback can arrive after the audio task drains.
+    // Stop or the next turn relinquishes this ID, not the task's defer.
+    private var playbackOwnerID: String?
+    private var seenSpeechIDs = Set<String>()
     private let onSaved: ([AlphaSavedVoiceMessage]) -> Void
     private let onUnauthorized: () -> Void
     private var dismiss: (() -> Void)?
     private var presented = false
-    private(set) var awaitingMicrophone = false
+    private var sceneIsActive = false
+    private var awaitingMicrophone = false
+    private var permissionReady = false
+    private var foreground: Bool { sceneIsActive && UIApplication.shared.applicationState == .active }
     private var operation: UUID?
     private var timeout: Task<Void, Never>?
     private var clientReady = false
@@ -284,17 +298,66 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
     private var meters: [String: Double] = [:]
     private var lastMeterUpdate: [String: TimeInterval] = [:]
 
-    init(token: String, sessionID: String, locale: String, voice: AlphaVoice,
+    init(token: String, sessionID: String, locale: String,
          onSaved: @escaping ([AlphaSavedVoiceMessage]) -> Void, onUnauthorized: @escaping () -> Void) {
         self.token = token
         self.sessionID = sessionID
-        self.voice = voice
         let language = locale.lowercased().replacingOccurrences(of: "_", with: "-")
         self.locale = language.hasPrefix("zh")
             ? (["hant", "-tw", "-hk", "-mo"].contains(where: language.contains) ? "zh-TW" : "zh-CN")
             : "en"
         self.onSaved = onSaved
         self.onUnauthorized = onUnauthorized
+        super.init()
+        NotificationCenter.default.addObserver(self, selector: #selector(voiceInvalidated),
+                                               name: .alphaVoiceInvalidated, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(audioInterrupted),
+                                               name: .alphaVoiceAudioInterrupted, object: nil)
+    }
+
+    @objc private func audioInterrupted() {
+        // A route change can land before the first WAV, between parts, or
+        // while only WebRTC is listening. Close the entire active call.
+        guard operation != nil, stage.isInCall else { return }
+        fail(.audio)
+    }
+
+    func sceneChanged(_ phase: ScenePhase, allowed: Bool) {
+        sceneIsActive = phase == .active
+        if !allowed || phase == .background || (!sceneIsActive && !awaitingMicrophone) {
+            endForNavigation(keepTranscript: allowed)
+        } else if sceneIsActive {
+            resumeAfterPermission()
+        }
+    }
+
+    private func microphoneReturned(_ granted: Bool, for id: UUID) {
+        guard operation == id, awaitingMicrophone else { return }
+        guard granted else { return finish(.permission) }
+        // The system permission dialog may complete before our scene is active.
+        // Never load WebRTC while a permission sheet or another app has focus.
+        permissionReady = true
+        armTimeout(id, seconds: 10, after: .unavailable, failure: .preparation)
+        resumeAfterPermission()
+    }
+
+    func resumeAfterPermission() {
+        guard let id = operation, awaitingMicrophone, permissionReady, foreground else { return }
+        guard presented, voiceIsCurrent else { return fail(.authorization) }
+        awaitingMicrophone = false
+        permissionReady = false
+        step = .loadingClient
+        if transport == nil { createTransport() }
+        armTimeout(id, seconds: 32, after: .unavailable, failure: .preparation)
+        startClientIfReady()
+    }
+
+    @objc private func voiceInvalidated() {
+        // Resolving a new provider can itself invalidate the previous one.
+        // An in-flight authorization validates its own account and generation.
+        if voiceGrant != nil || pendingSave != nil {
+            endForNavigation(keepTranscript: false)
+        }
     }
 
     func copy(_ english: String, _ simplified: String, _ traditional: String) -> String {
@@ -313,6 +376,7 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
                         "通話時，Nuri 會向 OpenAI 傳送麥克風音訊、已儲存的家庭檔案和你允許使用的聊天資訊。語音由 AI 生成，通話會以文字儲存在這裡。")
         case .connecting:
             switch step {
+            case .authorizing: return copy("Checking voice access…", "正在确认语音授权…", "正在確認語音授權…")
             case .preparingMicrophone: return copy("Preparing microphone…", "正在准备麦克风…", "正在準備麥克風…")
             case .loadingClient: return copy("Loading live voice…", "正在加载实时语音…", "正在載入即時語音…")
             case .exchangingOffer: return copy("Contacting Nuri…", "正在连接 Nuri…", "正在連線 Nuri…")
@@ -327,12 +391,20 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
                         "请在系统设置中允许麦克风访问，再与 Nuri 对话。", "請在系統設定中允許麥克風存取，再與 Nuri 對話。")
         case .unavailable:
             switch failure {
+            case .authorization:
+                return copy("Check voice consent in Settings, then try again.", "请检查设置中的语音授权，再试一次。", "請檢查設定中的語音授權，再試一次。")
+            case .voiceMismatch:
+                return copy("The selected voice didn’t match. The call was stopped.", "通话音色不匹配，已停止通话。", "通話音色不符，已停止通話。")
+            case .speech:
+                return copy("Nuri couldn’t play this reply. Try again.", "这条语音回复无法播放，请重试。", "這則語音回覆無法播放，請重試。")
             case .preparation:
                 return copy("Live voice couldn’t load. Try again.", "实时语音加载失败，请重试。", "即時語音載入失敗，請重試。")
             case .signaling:
                 return copy("Nuri couldn’t start the call. Try again.", "Nuri 暂时无法建立通话，请重试。", "Nuri 暫時無法建立通話，請重試。")
             case .audio:
                 return copy("The audio connection was interrupted. Try again.", "语音通道未能接通或已中断，请重试。", "語音通道未能接通或已中斷，請重試。")
+            case .rateLimited:
+                return copy("Please wait a moment before calling again.", "请稍后再拨打。", "請稍後再撥打。")
             case .quota:
                 return copy("Live voice has reached its usage limit. Try again later.", "实时语音暂时达到使用上限，请稍后再试。", "即時語音暫時達到使用上限，請稍後再試。")
             }
@@ -353,41 +425,48 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
     func setPresented(_ value: Bool, allowed: Bool, dismiss: @escaping () -> Void) {
         self.dismiss = dismiss
         presented = value
-        guard value, operation == nil else { return }
+        guard value, allowed else { return endForNavigation(keepTranscript: allowed, dismiss: false) }
+        guard operation == nil else { return }
         if pendingSave?.permit.isCurrent == false { pendingSave = nil }
         stage = saveTask != nil ? .saving : pendingSave == nil ? .ready : .saveFailed
-        // Get the public client ready while the disclosure is on screen.
-        // Only the explicit start action can permit microphone capture.
-        if allowed, stage == .ready, transport == nil { createTransport() }
     }
 
     func start(allowed: Bool) {
-        guard allowed, presented, operation == nil, pendingSave == nil, saveTask == nil,
+        guard allowed, presented, foreground, operation == nil, pendingSave == nil, saveTask == nil,
               UUID(uuidString: sessionID) != nil else { return }
         let id = UUID()
         operation = id
-        awaitingMicrophone = true
-        step = .preparingMicrophone
+        step = .authorizing
         stage = .connecting
         updateOrb()
-        Task { [weak self] in
+        preparation = Task { [weak self] in
+            guard let self else { return }
+            let grant: AlphaVoiceGrant
+            do {
+                grant = try await AlphaVoiceAccess.shared.authorize(token: self.token)
+                guard self.operation == id else { return }
+                try grant.validate(token: self.token)
+            } catch AlphaAPIError.unauthorized {
+                guard self.operation == id else { return }
+                self.finish(.ready, dismissAfter: true, keepTranscript: false)
+                return self.onUnauthorized()
+            } catch {
+                guard self.operation == id else { return }
+                return self.fail(.authorization)
+            }
+            guard self.foreground else { return self.endForNavigation(keepTranscript: false) }
+            self.voiceGrant = grant
+            self.step = .preparingMicrophone
+            self.awaitingMicrophone = true
             let granted = await withCheckedContinuation { continuation in
                 AVAudioSession.sharedInstance().requestRecordPermission { continuation.resume(returning: $0) }
             }
-            guard let self, self.operation == id else { return }
-            self.awaitingMicrophone = false
-            guard granted else { return self.finish(.permission) }
-            guard UIApplication.shared.applicationState != .background else {
-                return self.endForNavigation(keepTranscript: true)
-            }
-            self.step = .loadingClient
-            if self.transport == nil { self.createTransport() }
-            self.armTimeout(id, seconds: 32, after: .unavailable, failure: .preparation)
-            self.startClientIfReady()
+            self.microphoneReturned(granted, for: id)
         }
     }
 
     func requestClose() {
+        stopSpeech()
         if stage == .saving {
             closePresentation()
             return
@@ -418,6 +497,12 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
     }
 
     private func createTransport() {
+        let view = makeTransport()
+        transport = view
+        view.load(URLRequest(url: Self.client, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25))
+    }
+
+    private func makeTransport() -> WKWebView {
         let userContent = WKUserContentController()
         userContent.add(VoiceBridge(owner: self), name: Self.bridgeName)
         userContent.addUserScript(WKUserScript(source: """
@@ -437,13 +522,13 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
         view.isOpaque = false
         view.backgroundColor = .clear
         view.scrollView.isScrollEnabled = false
-        transport = view
-        view.load(URLRequest(url: Self.client, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25))
+        return view
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        let allowed = webView === transport && action.targetFrame?.isMainFrame == true && action.request.url == Self.client
+        let allowed = webView === transport && !clientReady && action.targetFrame?.isMainFrame == true &&
+            action.request.url == Self.client
         decisionHandler(allowed ? .allow : .cancel)
     }
 
@@ -458,8 +543,9 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
                  initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
                  decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        let allowed = webView === transport && webView.url == Self.client && clientReady &&
-            operation != nil && started && presented && stage == .connecting && type == .microphone &&
+        let allowed = foreground && webView.window?.windowScene?.activationState == .foregroundActive &&
+            webView === transport && webView.url == Self.client && clientReady &&
+            operation != nil && started && presented && stage == .connecting && type == .microphone && voiceIsCurrent &&
             trustedMainFrame(frame) && trustedOrigin(origin) &&
             AVAudioSession.sharedInstance().recordPermission == .granted
         decisionHandler(allowed ? .grant : .deny)
@@ -492,18 +578,31 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
             (frame.request.url == nil || frame.request.url == Self.client)
     }
 
+    private var voiceIsCurrent: Bool {
+        guard let voiceGrant else { return false }
+        do { try voiceGrant.validate(token: token); return true } catch { return false }
+    }
+
     private func startClientIfReady() {
-        guard let id = operation, !awaitingMicrophone, !started, clientReady,
+        guard let id = operation, foreground, !awaitingMicrophone, !started, clientReady, voiceIsCurrent,
               let transport, transport.url == Self.client else { return }
         started = true
         armTimeout(id, seconds: 16, after: .unavailable, failure: .preparation)
         Task { [weak self] in
             do {
+                guard let self, self.operation == id, self.foreground, self.voiceIsCurrent,
+                      self.transport === transport else { return }
                 let started = try await transport.callAsyncJavaScript(
-                    "if (!window.nuriRealtime?.start) return false; await window.nuriRealtime.start(); return true;",
-                    arguments: [:], in: nil, contentWorld: .page
+                    """
+                    if (typeof window.nuriRealtime?.start !== "function" ||
+                        typeof window.nuriRealtime?.answer !== "function" ||
+                        (anna && typeof window.nuriRealtime?.playback !== "function")) return false;
+                    await window.nuriRealtime.start();
+                    return true;
+                    """,
+                    arguments: ["anna": self.voiceGrant?.voice == .annaSu], in: nil, contentWorld: .page
                 )
-                if started as? Bool != true, self?.operation == id { self?.fail(.preparation) }
+                if started as? Bool != true, self.operation == id { self.fail(.preparation) }
             } catch {
                 if self?.operation == id { self?.fail(.preparation) }
             }
@@ -516,7 +615,7 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
     }
 
     func receive(_ message: WKScriptMessage) {
-        guard let id = operation, message.name == Self.bridgeName, message.webView === transport,
+        guard let id = operation, presented, voiceIsCurrent, message.name == Self.bridgeName, message.webView === transport,
               started, clientReady, transport?.url == Self.client, trustedMainFrame(message.frameInfo),
               let body = message.body as? String, body.utf8.count <= 128 * 1024,
               let event = try? JSONDecoder().decode(VoiceEvent.self, from: Data(body.utf8)) else { return }
@@ -528,7 +627,20 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
             offered = true
             step = .exchangingOffer
             armTimeout(id, seconds: 21, after: .unavailable, failure: .signaling)
-            Task { await sendOffer(sdp, manualTurns: event.manualTurns == true, for: id) }
+            exchange = Task { [weak self] in await self?.sendOffer(sdp, manualTurns: event.manualTurns == true, for: id) }
+        case "speak_text":
+            guard connected, stage != .finishing, let grant = voiceGrant, grant.voice == .annaSu else { return }
+            guard let requestID = event.requestId,
+                  requestID.range(of: #"\A[A-Za-z0-9_-]{1,128}\z"#, options: .regularExpression) != nil
+            else { return fail(.speech) }
+            guard seenSpeechIDs.insert(requestID).inserted else { return }
+            guard speechID == nil, let text = event.text, text.utf16.count <= 8192,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return playback(requestID, state: "error", operationID: id)
+            }
+            speak(text, requestID: requestID, grant: grant, operationID: id)
+        case "stop_speech":
+            if let requestID = event.requestId, requestID == playbackOwnerID { stopSpeech() }
         case "transcript", "transcript_end":
             guard transcriptPermit != nil else { return }
             if let entries = event.entries, entries.count >= transcript.count, Self.validEntries(entries) {
@@ -561,15 +673,78 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
             if stage == .finishing { finish(.ready, dismissAfter: true) }
             else if event.code == "permission" { finish(.permission) }
             else if event.code == "ended" { finish(.ended) }
+            else if event.code == "playback" { fail(.speech) }
             else { fail(connection == nil ? .preparation : .audio) }
         default: break
         }
     }
 
+    private func speak(_ text: String, requestID: String, grant: AlphaVoiceGrant, operationID: UUID) {
+        speechID = requestID
+        playbackOwnerID = requestID
+        speechTask = Task { [weak self] in
+            guard let self, self.operation == operationID, self.speechID == requestID else { return }
+            defer {
+                if self.operation == operationID && self.speechID == requestID {
+                    self.speechID = nil
+                    self.speechTask = nil
+                }
+            }
+            do {
+                try grant.validate(token: self.token)
+                try await self.speaker.play(text: text, locale: self.locale, token: self.token,
+                                            grant: grant, realtime: true) { [weak self] in
+                    guard let self, self.speechID == requestID else { return }
+                    self.playback(requestID, state: "started", operationID: operationID)
+                }
+                try grant.validate(token: self.token)
+                guard self.speechID == requestID else { return }
+                self.playback(requestID, state: "ended", operationID: operationID)
+            } catch {
+                guard self.operation == operationID, self.speechID == requestID, !Task.isCancelled else { return }
+                self.playback(requestID, state: "error", operationID: operationID)
+                if case AlphaAPIError.unauthorized = error {
+                    self.finish(.ready, dismissAfter: true, keepTranscript: false)
+                    self.onUnauthorized()
+                }
+            }
+        }
+    }
+
+    private func stopSpeech() {
+        playbackOwnerID = nil
+        speechID = nil
+        speechTask?.cancel()
+        speechTask = nil
+        speaker.stop()
+    }
+
+    // Queue each acknowledgement on the main frame in playback order. The
+    // page only receives its own opaque request ID and the playback state.
+    private func playback(_ requestID: String, state: String, operationID: UUID) {
+        guard operation == operationID, stage != .finishing, voiceIsCurrent,
+              let transport, transport.url == Self.client, clientReady else { return }
+        if speechID == nil { playbackOwnerID = requestID }
+        transport.callAsyncJavaScript(
+            "window.nuriRealtime.playback(requestId, state); return true;",
+            arguments: ["requestId": requestID, "state": state], in: nil, in: .page
+        ) { [weak self] result in
+            if case .failure = result { self?.playbackFailed(requestID, operationID: operationID) }
+        }
+    }
+
+    private func playbackFailed(_ requestID: String, operationID: UUID) {
+        guard operation == operationID, stage != .finishing, playbackOwnerID == requestID else { return }
+        fail(.speech)
+    }
+
     private func sendOffer(_ sdp: String, manualTurns: Bool, for id: UUID) async {
+        guard operation == id, let grant = voiceGrant, voiceIsCurrent else { return }
+        let anna = grant.voice == .annaSu
+        guard !anna || manualTurns else { return fail(.voiceMismatch) }
         do {
-            let answer: VoiceAnswer = try await api.send(Self.callPath, token: token, timeout: 19,
-                body: VoiceOffer(sdp: sdp, locale: locale, voice: voice, sessionID: sessionID,
+            let answer: VoiceAnswer = try await api.voiceCall(path: Self.callPath, token: token, grant: grant,
+                body: VoiceOffer(sdp: sdp, locale: locale, voice: grant.voice, sessionID: sessionID,
                                  manualTurns: manualTurns ? true : nil))
             if operation != id {
                 if answer.connection.isValid { await hangUp(answer.connection) }
@@ -577,6 +752,8 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
             }
             guard answer.connection.isValid else { return fail(.signaling) }
             connection = answer.connection
+            try grant.validate(token: token)
+            guard answer.accepts(grant.voice) else { return fail(.voiceMismatch) }
             guard Self.validSDP(answer.sdp), let permit = answer.transcript, permit.isCurrent,
                   let transport else { return fail(.signaling) }
             transcriptPermit = permit
@@ -585,21 +762,31 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
             let accepted = try await transport.callAsyncJavaScript(
                 """
                 if (!window.nuriRealtime?.answer) return false;
-                await window.nuriRealtime.answer(answerSDP, true, locale, manualTurns);
+                if (anna) {
+                    if (typeof window.nuriRealtime.playback !== "function") return false;
+                    await window.nuriRealtime.answer(answerSDP, true, locale, true, "anna_su");
+                } else {
+                    await window.nuriRealtime.answer(answerSDP, true, locale, manualTurns);
+                }
                 return true;
                 """,
-                arguments: ["answerSDP": answer.sdp, "locale": locale, "manualTurns": manualTurns && answer.manualTurns == true],
+                arguments: ["answerSDP": answer.sdp, "locale": locale, "anna": anna,
+                            "manualTurns": manualTurns && answer.manualTurns == true],
                 in: nil, contentWorld: .page
             )
-            if accepted as? Bool != true, operation == id { fail(.audio) }
+            guard operation == id else { return }
+            try grant.validate(token: token)
+            if accepted as? Bool != true { fail(.audio) }
         } catch {
             guard operation == id else { return }
             switch error {
             case AlphaAPIError.unauthorized:
                 finish(.ready, dismissAfter: true, keepTranscript: false)
                 onUnauthorized()
-            case AlphaAPIError.http(let status, _) where status == 402 || status == 429:
+            case AlphaAPIError.http(402, _):
                 fail(.quota)
+            case AlphaAPIError.http(429, _):
+                fail(.rateLimited)
             default:
                 fail(connection == nil ? .signaling : .audio)
             }
@@ -640,9 +827,17 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
         let entries = transcript
         let permit = transcriptPermit
         operation = nil
+        preparation?.cancel()
+        preparation = nil
+        exchange?.cancel()
+        exchange = nil
+        voiceGrant = nil
+        stopSpeech()
+        seenSpeechIDs.removeAll()
         timeout?.cancel()
         timeout = nil
         awaitingMicrophone = false
+        permissionReady = false
         offered = false
         connected = false
         connection = nil
@@ -696,10 +891,7 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
                     if dismissAfter { closePresentation() }
                     return
                 } catch AlphaAPIError.unauthorized {
-                    pendingSave = nil
-                    stage = .ready
-                    closePresentation()
-                    onUnauthorized()
+                    handleSaveUnauthorized(callID: job.callID)
                     return
                 } catch AlphaAPIError.http(let status, _) where status >= 400 && status < 500 && status != 408 {
                     break
@@ -707,6 +899,14 @@ private final class AlphaRealtimeCall: NSObject, ObservableObject, WKNavigationD
             }
             if !Task.isCancelled { stage = .saveFailed }
         }
+    }
+
+    private func handleSaveUnauthorized(callID: String) {
+        guard !Task.isCancelled, pendingSave?.callID == callID else { return }
+        pendingSave = nil
+        stage = .ready
+        closePresentation()
+        onUnauthorized()
     }
 
     private func updateOrb() {
@@ -801,9 +1001,17 @@ private struct VoiceAnswer: Decodable {
     let connection: VoiceConnection
     let transcript: VoicePermit?
     let manualTurns: Bool?
+    let voice: String?
+
+    func accepts(_ expected: AlphaVoice) -> Bool {
+        // Legacy OpenAI call responses omit voice. Anna must confirm both
+        // the selected voice and client-managed turns explicitly.
+        if expected == .annaSu { return voice == expected.rawValue && manualTurns == true }
+        return voice == nil || voice == expected.rawValue
+    }
 
     enum CodingKeys: String, CodingKey {
-        case sdp, connection, transcript
+        case sdp, connection, transcript, voice
         case manualTurns = "manual_turns"
     }
 }
@@ -817,6 +1025,8 @@ private struct VoiceEvent: Decodable {
     let active: Bool?
     let level: Double?
     let code: String?
+    let requestId: String?
+    let text: String?
 }
 
 private struct VoiceEntry: Codable {

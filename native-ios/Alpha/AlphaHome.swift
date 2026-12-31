@@ -1266,6 +1266,9 @@ private struct AlphaWorkspace: View {
     private func setPermission(_ allowed: Bool) {
         mainChat.reset()
         UserDefaults.standard.set(allowed, forKey: consentKey)
+        #if !NURI_PUBLIC
+        if !allowed { AlphaVoiceAccess.shared.setApproval(false, token: token) }
+        #endif
         aiAllowed = allowed
     }
 

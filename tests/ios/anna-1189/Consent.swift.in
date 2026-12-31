@@ -1,0 +1,31 @@
+extension AlphaVoiceAccess {
+    // The next simulated tap must wait for the same UIKit transition a
+    // person would have to wait for before the next button is hittable.
+    func decideFixture(_ allow: Bool) async throws {
+        for _ in 0..<650 {
+            if let prompt, prompt.alert.viewIfLoaded?.window != nil,
+               !prompt.alert.isBeingPresented, prompt.alert.transitionCoordinator == nil {
+                let copy = prompt.alert.message ?? ""
+                guard copy.contains("ElevenLabs"), copy.contains("朗读") else {
+                    throw NSError(domain: "ConsentQA-disclosure", code: 1)
+                }
+                let presenter = prompt.alert.presentingViewController
+                prompt.alert.dismiss(animated: false)
+                for _ in 0..<200 {
+                    if presenter?.presentedViewController == nil && prompt.alert.viewIfLoaded?.window == nil {
+                        resolve(prompt.id, allow: allow)
+                        return
+                    }
+                    try await Task.sleep(nanoseconds: 25_000_000)
+                }
+                throw NSError(domain: "ConsentQA-dismiss", code: 1)
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        throw NSError(domain: "ConsentQA-display", code: 1)
+    }
+}
+
+extension AlphaSegmentPlayer {
+    var fixtureIdle: Bool { player == nil && completion == nil && fetch == nil }
+}

@@ -1,0 +1,76 @@
+
+// Append only to the simulator staging copy of AlphaChat.swift.
+private enum AnnaChatCheckFailure: Error {
+    case invalidWAV, unexpectedCount, identityNotRejected, staleReply, unexpectedAudio
+}
+
+private extension AlphaChatModel {
+    func stageReply(_ message: AlphaChatMessage) {
+        sessionID = "20000000-0000-4000-8000-000000000001"
+        messages = [message]
+    }
+
+    func unstageReply() { messages.removeAll() }
+}
+
+@MainActor
+func annaChatChecks(token: String, grant: AlphaVoiceGrant) async throws {
+    let message = try JSONDecoder().decode(AlphaChatMessage.self, from:
+        Data(#"{"id":"20000000-0000-4000-8000-000000000002","role":"ai","text":"合成检查 Test."}"#.utf8))
+    defer { AnnaFixture.mode = .normal }
+    for branch in [false, true] {
+        let model = AlphaChatModel(userID: "synthetic-chat", token: token, pushID: branch ? "synthetic-branch" : nil,
+                                   pushContent: nil, notificationSessionID: nil, onUnauthorized: {})
+        model.stageReply(message)
+        AnnaFixture.mode = grant.voice == .annaSu ? .normal : .legacy
+        var count = 0
+        try await model.readAudio(message, grant: grant) { data in
+            guard AlphaAPI.isVoiceWAV(data) else { throw AnnaChatCheckFailure.invalidWAV }
+            count += 1
+        }
+        guard count == 2 else { throw AnnaChatCheckFailure.unexpectedCount }
+
+        if grant.voice == .annaSu {
+            for badHeader in [true, false] {
+                AnnaFixture.mode = badHeader ? .wrongVoice : .wrongJSON
+                do {
+                    try await model.readAudio(message, grant: grant) { _ in throw AnnaChatCheckFailure.unexpectedAudio }
+                    throw AnnaChatCheckFailure.identityNotRejected
+                } catch AlphaVoiceError.mismatch {}
+            }
+        }
+        AnnaFixture.mode = grant.voice == .annaSu ? .normal : .legacy
+        // A normal preview reaches the delegate. Stopping part 0 must not
+        // complete it successfully or send a request for part 1.
+        if !branch {
+            let clip = try AlphaVoiceClip(data: AnnaFixture.wav)
+            try await clip.play()
+        }
+        let before = AnnaFixture.hit("voice", record: false)
+        var starts = 0
+        do {
+            try await model.readAudio(message, grant: grant) { data in
+                let clip = try AlphaVoiceClip(data: data)
+                try await clip.play {
+                    starts += 1
+                    clip.stop()
+                    clip.stop()
+                }
+            }
+            throw AnnaChatCheckFailure.unexpectedAudio
+        } catch is CancellationError {}
+        guard starts == 1, AnnaFixture.hit("voice", record: false) == before + 1 else {
+            throw AnnaChatCheckFailure.unexpectedCount
+        }
+        // Simulate a disappearing reply between parts. Part two must not play.
+        var delivered = 0
+        do {
+            try await model.readAudio(message, grant: grant) { _ in
+                delivered += 1
+                model.unstageReply()
+            }
+            throw AnnaChatCheckFailure.staleReply
+        } catch is CancellationError {}
+        guard delivered == 1 else { throw AnnaChatCheckFailure.unexpectedCount }
+    }
+}

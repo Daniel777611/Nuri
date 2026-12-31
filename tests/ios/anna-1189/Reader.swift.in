@@ -1,0 +1,321 @@
+
+// Append only to the simulator staging copy of AlphaForYou.swift.
+#if !NURI_PUBLIC
+@MainActor
+private final class AnnaReaderProbe {
+    var first: AlphaNarrationPart?
+    var previews = 0
+    func receive(_ part: AlphaNarrationPart) {
+        previews += 1
+        first = part
+    }
+}
+
+@MainActor
+func annaReaderChecks(token: String, grant: AlphaVoiceGrant) async throws -> Int {
+    var passed = 0
+    func verify(_ condition: Bool, _ name: String) throws {
+        guard condition else { throw NSError(domain: "ReaderQA-"+name, code: 1,
+                                        userInfo: [NSLocalizedDescriptionKey: "ReaderQA-"+name]) }
+        passed += 1
+    }
+    let language = ForYouLanguage("zh-CN")
+    let service = ForYouService(token: token, language: language, aiAllowed: true)
+    let disabled = ForYouService(token: token, language: language, aiAllowed: false)
+    let item = ForYouItem(reference: ForYouReference(kind: .dailyPost, itemID: "reader-fixture",
+                          edition: PushEdition("synthetic-post", "v2")),
+                          title: "合成", contentLanguage: "zh-CN")
+    let reading = ForYouArticle(item: item, readAloudText: "合成 Article", podcastScript: "第一段。第二段。Synthetic podcast.")
+    guard let podcast = reading.narration(mode: .podcast, fallbackLocale: "en"),
+          let edition = podcast.edition else { throw AlphaAPIError.invalidResponse }
+    try verify(edition.version == "v2" && edition.postID == "reader-fixture" && edition.mode == .podcast &&
+               podcast.text == reading.podcastScript && podcast.locale == language.code, "podcast-binding")
+    let plain = reading.narration(mode: .article, fallbackLocale: "en")
+    try verify(plain?.edition?.mode == .article && plain?.text == reading.readAloudText, "article-binding")
+    var unavailable = reading
+    unavailable.sourceAvailable = false
+    try verify(unavailable.narration(mode: .podcast, fallbackLocale: "en") == nil, "unavailable")
+    var versionless = reading
+    versionless.item = ForYouItem(reference: ForYouReference(kind: .dailyPost, itemID: "reader-fixture"),
+                                 title: "合成", contentLanguage: "zh-CN")
+    try verify(versionless.narration(mode: .podcast, fallbackLocale: "en") == nil, "no-version")
+    let book = String(repeating: "测试 Test. ", count: 3100)
+    var legacy = versionless
+    legacy.readAloudText = nil
+    legacy.podcastScript = nil
+    legacy.sections = [.init(body: book)]
+    try verify(legacy.narrationText?.hasSuffix(book) == true, "long-form-untruncated")
+    let local = PushLocalVoice()
+    local.play(["合成"], service: disabled, onUnauthorized: {})
+    try verify(!local.speaking && local.failureMessage != nil, "ai-disabled")
+    AnnaFixture.mode = .normal
+    defer { AnnaFixture.mode = .normal }
+    let probe = AnnaReaderProbe()
+    let url = try await service.narrationFile(podcast.text, locale: podcast.locale, grant: grant,
+                                             edition: edition, cached: nil) { probe.receive($0) }
+    defer { try? FileManager.default.removeItem(at: url) }
+    guard let first = probe.first else { throw AlphaAPIError.invalidResponse }
+    try verify(probe.previews == 1 && first.count == 2, "preview")
+    let totalFrames = try AVAudioFile(forReading: url).length
+    let firstFrames = try AVAudioFile(forReading: first.file).length
+    try verify(totalFrames > firstFrames && firstFrames > 0, "wave-concatenation")
+    let lead = ForYouNarrationLead(id: item.reference.playbackKey + ":podcast", grant: grant, locale: podcast.locale,
+                                  digest: SHA256.hash(data: Data(podcast.text.utf8)), part: first, obtained: Date())
+    try verify(lead.matches(lead.id, text: podcast.text, locale: podcast.locale, grant: grant), "exact-hit")
+    let other = ForYouReference(kind: .dailyPost, itemID: "reader-fixture", edition: PushEdition("synthetic-post", "v3"))
+    try verify(!lead.matches(other.playbackKey + ":podcast", text: podcast.text, locale: podcast.locale, grant: grant), "version")
+    try verify(!lead.matches(item.reference.playbackKey + ":article", text: podcast.text, locale: podcast.locale, grant: grant), "mode")
+    try verify(!lead.matches(lead.id, text: "different", locale: podcast.locale, grant: grant), "text")
+    try verify(!lead.matches(lead.id, text: podcast.text, locale: "en", grant: grant), "locale")
+    let full = try await service.narrationFile(book, locale: language.code, grant: grant,
+                                              edition: nil, cached: nil) { _ in }
+    defer { try? FileManager.default.removeItem(at: full) }
+    let bookFrames = try AVAudioFile(forReading: full).length
+    try verify(bookFrames == totalFrames * Int64(AlphaSegmentPlayer.chunks(book).count), "book-part-order-length")
+    let dense = String(repeating: "测", count: 19_000)
+    let shortPauses = String(repeating: String(repeating: "例", count: 78) + "。", count: 150)
+    for (index, prose) in [dense, shortPauses].enumerated() {
+        let chunks = AlphaSegmentPlayer.chunks(prose)
+        try verify(chunks.count > 1 && chunks.joined() == prose &&
+                   chunks.allSatisfy { $0.unicodeScalars.count <= 7_200 }, "CJK-preservation-\(index)")
+        let file = try await service.narrationFile(prose, locale: language.code, grant: grant,
+                                                   edition: nil, cached: nil) { _ in }
+        defer { try? FileManager.default.removeItem(at: file) }
+        let frames = try AVAudioFile(forReading: file).length
+        try verify(frames == totalFrames * Int64(chunks.count), "CJK-sequencing-\(index)")
+    }
+    for conflict in [false, true] {
+        AnnaFixture.mode = conflict ? .conflict : .wrongVoice
+        let blocked = AnnaReaderProbe()
+        var rejected = false
+        do {
+            let unexpected = try await service.narrationFile(podcast.text, locale: podcast.locale, grant: grant,
+                                                            edition: edition, cached: nil) { blocked.receive($0) }
+            try? FileManager.default.removeItem(at: unexpected)
+        } catch AlphaAPIError.http(409, _) where conflict {
+            rejected = true
+        } catch AlphaVoiceError.mismatch where !conflict {
+            rejected = true
+        }
+        try verify(rejected && blocked.previews == 0, conflict ? "wrong-edition" : "wrong-voice")
+    }
+    return passed
+}
+#endif
+
+#if !NURI_PUBLIC
+@MainActor
+func annaResumeChecks(token: String, grant: AlphaVoiceGrant) async throws -> [String] {
+    let playback = ForYouNarrationPlayback()
+    defer { playback.stop(); AnnaFixture.mode = .normal }
+    var results = [String]()
+    func verify(_ ok: Bool, _ label: String) throws {
+        guard ok else { throw NSError(domain: "ResumeQA-"+label, code: 1) }
+        results.append(label)
+    }
+    let center = NotificationCenter.default
+    let audio = AVAudioSession.sharedInstance()
+    func route(_ reason: AVAudioSession.RouteChangeReason) {
+        center.post(name: AVAudioSession.routeChangeNotification, object: audio,
+                    userInfo: [AVAudioSessionRouteChangeReasonKey:reason.rawValue])
+    }
+    func interrupt(_ state: AVAudioSession.InterruptionType) {
+        center.post(name: AVAudioSession.interruptionNotification, object: audio,
+                    userInfo: [AVAudioSessionInterruptionTypeKey:state.rawValue])
+    }
+    let player = AlphaSegmentPlayer()
+    for routeCase in [true,false] {
+        let before = AnnaFixture.hit("slow",record:false)
+        AnnaFixture.mode = .slow
+        var started = false
+        let pending = Task { try await player.play(text:"test",locale:"en",token:token,grant:grant) { started = true } }
+        for _ in 0..<150 where AnnaFixture.hit("slow",record:false) == before { try await Task.sleep(nanoseconds:10_000_000) }
+        let cancellations = AnnaFixture.hit("cancelled",record:false)
+        route(.newDeviceAvailable)
+        interrupt(.ended)
+        try await Task.sleep(nanoseconds:30_000_000)
+        try verify(AnnaFixture.hit("slow",record:false)>before && AnnaFixture.hit("cancelled",record:false)==cancellations,
+                   routeCase ? "ignore-new-route" : "ignore-interruption-end")
+        if routeCase { route(.oldDeviceUnavailable) } else { interrupt(.began) }
+        for _ in 0..<150 where AnnaFixture.hit("cancelled",record:false) == cancellations { try await Task.sleep(nanoseconds:10_000_000) }
+        let stopped = AnnaFixture.hit("cancelled",record:false)>cancellations
+        if !stopped { pending.cancel() }
+        do { try await pending.value; throw AlphaVoiceError.configuration } catch is CancellationError {}
+        try grant.validate(token: token)
+        try verify(stopped && !started,routeCase ? "unplug-during-download" : "interrupt-during-download")
+    }
+    AnnaFixture.mode = .normal
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".wav")
+    try AnnaFixture.wav.write(to: file)
+    defer { try? FileManager.default.removeItem(at:file) }
+    _ = playback.beginPreparing()
+    let service = ForYouService(token:token, language:ForYouLanguage("zh-CN"), aiAllowed:true)
+    let ref = ForYouReference(kind:.dailyPost, itemID:"long-fixture",edition:PushEdition("synthetic-post","v3"))
+    let edition = AlphaAPI.NarrationEdition(postID:ref.itemID, version:"v3", mode:.podcast)
+    playback.requireVoiceOnResume(grant, service:service, reference:ref,
+                                  text:AnnaFixture.podcastText, locale:"zh-CN", edition:edition)
+    playback.interrupt()
+    playback.prepare("test", language:"en", voice:grant.voice, generated:file,
+                     title:"fixture",allowBackground:true,onEnd:{})
+    try verify(!playback.playing && playback.duration > 0, "pending-reader-stays-paused")
+    playback.toggle()
+    playback.interrupt()
+    try await Task.sleep(nanoseconds:50_000_000)
+    try verify(!playback.playing && !playback.failed,"cancel-pending-resume")
+    let before = AnnaFixture.hit("config",record:false)
+    playback.toggle()
+    for _ in 0..<150 where !playback.playing && !playback.failed { try await Task.sleep(nanoseconds:10_000_000) }
+    try verify(playback.playing && AnnaFixture.hit("config",record:false)>before,"resume-rechecks-provider")
+    playback.interrupt()
+    try verify(AnnaFixture.hit("revalidate",record:false)>0,"resume-pinned-script")
+    for mode in [AnnaFixture.Mode.changedEdition, .offline, .legacy] {
+        if playback.failed {
+            try AnnaFixture.wav.write(to:file)
+            _ = playback.beginPreparing()
+            playback.requireVoiceOnResume(grant, service:service, reference:ref,
+                                          text:AnnaFixture.podcastText, locale:"zh-CN", edition:edition)
+            playback.interrupt()
+            playback.prepare("test",language:"zh-CN",voice:grant.voice,generated:file,
+                             title:"fixture",allowBackground:true,onEnd:{})
+        }
+        AnnaFixture.mode = mode
+        let synths = AnnaFixture.hit("voice",record:false)
+        playback.restart()
+        for _ in 0..<150 where !playback.failed { try await Task.sleep(nanoseconds:10_000_000) }
+        try verify(playback.failed && !playback.playing && !FileManager.default.fileExists(atPath:file.path)
+                && AnnaFixture.hit("voice",record:false)==synths,"reject-stale-replay-"+String(describing:mode))
+    }
+    return results
+}
+#endif
+
+#if !NURI_PUBLIC
+@MainActor
+func annaEditionChecks(token:String, grant:AlphaVoiceGrant) async throws -> [String] {
+    let service = ForYouService(token:token, language:ForYouLanguage("zh-CN"), aiAllowed:true)
+    defer { AnnaFixture.mode = .normal }
+    var reports = [String]()
+    for mode in [AnnaFixture.Mode.longArticle, .longPodcast, .oldLimit, .countDrift, .changedEdition] {
+        let book = mode == .longArticle
+        let edition = AlphaAPI.NarrationEdition(postID:"long-fixture",version:"v3",mode:book ? .article : .podcast)
+        let script = book ? AnnaFixture.articleText : AnnaFixture.podcastText
+        let count = book ? 123 : 150
+        let name = String(describing:mode)
+        let probe = AnnaReaderProbe()
+        AnnaFixture.mode = mode
+        do {
+            let url = try await service.narrationFile(script,locale:"zh-CN",grant:grant,edition:edition,
+                                                       cached:nil) { probe.receive($0) }
+            defer { try? FileManager.default.removeItem(at:url) }
+            let frames = try AVAudioFile(forReading:url).length
+            guard (mode == .longArticle || mode == .longPodcast), probe.first?.count == count, probe.previews == 1,
+                  frames == Int64(count*8400), AnnaFixture.hit("part-"+name,record:false) == count else {
+                throw NSError(domain:"incomplete-"+name,code:1)
+            }
+            reports.append(name+"-parts-"+String(count))
+        } catch AlphaAPIError.http(422,_) where mode == .oldLimit && probe.previews == 0 {
+            reports.append("old-server-no-unversioned-retry")
+        } catch AlphaAPIError.invalidResponse where mode == .countDrift && probe.previews == 1 {
+            reports.append("reject-count-drift")
+        } catch AlphaAPIError.http(409,_) where mode == .changedEdition && probe.previews == 1 {
+            reports.append("reject-midstream-edition-change")
+        }
+    }
+    AnnaFixture.mode = .busyContinuation
+    let path = try await service.narrationFile("Synthetic test",locale:"en",grant:grant,edition:nil,
+                                               cached:nil) { _ in }
+    defer { try? FileManager.default.removeItem(at:path) }
+    let frames = try AVAudioFile(forReading:path).length
+    guard frames == 16_800, AnnaFixture.hit("part-busy-0",record:false)==1,
+          AnnaFixture.hit("part-busy-1",record:false)==2 else { throw AlphaAPIError.invalidResponse }
+    reports.append("429-retry-only-rejected-continuation")
+    return reports
+}
+#endif
+
+#if !NURI_PUBLIC
+private extension ForYouNarrationPlayback {
+    var fixtureAudio: AVAudioPlayer? { player }
+    func fixtureClockReset() { player?.currentTime = 0; tick() }
+}
+
+@MainActor
+func annaClockChecks(token:String,grant:AlphaVoiceGrant) async throws -> [String] {
+    var reports:[String] = []
+    func check(_ ok:Bool,_ label:String) throws {
+        guard ok else { throw NSError(domain:"ClockQA-"+label,code:1) }
+        reports.append(label)
+    }
+    func until(_ label:String,_ ok:()->Bool) async throws {
+        let end = ProcessInfo.processInfo.systemUptime + 6
+        while !ok() {
+            guard ProcessInfo.processInfo.systemUptime < end else { throw NSError(domain:"ClockQA-"+label,code:1) }
+            try await Task.sleep(nanoseconds:10_000_000)
+        }
+    }
+    func wave(_ repeats:Int) throws -> URL {
+        let u=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".wav")
+        var data = Data(AnnaFixture.wav.prefix(44))
+        for _ in 0..<repeats { data.append(AnnaFixture.wav.dropFirst(44)) }
+        func set(_ offset:Int,_ n:Int) {
+            var value = UInt32(n).littleEndian
+            withUnsafeBytes(of:&value){ data.replaceSubrange(offset..<(offset+4),with:$0) }
+        }
+        set(4,data.count-8);set(40,data.count-44)
+        try data.write(to:u)
+        return u
+    }
+    let p=ForYouNarrationPlayback()
+    let service=ForYouService(token:token,language:ForYouLanguage("zh-CN"),aiAllowed:true)
+    let ref=ForYouReference(kind:.dailyPost,itemID:"reader-fixture")
+    defer { p.stop() }
+    let first=AlphaNarrationPart(file:try wave(1),count:4)
+    let full=try wave(4)
+    defer {try? FileManager.default.removeItem(at:full)}
+    var ends=0
+    _=p.beginPreparing()
+    p.requireVoiceOnResume(grant,service:service,reference:ref,text:"Test",locale:"en",edition:nil)
+    p.preview(first,title:"QA",allowBackground:true)
+    try check(p.playing && p.partial,"preview-start")
+    guard let old=p.fixtureAudio else {throw AlphaAPIError.invalidResponse}
+    try await until("first-end"){p.loading && !p.playing && p.partial}
+    try check(ends==0 && abs(p.position-0.35)<0.01,"preview-boundary")
+    p.prepare("Test",language:"en",voice:grant.voice,generated:full,title:"QA",allowBackground:true){ends += 1}
+    p.audioPlayerDidFinishPlaying(old,successfully:true)
+    try check(p.position>=0.34 && p.position<0.6 && p.playing && !p.partial,"preview-to-full")
+    p.interrupt()
+    p.seek(0.90)
+    let before=p.position
+    p.fixtureClockReset()
+    try check(!p.playing && before>0.85 && p.position>=before && ends==0,"clock-no-zero-before-end")
+    p.seek(0.15)
+    try check(abs(p.position-0.15)<0.02 && !p.playing,"manual-seek-back")
+    for _ in 0..<3 {p.changeSpeed()}
+    try check(p.rate==2,"rate-double")
+    p.toggle()
+    try await until("resume"){p.playing}
+    try check(ends==0 && !p.failed,"stale-first-callback")
+    try await until("end"){ends==1}
+    try check(p.finished && p.position==p.duration && !p.playing,"natural-end-once")
+    p.changeSpeed()
+    p.toggle()
+    try await until("replay"){p.playing}
+    try check(p.position<p.duration && p.rate==0.75 && ends==1,"explicit-replay")
+    p.seek(p.duration-0.28)
+    try await until("replay-end"){ends==2}
+    try check(p.finished && !p.playing && p.position==p.duration,"final-seek-and-end")
+    p.restart()
+    try await until("manual-restart"){p.playing}
+    p.stop()
+    try check(!p.playing && p.position==0 && ends==2 && p.fixtureAudio==nil,"manual-stop-no-end")
+    let late=try wave(4)
+    defer {try? FileManager.default.removeItem(at:late)}
+    _=p.beginPreparing()
+    p.preview(first,title:"QA",allowBackground:true)
+    p.interrupt()
+    p.seek(0)
+    p.prepare("Test",language:"en",voice:grant.voice,generated:late,title:"QA",allowBackground:true){ends += 1}
+    try check(!p.playing && !p.partial && p.position==0 && ends==2,"handoff-keeps-pause-and-zero")
+    return reports
+}
+#endif

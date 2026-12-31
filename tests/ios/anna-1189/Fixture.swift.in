@@ -1,0 +1,327 @@
+import SwiftUI
+import AVFoundation
+
+final class AnnaFixture: URLProtocol {
+    enum Mode { case normal, wrongJSON, wrongVoice, conflict, legacy, invalidConfig, slow, badCount, denied, missingHeader, offline, longArticle, longPodcast, countDrift, oldLimit, changedEdition, busyContinuation }
+    static let lock = NSLock()
+    static var values: [String:Int] = [:]
+    static var choice: Mode = .normal
+    static var mode: Mode {
+        get { lock.lock(); defer { lock.unlock() }; return choice }
+        set { lock.lock(); choice = newValue; lock.unlock() }
+    }
+    static func hit(_ key: String, record: Bool = true) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        if record { values[key, default: 0] += 1 }
+        return values[key] ?? 0
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    private static var activeSlow: UUID?
+    private static var stoppedIDs: Set<UUID> = []
+    private let requestID = UUID()
+    private var paused = false
+    static func pendingID() -> UUID? {
+        lock.lock(); defer { lock.unlock() }
+        return activeSlow
+    }
+    static func stopped(_ id: UUID) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return stoppedIDs.contains(id)
+    }
+    private func hold() {
+        Self.lock.lock(); defer { Self.lock.unlock() }
+        paused = true
+        Self.activeSlow = requestID
+        Self.values["slow",default:0] += 1
+    }
+    override func stopLoading() {
+        Self.lock.lock(); defer { Self.lock.unlock() }
+        guard paused else { return }
+        paused = false
+        Self.stoppedIDs.insert(requestID)
+        if Self.activeSlow == requestID { Self.activeSlow = nil }
+        Self.values["cancelled",default:0] += 1
+    }
+    static let articleText = String(repeating:"测",count:19_000)
+    static let podcastText = String(repeating:String(repeating:"例",count:78)+"。",count:150)
+    static let wav: Data = {
+        var d = Data()
+        func word(_ value: UInt16) { var v = value.littleEndian; withUnsafeBytes(of:&v) { d.append(contentsOf:$0) } }
+        func size(_ value: UInt32) { var v = value.littleEndian; withUnsafeBytes(of:&v) { d.append(contentsOf:$0) } }
+        d.append(contentsOf:"RIFF".utf8); size(36 + 16800); d.append(contentsOf:"WAVEfmt ".utf8)
+        size(16); word(1); word(1); size(24000); size(48000); word(2); word(16)
+        d.append(contentsOf:"data".utf8); size(16800); d.append(Data(repeating:0,count:16800))
+        // A one-LSB impulse exercises transport without posing as voice.
+        d[44] = 1
+        return d
+    }()
+    override func startLoading() {
+        let mode = Self.mode
+        func reject(_ line: Int = #line) {
+            _ = Self.hit("invalid-\(line)")
+            _ = Self.hit("violation")
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+        }
+        guard let url = request.url, url.host == "anna-fixture.invalid", url.scheme == "https",
+              ["Bearer offline-a","Bearer offline-b"].contains(request.value(forHTTPHeaderField:"Authorization") ?? "")
+        else { return reject() }
+        let path = url.path
+        let consent = request.value(forHTTPHeaderField:"X-Nuri-Voice-Consent")
+        let expected = mode == .legacy ? "marin" : "anna_su"
+        let other = expected == "marin" ? "anna_su" : "marin"
+        let responseVoice = mode == .wrongVoice ? other : expected
+        var headers = ["Content-Type":"application/json"]
+        var status = 200
+        var data = Data()
+        func json(_ object: [String: Any]) { data = try! JSONSerialization.data(withJSONObject:object) }
+        if path == "/api/voice/config" {
+            guard request.httpMethod == "GET", consent == nil else { return reject() }
+            _ = Self.hit("config")
+            if mode == .offline {
+                client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+                return
+            }
+            if mode == .legacy { json(["provider":"openai","voice":"marin","consent_version":NSNull()]) }
+            else { json(["provider":"elevenlabs","voice":"anna_su","consent_version":mode == .invalidConfig ? "elevenlabs-v2" : "elevenlabs-v1"]) }
+        } else if path == "/api/feed/daily-post/long-fixture" {
+            guard request.httpMethod == "GET", consent == nil, url.query == "locale=zh-CN" else { return reject() }
+            _ = Self.hit("revalidate")
+            json(["state":"ready","card":["id":"long-fixture","content_id":"synthetic-post","locale":"zh-CN",
+                 "content_version": mode == .changedEdition ? "v4" : "v3", "podcast_script":Self.podcastText,
+                 "read_aloud_text":Self.articleText]])
+        } else if path == "/api/chat/realtime/call" && request.httpMethod == "DELETE" {
+            status = 204
+        } else {
+            guard request.httpMethod == "POST", consent == (mode == .legacy ? nil : "elevenlabs-v1") else { return reject() }
+            var payload = request.httpBody ?? Data()
+            if payload.isEmpty, let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var buffer = [UInt8](repeating:0, count:4096)
+                while payload.count < 200_000 {
+                    let bytes = stream.read(&buffer, maxLength:4096)
+                    if bytes < 0 { return reject() }
+                    if bytes == 0 { break }
+                    payload.append(contentsOf:buffer.prefix(bytes))
+                }
+            }
+            let body = (try? JSONSerialization.jsonObject(with:payload)) as? [String:Any] ?? [:]
+            _ = Self.hit("voice")
+            if mode != .missingHeader { headers["X-Nuri-Voice"] = responseVoice }
+            if path.hasSuffix("/audio") {
+                guard (path.hasPrefix("/api/chat/push-branches/") || path.hasPrefix("/api/chat/sessions/")),
+                      let query = url.query, query.hasSuffix("&voice="+expected) else { return reject() }
+                json(["voice":mode == .wrongJSON ? other : expected, "audio_base64":Self.wav.base64EncodedString(),
+                      "mime_type":"audio/wav","has_more":query.hasPrefix("part=0&")])
+            } else if path == "/api/chat/realtime/call" {
+                guard body["manual_turns"] as? Bool == true, body["voice"] as? String == "anna_su" else { return reject() }
+                headers["X-Nuri-Voice"] = nil
+                json(["sdp":"v=0\r\n","manual_turns":true,"voice":responseVoice,
+                      "connection":["id":"rtc_test","proof":String(repeating:"a",count:64),"expires":2147483647],
+                      "transcript":["proof":String(repeating:"b",count:64),"expires":2147483647]])
+            } else if path == "/api/push/narration" || path == "/api/voice/preview" {
+                guard body["ai_consent_version"] as? String == AlphaAPI.aiConsentVersion, body["voice"] as? String == expected
+                else { return reject() }
+                headers["Content-Type"] = "audio/wav"
+                data = Self.wav
+                if path == "/api/push/narration" {
+                    guard let part = body["part"] as? Int, let text = body["text"] as? String,
+                          !text.isEmpty && text.unicodeScalars.count <= 24000 else { return reject() }
+                    if mode == .busyContinuation && Self.hit("part-busy-"+String(part)) == 1 && part == 1 {
+                        status = 429
+                        headers["Retry-After"] = "1"
+                    }
+                    var count = 2
+                    if [.longArticle, .longPodcast, .countDrift, .oldLimit, .changedEdition].contains(mode) {
+                        let book = mode == .longArticle
+                        count = book ? 123 : 150
+                        guard part == Self.hit("part-"+String(describing:mode))-1, part < count,
+                              body["daily_post_id"] as? String == "long-fixture", body["content_version"] as? String == "v3",
+                              body["locale"] as? String == "zh-CN",
+                              body["narration_mode"] as? String == (book ? "article" : "podcast"),
+                              text == (book ? Self.articleText : Self.podcastText) else { return reject() }
+                        if mode == .countDrift && part == 1 { count += 1 }
+                        if mode == .oldLimit { status = 422 }
+                        if mode == .changedEdition && part == 1 { status = 409 }
+                    } else if body["daily_post_id"] != nil {
+                        guard body["daily_post_id"] as? String == "reader-fixture", body["content_version"] as? String == "v2",
+                              body["narration_mode"] as? String == "podcast", text == "第一段。第二段。Synthetic podcast." else { return reject() }
+                    } else if body["content_version"] != nil || body["narration_mode"] != nil { return reject() }
+                    guard (0..<count).contains(part) else { return reject() }
+                    headers["X-Nuri-Narration-Part-Count"] = String(count)
+                    headers["X-Nuri-Narration-Has-More"] = part+1 < count && mode != .badCount ? "true" : "false"
+                }
+                if mode == .conflict { status = 409 }
+                if mode == .denied { status = 403 }
+                if mode == .slow { hold(); return }
+            } else { return reject() }
+        }
+        let response = HTTPURLResponse(url:url,statusCode:status,httpVersion:nil,headerFields:headers)!
+        client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
+        client?.urlProtocol(self,didLoad:data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@main struct AnnaOfflineApp: App {
+    @State private var line = "Anna Su · Mock"
+    var body: some Scene { WindowGroup { Text(line).task { await run() } } }
+    @MainActor func run() async {
+        let url = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("results.txt")
+        var results = [String]()
+        func report(_ value: String) {
+            line = value
+            results.append(value)
+            try? results.joined(separator:"\n").write(to:url,atomically:true,encoding:.utf8)
+        }
+        func check(_ ok:Bool, _ label:String) throws {
+            if !ok { throw NSError(domain:"AnnaQA-"+label, code:1) }
+            report("PASS "+label)
+        }
+        var phase = "init"
+        do {
+            report("READY")
+            try await Task.sleep(nanoseconds:600_000_000)
+            let gate = AlphaVoiceAccess.shared, api = AlphaAPI()
+            let token = "offline-a", user = "synthetic-a"
+            let defaults = UserDefaults.standard
+            defaults.set(false, forKey:Alpha0Style.consentKey(user))
+            gate.bind(userID:user,token:token,language:"zh-CN")
+            gate.setApproval(false, token:token)
+            do { _ = try await gate.authorize(token:token); throw AlphaVoiceError.configuration }
+            catch AlphaVoiceError.declined {}
+            try check(AnnaFixture.hit("config",record:false)==0, "AI-off-no-config")
+            defaults.set(true,forKey:Alpha0Style.consentKey(user))
+            phase = "decline"
+            let no = Task { try await gate.authorize(token:token) }
+            try await gate.decideFixture(false)
+            do { _ = try await no.value; throw AlphaVoiceError.configuration } catch AlphaVoiceError.declined {}
+            try check(!gate.approved && AnnaFixture.hit("voice",record:false)==0, "separate-decline-no-audio")
+            phase = "opt-in"
+            let yes = Task { try await gate.authorize(token:token) }
+            try await gate.decideFixture(true)
+            let grant = try await yes.value
+            try check(grant.voice == .annaSu && gate.approved, "disclosure-and-opt-in")
+            phase = "preview"
+            let preview = try await api.voicePreview(grant:grant,locale:"zh-CN",token:token)
+            try check(AlphaAPI.isVoiceWAV(preview), "preview")
+            var zeroPCM = preview
+            zeroPCM[44] = 0
+            try check(!AlphaAPI.isVoiceWAV(zeroPCM), "reject-silent-pcm")
+            try check(!AlphaAPI.isVoiceWAV(Data(preview.dropLast(2))), "reject-truncated-pcm")
+            var badFormat = preview
+            badFormat[24] = 0
+            try check(!AlphaAPI.isVoiceWAV(badFormat), "reject-wrong-sample-rate")
+            for mode in [AnnaFixture.Mode.wrongVoice,.missingHeader,.denied] {
+                AnnaFixture.mode = mode
+                do { _ = try await api.voicePreview(grant:grant,locale:"en",token:token); throw AlphaVoiceError.configuration }
+                catch AlphaVoiceError.mismatch where mode != .denied {}
+                catch AlphaAPIError.http(403,_) where mode == .denied {}
+                report("PASS reject-preview-\(mode)")
+            }
+            phase = "chat"
+            try await annaChatChecks(token: token, grant: grant)
+            report("PASS chat-and-branch-parts-header-json-stale")
+            phase = "reader"
+            let n = try await annaReaderChecks(token: token, grant: grant)
+            report("PASS reader-checks=\(n)")
+            phase = "long-editions"
+            for label in try await annaEditionChecks(token:token,grant:grant) { report("PASS "+label) }
+            phase = "playback-clock"
+            for label in try await annaClockChecks(token:token,grant:grant) { report("PASS "+label) }
+            phase = "metadata"
+            AnnaFixture.mode = .badCount
+            do {
+                _ = try await api.downloadNarrationPart(text:"test",locale:"en",voice:.annaSu,part:0,token:token,grant:grant)
+                throw AlphaVoiceError.configuration
+            } catch AlphaAPIError.invalidResponse {}
+            report("PASS bad-count")
+            phase = "live"
+            for result in try await runAnnaLiveQA(token: token, grant: grant) { report("PASS "+result) }
+            phase = "withdrawal"
+            AnnaFixture.mode = .slow
+            let startsBefore = AnnaFixture.hit("slow",record:false)
+            let stopsBefore = AnnaFixture.hit("cancelled",record:false)
+            let outstanding = Task { try await api.voicePreview(grant:grant,locale:"en",token:token) }
+            for _ in 0..<150 where AnnaFixture.hit("slow", record:false)==startsBefore { try await Task.sleep(nanoseconds:10_000_000) }
+            try check(AnnaFixture.hit("slow",record:false)==startsBefore+1, "withdraw-request-started")
+            guard let requestID = AnnaFixture.pendingID() else { throw AlphaVoiceError.configuration }
+            let sent = AnnaFixture.hit("voice",record:false)
+            gate.setApproval(false,token:token)
+            try check(!gate.approved, "withdraw-immediate")
+            do { try grant.validate(token:token); throw AlphaVoiceError.configuration } catch is CancellationError {}
+            report("PASS withdrawn-grant-rejected")
+            do { _ = try await outstanding.value; throw AlphaVoiceError.configuration } catch is CancellationError {}
+            do { _ = try await api.voicePreview(grant:grant,locale:"en",token:token); throw AlphaVoiceError.configuration }
+            catch is CancellationError {}
+            try check(AnnaFixture.hit("voice",record:false)==sent, "withdraw-no-new-request")
+            // Cancellation of a task and URLProtocol.stopLoading have independent delivery.
+            let stopDeadline = ProcessInfo.processInfo.systemUptime + 1.5
+            while !AnnaFixture.stopped(requestID) && ProcessInfo.processInfo.systemUptime < stopDeadline {
+                try await Task.sleep(nanoseconds:10_000_000)
+            }
+            try check(AnnaFixture.stopped(requestID) && AnnaFixture.hit("cancelled",record:false)==stopsBefore+1 &&
+                      !gate.approved, "withdraw-inflight")
+            AnnaFixture.mode = .normal
+            gate.setApproval(true,token:token)
+            let renewed = try await gate.authorize(token:token)
+            try check(renewed != grant, "regrant-epoch")
+            phase = "withdraw-playing"
+            let player = AlphaSegmentPlayer()
+            var started = false, stoppedImmediately = false
+            do {
+                try await player.play(text:"中文。 Test.",locale:"zh-CN",token:token,grant:renewed) {
+                    started = true
+                    gate.setApproval(false,token:token)
+                    stoppedImmediately = player.fixtureIdle
+                }
+                throw AlphaVoiceError.configuration
+            } catch is CancellationError {}
+            try check(started && !gate.approved && stoppedImmediately && player.fixtureIdle, "withdraw-playing")
+            gate.setApproval(true,token:token)
+            let beforeSwitch = try await gate.authorize(token:token)
+            phase = "account"
+            defaults.set(true,forKey:Alpha0Style.consentKey("synthetic-b"))
+            gate.bind(userID:"synthetic-b",token:"offline-b",language:"en")
+            try check(!gate.approved, "second-account-not-authorized")
+            do { try beforeSwitch.validate(token:"offline-b");throw AlphaVoiceError.configuration } catch is CancellationError {}
+            report("PASS stale-grant")
+            phase = "legacy"
+            AnnaFixture.mode = .legacy
+            let old = try await gate.authorize(token:"offline-b")
+            try check(old.voice == .marin, "disabled-config")
+            _ = try await api.voicePreview(grant:old,locale:"en",token:"offline-b")
+            _ = try await api.downloadNarrationPart(text:"Test",locale:"en",voice:.marin,part:0,token:"offline-b",grant:old)
+            try await annaChatChecks(token:"offline-b",grant:old)
+            report("PASS old-chat-branch-preview-narration")
+            phase = "provider"
+            _ = try await gate.refresh(token:"offline-b")
+            do { try old.validate(token:"offline-b");throw AlphaVoiceError.configuration } catch is CancellationError {}
+            report("PASS provider-change")
+            AnnaFixture.mode = .invalidConfig
+            do { _ = try await gate.refresh(token:"offline-b"); throw AlphaVoiceError.mismatch } catch AlphaVoiceError.configuration {}
+            try check(gate.selected == nil, "unknown-consent-version")
+            try check(AnnaFixture.hit("violation",record:false)==0, "transport-constraints")
+            phase = "resume"
+            AnnaFixture.mode = .normal
+            gate.bind(userID:user,token:token,language:"zh-CN")
+            let reader = try await gate.authorize(token:token)
+            for label in try await annaResumeChecks(token:token,grant:reader) { report("PASS "+label) }
+            try check(AnnaFixture.hit("violation",record:false)==0, "resume-transport-constraints")
+            phase = "sign-out"
+            AnnaFixture.mode = .normal
+            gate.bind(userID:user,token:token,language:"zh-CN")
+            let afterSwitch = try await gate.authorize(token:token)
+            try check(afterSwitch != beforeSwitch, "same-account-new-generation")
+            gate.bind(userID:nil,token:nil,language:nil)
+            do { try afterSwitch.validate(token:token); throw AlphaVoiceError.configuration } catch is CancellationError {}
+            report("PASS logout-invalidates")
+            report("COMPLETE")
+        } catch {
+            let e = error as NSError
+            report("FAIL \(phase) \(e.domain) \(e.code) \(String(describing:error).prefix(90)) counters=\(AnnaFixture.values)")
+        }
+    }
+}

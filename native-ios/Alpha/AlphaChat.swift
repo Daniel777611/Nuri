@@ -10,6 +10,64 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+// A paused or interrupted AVAudioPlayer also reports isPlaying == false.
+// Only a successful delegate callback may advance to another reply segment.
+// Each clip owns its own delegate so a late callback cannot complete a newer clip.
+@MainActor
+final class AlphaVoiceClip: NSObject, AVAudioPlayerDelegate {
+    private let player: AVAudioPlayer
+    private var completion: CheckedContinuation<Void, Error>?
+    private var used = false
+
+    init(data: Data) throws {
+        player = try AVAudioPlayer(data: data)
+        super.init()
+    }
+
+    func play(started: () -> Void = {}) async throws {
+        try Task.checkCancellation()
+        guard !used else { throw CancellationError() }
+        used = true
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                completion = continuation
+                player.delegate = self
+                guard player.play(), player.isPlaying else {
+                    finish(.failure(AlphaAPIError.invalidResponse))
+                    return
+                }
+                started()
+            }
+        }, onCancel: { [weak self] in
+            Task { @MainActor in self?.stop() }
+        })
+        try Task.checkCancellation()
+    }
+
+    func stop() {
+        used = true
+        finish(.failure(CancellationError()))
+    }
+
+    private func finish(_ result: Result<Void, Error>) {
+        guard let pending = completion else { return }
+        completion = nil
+        player.delegate = nil
+        player.stop()
+        pending.resume(with: result)
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor in
+            finish(flag ? .success(()) : .failure(AlphaAPIError.invalidResponse))
+        }
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        Task { @MainActor in finish(.failure(AlphaAPIError.invalidResponse)) }
+    }
+}
+
 struct PushChatEntry: Identifiable {
     let id: String
     let content: PushContentLink?
@@ -31,7 +89,6 @@ struct PushChatEntry: Identifiable {
 struct AlphaChat: View {
     @Environment(\.locale) private var locale
     @Environment(\.scenePhase) private var scenePhase
-    private let preferredVoice = AlphaVoice.marin
     @StateObject private var model: AlphaChatModel
 
     private let userID: String
@@ -70,7 +127,7 @@ struct AlphaChat: View {
     @State private var reportMessage: AlphaChatMessage?
     @State private var copiedReply = false
     @State private var readingReplyID: String?
-    @State private var replyPlayer: AVAudioPlayer?
+    @State private var replyPlayer: AlphaVoiceClip?
     @State private var replyTask: Task<Void, Never>?
     @State private var mediaError: String?
     @State private var selectingAttachments = false
@@ -157,11 +214,11 @@ struct AlphaChat: View {
             .overlay {
                 if push == nil, let sessionID = model.sessionID {
                     AlphaRealtimeVoicePanel(token: token, sessionID: sessionID, presented: presentingLiveVoice,
-                                            allowed: aiAllowed, locale: chatLanguage, voice: preferredVoice,
+                                            allowed: aiAllowed, locale: chatLanguage,
                                             onClose: { presentingLiveVoice = false },
                                             onTranscriptSaved: model.mergeSavedVoice,
                                             onUnauthorized: onUnauthorized)
-                        .id(sessionID + ":" + preferredVoice.rawValue)
+                        .id(sessionID + ":" + userID)
                         .allowsHitTesting(presentingLiveVoice)
                 }
             }
@@ -186,8 +243,18 @@ struct AlphaChat: View {
         .task(id: aiAllowed && scenePhase == .active && model.hasRemoteProductImages) {
             await model.refreshProductImages(aiAllowed: aiAllowed && scenePhase == .active)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .alphaVoiceInvalidated)) { _ in
+            // A new config may invalidate the last voice while this tap is
+            // still authorizing. Pending requests are cancelled by the gate.
+            if replyPlayer != nil { stopReading() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .alphaVoiceAudioInterrupted)) { _ in
+            stopReading()
+        }
+        .onChange(of: token) { _ in stopReading() }
 #endif
         .onChange(of: model.sessionID) { id in
+            if readingReplyID != nil { stopReading() }
             if let id { composerText.bind(to: id) }
         }
         .fullScreenCover(item: $openedBranch) { target in
@@ -223,13 +290,13 @@ struct AlphaChat: View {
         }
         .onChange(of: editorFocused) { focused in push?.onEditorFocus?(focused) }
         .onDisappear {
+            stopReading()
             if showingOrigin || openedBranch != nil { return }
             openingTask?.cancel()
             sendTask?.cancel()
 #if !NURI_PUBLIC
             model.endProductImages()
 #endif
-            stopReading()
             cancelRecording()
             selectingAttachments = false
             attachmentPreview = nil
@@ -884,7 +951,7 @@ struct AlphaChat: View {
             }
         }
         HStack(spacing: 0) {
-            if aiAllowed, message.text?.isEmpty == false, recording == nil, transcribeID == nil {
+            if aiAllowed, message.text?.isEmpty == false, !voiceBusy {
                 buttonIcon(readingReplyID == message.id ? "stop.circle" : "speaker.wave.2",
                            label: readingReplyID == message.id ? t("Stop reading", "停止朗读") : readReplyLabel) {
                     readReply(message)
@@ -1895,43 +1962,46 @@ struct AlphaChat: View {
     private func readReply(_ message: AlphaChatMessage) {
         let toggleOff = readingReplyID == message.id
         stopReading()
-        guard !toggleOff && aiAllowed else { return }
-        let voice = preferredVoice
+        guard !toggleOff && aiAllowed && !voiceBusy else { return }
+        mediaError = nil
         readingReplyID = message.id
         replyTask = Task {
+            defer {
+                if !Task.isCancelled && readingReplyID == message.id { stopReading() }
+            }
             do {
 #if NURI_PUBLIC
                 guard let text = message.text else { throw AlphaChatFailure.malformedResponse }
-                try await AlphaLocalSpeech.speak(text, locale: chatLanguage, voice: voice)
+                try await AlphaLocalSpeech.speak(text, locale: chatLanguage, voice: .marin)
 #else
-                for part in 0...120 {
-                    let reply = try await model.replyAudio(message, part: part, voice: voice)
-                    try Task.checkCancellation()
-                    guard readingReplyID == message.id, let audio = Data(base64Encoded: reply.audioBase64),
-                          reply.audioBase64.count <= 3_600_000 else { throw AlphaChatFailure.malformedResponse }
+                try Task.checkCancellation()
+                let grant = try await AlphaVoiceAccess.shared.authorize(token: token)
+                try await model.readAudio(message, grant: grant) { audio in
+                    try grant.validate(token: token)
+                    guard readingReplyID == message.id, !voiceBusy else { throw CancellationError() }
+                    let player = try AlphaVoiceClip(data: audio)
                     let session = AVAudioSession.sharedInstance()
                     try session.setCategory(.playback, mode: .spokenAudio, options: [])
                     try session.setActive(true)
-                    let player = try AVAudioPlayer(data: audio)
                     replyPlayer = player
-                    guard player.play() else { throw AlphaChatFailure.malformedResponse }
-                    while player.isPlaying {
-                        try await Task.sleep(nanoseconds: 100_000_000)
-                    }
-                    try Task.checkCancellation()
-                    if !reply.hasMore { break }
+                    try await player.play()
+                    try grant.validate(token: token)
+                    guard readingReplyID == message.id, !voiceBusy else { throw CancellationError() }
                 }
 #endif
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, readingReplyID == message.id else { return }
                 model.recoverIfUnauthorized(error)
-                if readingReplyID == message.id {
-                    mediaError = t("Couldn’t play this reply.", "无法播放这条回复。")
+#if !NURI_PUBLIC
+                if let failure = error as? AlphaVoiceError {
+                    mediaError = failure.localizedDescription
+                    return
                 }
+#endif
+                mediaError = t("Couldn’t play this reply. Please try again.", "这条回复暂时无法朗读，请重试。", "這則回覆暫時無法朗讀，請重試。")
             }
-            if !Task.isCancelled && readingReplyID == message.id { stopReading() }
         }
     }
 
@@ -2362,15 +2432,30 @@ private struct AlphaChatReportResult: Decodable {
     let reported: Bool
 }
 
+#if !NURI_PUBLIC
 private struct AlphaChatReplyAudio: Decodable {
+    let voice: String
+    let mimeType: String
     let audioBase64: String
     let hasMore: Bool
 
     enum CodingKeys: String, CodingKey {
+        case voice
+        case mimeType = "mime_type"
         case audioBase64 = "audio_base64"
         case hasMore = "has_more"
     }
+
+    func checkedWAV(for expected: AlphaVoice) throws -> Data {
+        guard voice == expected.rawValue else { throw AlphaVoiceError.mismatch }
+        guard mimeType.lowercased() == "audio/wav", audioBase64.utf8.count <= 3_600_000,
+              let audio = Data(base64Encoded: audioBase64), AlphaAPI.isVoiceWAV(audio) else {
+            throw AlphaChatFailure.malformedResponse
+        }
+        return audio
+    }
 }
+#endif
 
 private struct AlphaChatTranscribeRequest: Encodable {
     let audioBase64: String
@@ -3654,12 +3739,31 @@ private final class AlphaChatModel: ObservableObject {
     }
 
 #if !NURI_PUBLIC
-    func replyAudio(_ message: AlphaChatMessage, part: Int, voice: AlphaVoice) async throws -> AlphaChatReplyAudio {
-        guard let sessionID else { throw AlphaChatFailure.malformedResponse }
-        let path = try messagePath(sessionID: sessionID, messageID: message.id) + "/audio?part=\(part)&voice=\(voice.rawValue)"
-        return try await api.send(path, token: token, body: EmptyChatBody())
+    // Both chat routes resolve an existing reply by ID. Never submit text from
+    // the bubble or replace a failing segment with a different speaker.
+    func readAudio(_ message: AlphaChatMessage, grant: AlphaVoiceGrant,
+                   play: @MainActor (Data) async throws -> Void) async throws {
+        guard let sessionID, message.role == "ai", message.text?.isEmpty == false else {
+            throw AlphaChatFailure.malformedResponse
+        }
+        let path = try messagePath(sessionID: sessionID, messageID: message.id)
+        @MainActor func checkOwner() throws {
+            try Task.checkCancellation()
+            try grant.validate(token: token)
+            guard self.sessionID == sessionID,
+                  messages.contains(where: { $0.id == message.id && $0.role == "ai" && $0.text == message.text })
+            else { throw CancellationError() }
+        }
+        for part in 0...120 {
+            try checkOwner()
+            let reply: AlphaChatReplyAudio = try await api.voiceReply(
+                path: path + "/audio?part=\(part)&voice=\(grant.voice.rawValue)", token: token, grant: grant)
+            try checkOwner()
+            guard part < 120 || !reply.hasMore else { throw AlphaChatFailure.malformedResponse }
+            try await play(reply.checkedWAV(for: grant.voice))
+            if !reply.hasMore { return }
+        }
     }
-
 #endif
     func transcribe(_ audio: Data, locale: Locale) async throws -> String {
         let submittedLocale = String(locale.identifier.replacingOccurrences(of: "_", with: "-").prefix(32))

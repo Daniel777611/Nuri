@@ -66,7 +66,13 @@ private enum AlphaSignInError: LocalizedError {
 
 @MainActor
 final class AlphaSession: ObservableObject {
-    @Published private(set) var token: String?
+    @Published private(set) var token: String? {
+        didSet {
+            #if !NURI_PUBLIC
+            AlphaVoiceAccess.shared.bind(userID: user?.id, token: token, language: user?.language)
+            #endif
+        }
+    }
     @Published private(set) var user: AlphaUser?
     @Published private(set) var isRestoring = true
     @Published private(set) var restorationError: String?
@@ -168,6 +174,9 @@ final class AlphaSession: ObservableObject {
         defer { isSigningOut = false }
 
         let currentToken = token
+        #if !NURI_PUBLIC
+        AlphaVoiceAccess.shared.bind(userID: nil, token: nil, language: nil)
+        #endif
         do {
             if let currentToken {
                 try await AlphaPush.shared.prepareSignOut(token: currentToken)
@@ -176,6 +185,9 @@ final class AlphaSession: ObservableObject {
             try keychain.remove()
         } catch {
             if let user, let currentToken, token == currentToken {
+                #if !NURI_PUBLIC
+                AlphaVoiceAccess.shared.bind(userID: user.id, token: currentToken, language: user.language)
+                #endif
                 AlphaPush.shared.setSession(userID: user.id, token: currentToken, locale: user.language)
             }
             throw error
@@ -194,6 +206,9 @@ final class AlphaSession: ObservableObject {
     func updateIdentity(_ identity: AlphaUser, expectedToken: String) {
         guard token == expectedToken, user?.id == identity.id else { return }
         user = identity
+        #if !NURI_PUBLIC
+        if !isSigningOut { AlphaVoiceAccess.shared.bind(userID: identity.id, token: token, language: identity.language) }
+        #endif
         if !isSigningOut { AlphaPush.shared.setSession(userID: identity.id, token: expectedToken, locale: identity.language) }
     }
 

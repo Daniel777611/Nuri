@@ -1,0 +1,283 @@
+
+// APPEND to the isolated QA build of AlphaRealtimeVoice.swift. No WebRTC,
+// no remote document, no microphone and no third-party resources.
+#if !NURI_PUBLIC
+// This observer is appended only to the local simulator project.
+@MainActor
+private final class AnnaTestPage: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+    let nonce = UUID().uuidString
+    weak var view: WKWebView?
+    var navigation: WKNavigation?
+    var committed = false
+    var finished = false
+    var bridge = false
+    var problem: String?
+    let page: Int
+    let began = ProcessInfo.processInfo.systemUptime
+    static var events: [String] = []
+    init(_ page: Int) { self.page = page; super.init() }
+    func record(_ label: String) {
+        let elapsed = Int((ProcessInfo.processInfo.systemUptime - began) * 1000)
+        Self.events.append("page=\(page) \(label) ms=\(elapsed)")
+        let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("web-events.txt")
+        try? Self.events.joined(separator:"\n").write(to:file, atomically:true, encoding:.utf8)
+    }
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation n: WKNavigation!) {
+        guard webView === view, n === navigation else { return }
+        record("started")
+    }
+    func webView(_ webView: WKWebView, didCommit n: WKNavigation!) {
+        guard webView === view, n === navigation else { return }
+        committed = true
+        record("committed")
+    }
+    func webView(_ webView: WKWebView, didFinish n: WKNavigation!) {
+        guard webView === view, n === navigation else { return }
+        finished = true
+        record("finished")
+    }
+    func fail(_ reason: String) { problem = reason; record("error-"+reason) }
+    func webView(_ webView: WKWebView, didFail n: WKNavigation!, withError error: Error) {
+        if webView === view, n === navigation { fail("navigation-\((error as NSError).code)") }
+    }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError error: Error) {
+        if webView === view, n === navigation { fail("provisional-\((error as NSError).code)") }
+    }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if webView === view { fail("web-process-terminated") }
+    }
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let view, message.webView === view, message.frameInfo.isMainFrame,
+              message.name == "annaPageReady", message.body as? String == nonce else { return }
+        bridge = true
+        record("bridge-ready")
+    }
+}
+
+
+@MainActor
+func runAnnaLiveQA(token: String, grant: AlphaVoiceGrant) async throws -> [String] {
+    try await AlphaRealtimeCall.exerciseBridge(token: token, grant: grant)
+}
+
+private extension AlphaRealtimeCall {
+    static func exerciseBridge(token: String, grant: AlphaVoiceGrant) async throws -> [String] {
+        func check(_ ok: Bool, _ test: String) throws {
+            guard ok else { throw NSError(domain: "LiveQA-" + test, code: 1,
+                                         userInfo: [NSLocalizedDescriptionKey: "LiveQA-" + test]) }
+        }
+        func wait(_ test: String, _ ready: () async throws -> Bool) async throws {
+            for _ in 0..<200 {
+                if try await ready() { return }
+                try await Task.sleep(nanoseconds: 40_000_000)
+            }
+            try check(false, test)
+        }
+        let legacy = VoiceAnswer(sdp: "v=0\r\n", connection: .init(id: "rtc_test",
+            proof: String(repeating: "a", count: 64), expires: 2_147_483_647),
+            transcript: nil, manualTurns: nil, voice: nil)
+        try check(legacy.accepts(.marin) && !legacy.accepts(.annaSu), "legacy")
+        let unmanaged = VoiceAnswer(sdp: legacy.sdp, connection: legacy.connection,
+                                    transcript: nil, manualTurns: false, voice: "anna_su")
+        try check(!unmanaged.accepts(.annaSu) && !unmanaged.accepts(.marin), "manual")
+        let call = AlphaRealtimeCall(token: token, sessionID: UUID().uuidString, locale: "zh-CN",
+                                     onSaved: { _ in }, onUnauthorized: {})
+        defer {
+            AnnaFixture.mode = .normal
+            call.endForNavigation(keepTranscript: false)
+        }
+        call.setPresented(true, allowed: true, dismiss: {})
+        call.pendingSave = VoiceTranscript(sessionID: call.sessionID, callID: "rtc_new",
+            permit: VoicePermit(proof: legacy.connection.proof, expires: legacy.connection.expires), entries: [])
+        call.handleSaveUnauthorized(callID: "rtc_old")
+        let cancelled = Task { @MainActor in call.handleSaveUnauthorized(callID: "rtc_new") }
+        cancelled.cancel()
+        await cancelled.value
+        try check(call.presented && call.pendingSave?.callID == "rtc_new", "stale-save-401")
+        call.pendingSave = nil
+        // No system prompt, navigation or capture. Supply an unstarted, blank
+        // WKView before activation so the production loader is never invoked.
+        let permissionID = UUID()
+        call.setPresented(true, allowed: true, dismiss: {})
+        call.operation = permissionID
+        call.voiceGrant = grant
+        call.stage = .connecting
+        call.step = .preparingMicrophone
+        call.awaitingMicrophone = true
+        call.sceneChanged(.inactive, allowed: true)
+        call.microphoneReturned(true, for: permissionID)
+        try check(call.permissionReady && call.transport == nil && !call.started, "inactive-grant")
+        call.transport = call.makeTransport()
+        call.sceneChanged(.active, allowed: true)
+        try await wait("foreground") { call.resumeAfterPermission(); return call.step == .loadingClient }
+        try check(!call.awaitingMicrophone && !call.permissionReady && !call.started, "resume-once")
+        call.sceneChanged(.inactive, allowed: true)
+        try check(call.operation == nil && call.transport == nil, "focus-loss")
+        call.setPresented(true, allowed: true, dismiss: {})
+        call.operation = UUID()
+        call.awaitingMicrophone = true
+        call.voiceGrant = grant
+        call.stage = .connecting
+        guard let cancelledPermission = call.operation else { throw CancellationError() }
+        call.sceneChanged(.background, allowed: true)
+        call.microphoneReturned(true, for: cancelledPermission)
+        try check(call.operation == nil && !call.permissionReady && call.transport == nil, "late-permission")
+        call.sceneChanged(.active, allowed: true)
+        var pageNumber = 0
+        func prepare() async throws -> WKWebView {
+            call.setPresented(true, allowed: true, dismiss: {})
+            call.voiceGrant = grant
+            call.stage = .connecting
+            call.step = .loadingClient
+            call.operation = UUID()
+            let view = call.makeTransport()
+            call.transport = view
+            pageNumber += 1
+            let page = AnnaTestPage(pageNumber)
+            let operation = call.operation
+            page.view = view
+            view.navigationDelegate = page
+            view.uiDelegate = nil
+            let controller = view.configuration.userContentController
+            controller.add(page, name:"annaPageReady")
+            defer { controller.removeScriptMessageHandler(forName:"annaPageReady") }
+            page.record("load")
+            page.navigation = view.loadHTMLString("""
+                <!doctype html>
+                <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; frame-src 'self'">
+                <script>
+                window.actions = [];
+                window.emit = value => window.ReactNativeWebView.postMessage(JSON.stringify(value));
+                window.speak = requestId => emit({type:'speak_text',requestId,text:'测试 Hello'});
+                window.stopTurn = requestId => emit({type:'stop_speech',requestId});
+                window.nuriRealtime = {
+                    start: () => emit({type:'offer',manualTurns:true,sdp:'v=0\\r\\n'}),
+                    answer: function(sdp,save,locale,manual,voice) {
+                        if (arguments.length===5 && /^v=0/.test(sdp) && save===true && locale==='zh-CN' &&
+                            manual===true && voice==='anna_su') {
+                            actions.push("connected");
+                            emit({type:'listening'});
+                        }
+                    },
+                    playback: (id,state) => actions.push(id+':'+state),
+                    close: () => {},
+                    finish: () => emit({type:'transcript_end',entries:[]})
+                };
+                window.addEventListener('load', () => {
+                    if (typeof window.ReactNativeWebView?.postMessage === 'function' &&
+                        ['start','answer','playback'].every(k => typeof window.nuriRealtime[k] === 'function')) {
+                        window.webkit.messageHandlers.annaPageReady.postMessage('\(page.nonce)');
+                    }
+                }, {once:true});
+                </script><body></body>
+                """, baseURL: Self.client)
+            guard let navigation = page.navigation else { page.fail("load-refused"); throw AlphaVoiceError.configuration }
+            let deadline = page.began + 25
+            while !(page.committed && page.finished && page.bridge) {
+                if let reason = page.problem { throw NSError(domain:"LiveQA-"+reason,code:1) }
+                guard call.operation == operation, call.transport === view else {
+                    page.fail("stale-page"); throw CancellationError()
+                }
+                if ProcessInfo.processInfo.systemUptime > deadline {
+                    page.fail("page-timeout"); try check(false,"page-timeout")
+                }
+                try await Task.sleep(nanoseconds:25_000_000)
+            }
+            guard call.operation == operation, call.transport === view, page.problem == nil,
+                  view.url == Self.client, call.foreground else {
+                page.fail("owner-or-url"); throw AlphaVoiceError.configuration
+            }
+            // Drive the actual production entry point after both current-page events.
+            call.webView(view, didFinish:navigation)
+            guard call.clientReady && call.started else {
+                page.fail("not-started"); throw AlphaVoiceError.configuration
+            }
+            page.record("accepted")
+            return view
+        }
+        AnnaFixture.mode = .normal
+        let view = try await prepare()
+        func log() async throws -> String {
+            (try await view.evaluateJavaScript("actions.join(',')") as? String) ?? ""
+        }
+        func js(_ script: String) async throws {
+            _ = try await view.evaluateJavaScript(script + "; true")
+        }
+        try await wait("offer-not-seen") { call.offered }
+        try await wait("handshake") { call.connected }
+        try check(try await log() == "connected", "answer")
+        try await js("""
+            const f=document.createElement('iframe');
+            f.srcdoc = "<script>window.webkit.messageHandlers.nuriAlphaVoice.postMessage(JSON.stringify({type:'speak_text',requestId:'sub',text:'noise'}));window.parent.subframeSent=true;</script>";
+            document.body.appendChild(f);
+            """)
+        try await wait("subframe-sent") { try await view.evaluateJavaScript("window.subframeSent===true") as? Bool == true }
+        try await js("speak('first');speak('first');stopTurn('wrong')")
+        try await wait("first-drain") { try await log().contains("first:ended") }
+        try check(!call.seenSpeechIDs.contains("sub") && (call.seenSpeechIDs == ["first"]), "iframe")
+        try check(try await log() == "connected,first:started,first:ended", "ack-order")
+        try await js("speak('first');speak('cut')")
+        try await wait("cut-start") { try await log().contains("cut:started") }
+        try await js("stopTurn('cut');speak('next');stopTurn('cut')")
+        try await wait("new-turn") { call.playbackOwnerID == "next" }
+        guard let currentTurn = call.operation else { throw CancellationError() }
+        call.playbackFailed("cut", operationID: currentTurn)
+        call.playbackFailed("next", operationID: UUID())
+        try check(call.connected && call.operation == currentTurn, "old-playback-error")
+        try await wait("resume") { try await log().contains("next:ended") }
+        try check(call.playbackOwnerID == "next" && call.speechID == nil, "ended-still-owned")
+        try check(try await log() == "connected,first:started,first:ended,cut:started,next:started,next:ended", "interrupt")
+        AnnaFixture.mode = .wrongVoice
+        try await js("speak('bad')")
+        try await wait("bad-voice") { try await log().hasSuffix(",bad:error") }
+        try check(!(try await log()).contains("bad:started"), "unverified-start")
+        AnnaFixture.mode = .normal
+        try await js("speak('hangup')")
+        try await wait("close-start") { try await log().hasSuffix(",hangup:started") }
+        call.requestClose()
+        try await wait("hangup") { call.operation == nil && call.speechID == nil && call.transport == nil }
+        try await Task.sleep(nanoseconds: 800_000_000)
+        try check(try await log().hasSuffix(",hangup:started"), "stale-callback")
+        AnnaFixture.mode = .wrongVoice
+        let wrongView = try await prepare()
+        try await wait("wrong-answer") { call.stage == .unavailable }
+        try check(call.failure == .voiceMismatch && call.operation == nil &&
+                  call.transport == nil, "wrong-answer-disconnect")
+        try check(try await wrongView.evaluateJavaScript("actions.length") as? Int == 0, "wrong-answer-webkit")
+        AnnaFixture.mode = .normal
+        let audioView = try await prepare()
+        try await wait("audio-connect") { call.connected }
+        let voiceRequests = AnnaFixture.hit("voice", record: false)
+        guard let current = call.operation else { throw CancellationError() }
+        call.speak("测试", requestID: "route", grant: grant, operationID: current)
+        NotificationCenter.default.post(name: .alphaVoiceAudioInterrupted, object: nil)
+        try check(call.operation == nil && !call.connected && call.speechID == nil &&
+                  call.transport == nil && call.speechTask == nil && call.stage == .unavailable, "audio-released")
+        await Task.yield()
+        try check(AnnaFixture.hit("voice", record: false) == voiceRequests, "route-no-synthesis")
+        try check(try await audioView.evaluateJavaScript("actions.join(',')") as? String == "connected", "route-no-ack")
+        call.setPresented(true, allowed: true, dismiss: {})
+        NotificationCenter.default.post(name: .alphaVoiceAudioInterrupted, object: nil)
+        try check(call.presented && call.stage == .ready, "idle-interruption")
+        let revokedView = try await prepare()
+        try await wait("revoke-connect") { call.connected }
+        _ = try await revokedView.evaluateJavaScript("speak('revoke'); true")
+        try await wait("revoke-start") {
+            try await revokedView.evaluateJavaScript("actions.join(',')") as? String == "connected,revoke:started"
+        }
+        NotificationCenter.default.post(name: .alphaVoiceInvalidated, object: nil)
+        try check(call.voiceGrant == nil && call.operation == nil && call.speechTask == nil &&
+                  call.transport == nil && call.speechID == nil && !call.connected, "invalidation")
+        try await Task.sleep(nanoseconds: 800_000_000)
+        try check(try await revokedView.evaluateJavaScript("actions.join(',')") as? String ==
+                  "connected,revoke:started", "late-ack")
+        try check(pageNumber == 4, "all-pages")
+        return ["live-current-page-ready", "live-legacy", "live-manual-turns", "live-wk-answer", "live-block-subframe",
+                "live-ordered-wav", "live-dedup", "live-matching-stop", "live-wrong-audio",
+                "live-hangup", "live-wrong-voice", "live-grant-invalidated",
+                "live-permission-resume", "live-focus-loss", "live-cancelled-permission",
+                "live-audio-interruption", "live-idle-safe", "live-stale-save-401",
+                "live-stale-playback-error", "live-ended-owner"]
+    }
+}
+#endif

@@ -42,8 +42,10 @@ enum AlphaSettingsLanguage: String, CaseIterable {
 // preferences are intentionally ignored, even before Settings is first opened.
 enum AlphaVoice: String, CaseIterable, Encodable, Sendable {
     case marin
+    case annaSu = "anna_su"
 
     func label(locale: String) -> String {
+        if self == .annaSu { return "Anna Su" }
         switch locale {
         case "zh-CN": return "女声 · 温柔"
         case "zh-TW": return "女聲 · 溫柔"
@@ -116,7 +118,11 @@ struct AlphaSettings: View {
     @State private var previewing: AlphaVoice?
     @State private var previewTask: Task<Void, Never>?
     #if !NURI_PUBLIC
-    @State private var previewPlayer: AVAudioPlayer?
+    @ObservedObject private var voiceAccess = AlphaVoiceAccess.shared
+    @State private var checkingVoice = true
+    @State private var voiceReady = false
+    @State private var voiceRefresh = 0
+    @State private var previewPlayer: AlphaVoiceClip?
     #endif
     @State private var previewRequest: UUID?
 
@@ -378,7 +384,37 @@ struct AlphaSettings: View {
             }
             note(text("页面与 Nuri 的内容会使用你选择的语言。", "頁面與 Nuri 的內容會使用你選擇的語言。", "Pages and Nuri content use your selected language when cloud sync is confirmed."))
         case .voice:
+            #if NURI_PUBLIC
             voiceRow
+            #else
+            voiceControls
+                .task(id: voiceRefresh) {
+                    checkingVoice = true
+                    defer { if !Task.isCancelled { checkingVoice = false } }
+                    voiceReady = false
+                    guard aiAllowed else { return }
+                    do {
+                        try await voiceAccess.refresh(token: token)
+                        try Task.checkCancellation()
+                        voiceReady = true
+                        status = nil
+                    } catch is CancellationError {
+                    } catch AlphaAPIError.unauthorized {
+                        if !Task.isCancelled { onUnauthorized() }
+                    } catch {
+                        if !Task.isCancelled {
+                            message(text("暂时无法确认语音服务。", "暫時無法確認語音服務。",
+                                         "Couldn’t verify the voice service."), error: true)
+                        }
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .alphaVoiceInvalidated)) { _ in
+                    if previewPlayer != nil { stopVoicePreview() }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .alphaVoiceAudioInterrupted)) { _ in
+                    stopVoicePreview()
+                }
+            #endif
             if !aiAllowed {
                 note(text("允许 AI 后可试听。", "允許 AI 後可試聽。", "Allow AI to preview Nuri’s voice."))
             }
@@ -435,8 +471,37 @@ struct AlphaSettings: View {
     }
     #endif
 
+    #if !NURI_PUBLIC
+    private var voiceControls: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if voiceReady, voiceAccess.selected != nil {
+                voiceRow
+            } else if aiAllowed && checkingVoice {
+                ProgressView().frame(maxWidth: .infinity, minHeight: 52)
+            } else if aiAllowed {
+                Button(text("重新检查语音服务", "重新檢查語音服務", "Check voice service again")) {
+                    voiceRefresh += 1
+                }.foregroundStyle(Alpha0Style.plum)
+            }
+            // Revocation remains available offline or after a provider rollback.
+            if voiceAccess.approved || (voiceReady && voiceAccess.selected == .annaSu) {
+                toggle(text("同意使用 ElevenLabs 朗读", "同意使用 ElevenLabs 朗讀", "Allow ElevenLabs narration"),
+                       detail: AlphaVoiceAccess.disclosure(locale),
+                       value: Binding(get: { voiceAccess.approved }, set: { value in
+                           voiceAccess.setApproval(value, token: token)
+                       }), disabled: !voiceAccess.approved && !aiAllowed)
+                    .accessibilityIdentifier("alpha-elevenlabs-consent")
+            }
+        }
+    }
+    #endif
+
     private var voiceRow: some View {
+        #if NURI_PUBLIC
         let voice = AlphaVoice.marin
+        #else
+        let voice = voiceAccess.selected ?? .marin
+        #endif
         let label = voice.label(locale: locale)
         return HStack(spacing: 8) {
             HStack {
@@ -493,24 +558,27 @@ struct AlphaSettings: View {
                                   "Hi, I'm Nuri. Let's see what your child discovered today.")
                 try await AlphaLocalSpeech.speak(sample, locale: locale, voice: voice)
                 #else
-                let data = try await api.voicePreview(voice, locale: locale, token: token)
+                let grant = try await voiceAccess.authorize(token: token)
+                guard previewRequest == request, page == .voice else { return }
+                guard voice == grant.voice else { throw AlphaVoiceError.mismatch }
+                let data = try await api.voicePreview(grant: grant, locale: locale, token: token)
+                try grant.validate(token: token)
                 try Task.checkCancellation()
                 guard previewRequest == request, page == .voice else { return }
-                let player = try AVAudioPlayer(data: data)
+                let player = try AlphaVoiceClip(data: data)
                 let session = AVAudioSession.sharedInstance()
                 try session.setCategory(.playback, mode: .spokenAudio)
                 try session.setActive(true)
                 previewPlayer = player
-                guard player.play() else { throw AlphaAPIError.invalidResponse }
-                while player.isPlaying {
-                    try await Task.sleep(nanoseconds: 100_000_000)
-                }
+                try await player.play()
+                try grant.validate(token: token)
                 #endif
             } catch is CancellationError {
             } catch AlphaAPIError.unauthorized {
                 if !Task.isCancelled, previewRequest == request { onUnauthorized() }
             } catch {
                 if !Task.isCancelled, previewRequest == request {
+                    if let reason = error as? AlphaVoiceError { message(reason.localizedDescription, error: true); return }
                     message(text("暂时无法试听，请再试一次。", "暫時無法試聽，請再試一次。", "Could not play this preview. Try again."), error: true)
                 }
             }

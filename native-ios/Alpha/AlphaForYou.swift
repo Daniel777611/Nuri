@@ -1006,9 +1006,11 @@ private struct ForYouPage: View {
         }
         .fullScreenCover(item: $selected) { route in
             if let reading = route.item.p01Reading {
-                P01ReadingView(reading: reading, language: language, autoplay: route.listen, onExit: { selected = nil })
+                P01ReadingView(reading: reading, service: service, autoplay: route.listen,
+                                onUnauthorized: onUnauthorized, onExit: { selected = nil })
             } else if let pick = route.item.localPick {
-                PushLocalReader(pick: pick, language: language, autoplay: route.listen, onExit: { selected = nil })
+                PushLocalReader(pick: pick, service: service, autoplay: route.listen,
+                                onUnauthorized: onUnauthorized, onExit: { selected = nil })
             } else {
                 detail(route)
             }
@@ -3547,7 +3549,11 @@ private struct ForYouArticle: Sendable {
         }
         guard item.summary?.isEmpty == false || !sections.isEmpty else { return nil }
         let text = orderedReading ? item.title.replacingOccurrences(of: #"(?i)https?://[^\s<>，。！？、）]+"#, with: "", options: .regularExpression) + "\n\n" + readingProse : bodyText
+#if NURI_PUBLIC
         return text.utf16.count <= 24_000 ? text : String(text.prefix(12_000))
+#else
+        return text
+#endif
     }
 }
 
@@ -3566,31 +3572,41 @@ private struct ForYouService: Sendable {
     let aiAllowed: Bool
 
 #if !NURI_PUBLIC
-    func narrationFile(_ text: String, locale: String, voice: AlphaVoice,
+    // Recheck read access and the pinned script before replaying downloaded audio.
+    // A resume must not request a new translation or trigger another synthesis.
+    func validatePlayback(_ ref: ForYouReference, edition: AlphaAPI.NarrationEdition,
+                          locale: String, digest: SHA256.Digest) async throws {
+        guard aiAllowed, ref.kind == .dailyPost, ref.itemID == edition.postID, ref.edition?.version == edition.version,
+              ForYouReference.validID(ref.itemID) else { throw AlphaAPIError.invalidRequest }
+        let route = query(ref.kind.endpoint + "/" + ref.itemID, [("locale", locale)])
+        let result: ForYouEnvelope = try await AlphaAPI().get(route, token: token)
+        guard result.state == "ready", let card = result.card, card.id == ref.itemID, card.edition == ref.edition,
+              card.locale == locale, let script = (edition.mode == .podcast ? card.podcast_script : card.read_aloud_text),
+              SHA256.hash(data: Data(script.utf8)) == digest else {
+            throw AlphaAPIError.http(status: 409, code: nil)
+        }
+    }
+
+    // Only unversioned prose may be split locally. The server checks the
+    // entire script, edition and mode on every part of a published recording.
+    func narrationFile(_ text: String, locale: String, grant: AlphaVoiceGrant,
                        edition: AlphaAPI.NarrationEdition?,
                        cached: AlphaNarrationPart?,
                        preview: @escaping @MainActor @Sendable (AlphaNarrationPart) -> Void) async throws -> URL {
         guard aiAllowed else { throw AlphaAPIError.invalidRequest }
+        try await grant.validate(token: token)
+        let chunks = edition == nil
+            ? AlphaSegmentPlayer.chunks(text).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            : [text]
+        guard !chunks.isEmpty else { throw AlphaAPIError.invalidRequest }
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("alpha0-narration-\(UUID().uuidString).wav")
         do {
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    let api = AlphaAPI()
-                    try Task.checkCancellation()
-                    let first: AlphaNarrationPart
-                    if let cached { first = cached }
-                    else { first = try await api.downloadNarrationPart(text: text, locale: locale, voice: voice, part: 0, token: token, edition: edition) }
-                    try await writeNarration(to: file, beginningWith: first, text: text, locale: locale, voice: voice,
-                                             api: api, edition: edition, preview: preview)
-                }
-                group.addTask {
-                    try await Task.sleep(nanoseconds: 65_000_000_000)
-                    throw AlphaAPIError.timeout
-                }
-                defer { group.cancelAll() }
-                _ = try await group.next()
-            }
+            // Each part has its own network deadline. A single whole-book
+            // timer would abort long, otherwise healthy streams mid-sentence.
+            try await writeNarration(to: file, chunks: chunks, locale: locale, grant: grant,
+                                     edition: edition, cached: cached, preview: preview)
             try Task.checkCancellation()
+            try await grant.validate(token: token)
             return file
         } catch {
             try? FileManager.default.removeItem(at: file)
@@ -3598,9 +3614,11 @@ private struct ForYouService: Sendable {
         }
     }
 
-    private func writeNarration(to file: URL, beginningWith first: AlphaNarrationPart, text: String, locale: String,
-                                voice: AlphaVoice, api: AlphaAPI, edition: AlphaAPI.NarrationEdition?,
+    private func writeNarration(to file: URL, chunks: [String], locale: String,
+                                grant: AlphaVoiceGrant, edition: AlphaAPI.NarrationEdition?,
+                                cached: AlphaNarrationPart?,
                                 preview: @escaping @MainActor @Sendable (AlphaNarrationPart) -> Void) async throws {
+        let api = AlphaAPI()
         let writer = try AVAudioFile(forWriting: file, settings: [
             AVFormatIDKey: kAudioFormatLinearPCM, AVNumberOfChannelsKey: 1, AVSampleRateKey: 24_000,
             AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false,
@@ -3608,8 +3626,8 @@ private struct ForYouService: Sendable {
         guard let buffer = AVAudioPCMBuffer(pcmFormat: writer.processingFormat, frameCapacity: 32_768) else {
             throw AlphaAPIError.invalidResponse
         }
-        func append(_ part: AlphaNarrationPart) throws {
-            guard part.count == first.count else { throw AlphaAPIError.invalidResponse }
+        func append(_ part: AlphaNarrationPart, count: Int) throws {
+            guard part.count == count else { throw AlphaAPIError.invalidResponse }
             let input = try AVAudioFile(forReading: part.file, commonFormat: .pcmFormatInt16, interleaved: true)
             let format = input.fileFormat.streamDescription.pointee
             guard format.mFormatID == kAudioFormatLinearPCM, format.mSampleRate == 24_000, format.mChannelsPerFrame == 1,
@@ -3624,19 +3642,25 @@ private struct ForYouService: Sendable {
                 try writer.write(from: buffer)
             }
         }
-        try append(first)
-        // Do not play unvalidated data, or interpret a part boundary as end-of-track.
-        try Task.checkCancellation()
-        if first.count > 1 { await preview(first) }
-        for index in stride(from: 1, to: first.count, by: 2) {
+        for (index, text) in chunks.enumerated() {
             try Task.checkCancellation()
-            async let next = api.downloadNarrationPart(text: text, locale: locale, voice: voice, part: index, token: token, edition: edition)
-            if index + 1 < first.count {
-                async let following = api.downloadNarrationPart(text: text, locale: locale, voice: voice, part: index + 1, token: token, edition: edition)
-                try append(try await next)
-                try append(try await following)
-            } else {
-                try append(try await next)
+            let first: AlphaNarrationPart
+            if chunks.count == 1, let cached { first = cached }
+            else {
+                first = try await api.downloadNarrationPart(text: text, locale: locale, voice: grant.voice, part: 0,
+                                                            token: token, edition: edition, grant: grant)
+            }
+            try append(first, count: first.count)
+            try Task.checkCancellation()
+            try await grant.validate(token: token)
+            if index == 0 && first.count > 1 { await preview(first) }
+            // Preserve strict part order, including when a request is interrupted.
+            for part in 1..<first.count {
+                try Task.checkCancellation()
+                let next = try await api.downloadNarrationPart(text: text, locale: locale, voice: grant.voice, part: part,
+                                                              token: token, edition: edition, grant: grant,
+                                                              waitForCapacity: true)
+                try append(next, count: first.count)
             }
         }
     }
@@ -6190,14 +6214,14 @@ private enum ForYouRepeatMode {
 // fetched content, locale and voice before handing it to the audio assembler.
 private struct ForYouNarrationLead {
     let id: String
-    let voice: AlphaVoice
+    let grant: AlphaVoiceGrant
     let locale: String
     let digest: SHA256.Digest
     let part: AlphaNarrationPart
     let obtained: Date
 
-    func matches(_ key: String, text: String, locale: String, voice: AlphaVoice) -> Bool {
-        id == key && self.voice == voice && self.locale == locale &&
+    func matches(_ key: String, text: String, locale: String, grant: AlphaVoiceGrant) -> Bool {
+        id == key && self.grant == grant && self.locale == locale &&
             (0..<300).contains(Date().timeIntervalSince(obtained)) && digest == SHA256.hash(data: Data(text.utf8))
     }
 }
@@ -6223,6 +6247,7 @@ private struct ForYouNarrationPlayer: View {
     @State private var awaitingPlay = false
     @State private var closed = false
 #if !NURI_PUBLIC
+    @State private var activeGrant: AlphaVoiceGrant?
     @State private var lead: ForYouNarrationLead?
     // Only actual selections enter this cache. The detail and video summary
     // endpoints may record a delivery or generate text, even on GET.
@@ -6240,7 +6265,6 @@ private struct ForYouNarrationPlayer: View {
         }
     }
 
-    private let preferredVoice = AlphaVoice.marin
     @StateObject private var playback = ForYouNarrationPlayback()
     @State private var discovered: [ForYouItem] = []
     @State private var selectionID: String?
@@ -6273,7 +6297,7 @@ private struct ForYouNarrationPlayer: View {
 
     private var requestID: String {
         if closed || awaitingPlay || entries.isEmpty { return "idle" }
-        return audioKey(item) + ":" + preferredVoice.rawValue + ":" + String(retry)
+        return audioKey(item) + ":" + String(retry)
     }
 
     private var following: ForYouItem? {
@@ -6362,6 +6386,8 @@ private struct ForYouNarrationPlayer: View {
             .alert(language.copy("Narration unavailable", "朗读暂不可用", "朗讀暫不可用"), isPresented: $showFailure) {
                 Button(language.copy("Try again", "重试", "重試")) { retry += 1 }
                 Button(language.copy("Close", "关闭", "關閉"), role: .cancel, action: close)
+            } message: {
+                if let reason = playback.failureMessage { Text(reason) }
             }
             .accessibilityAction(.escape, close)
         }
@@ -6395,6 +6421,12 @@ private struct ForYouNarrationPlayer: View {
         }
 #if !NURI_PUBLIC
         .task(id: prefetchID) { await prefetchNext() }
+        .onReceive(NotificationCenter.default.publisher(for: .alphaVoiceInvalidated)) { _ in
+            lead = nil
+            opened.removeAll()
+            durations.removeAll()
+            if activeGrant != nil { close() }
+        }
 #endif
         .onChange(of: playback.failed) { failed in showFailure = failed }
         .onChange(of: playback.duration) { duration in
@@ -6417,6 +6449,7 @@ private struct ForYouNarrationPlayer: View {
         closed = true
         playback.stop()
 #if !NURI_PUBLIC
+        activeGrant = nil
         lead = nil
         opened.removeAll()
 #endif
@@ -6457,6 +6490,7 @@ private struct ForYouNarrationPlayer: View {
             awaitingPlay = true
             advanced = false
             playback.stop()
+            activeGrant = nil
             lead = nil
             showFailure = false
             selectionID = first
@@ -6609,6 +6643,9 @@ private struct ForYouNarrationPlayer: View {
     private func changeTrack(_ id: String, automatic: Bool) {
         guard !closed, entries.contains(where: { $0.id == id }) else { return }
         playback.stop()
+#if !NURI_PUBLIC
+        activeGrant = nil
+#endif
         advanced = automatic
         awaitingPlay = false
         selectionID = id
@@ -6638,7 +6675,7 @@ private struct ForYouNarrationPlayer: View {
 #if !NURI_PUBLIC
             // Before reusing even a single preloaded part, recheck this
             // owner's access. Recheck after a failed rendering attempt too.
-            if initial.readAloudText != nil, lead?.id == audioKey(target) || retry > 0 {
+            if initial.readAloudText != nil || initial.podcastScript != nil, lead?.id == audioKey(target) || retry > 0 {
                 return try await service.detail(target.reference)
             }
 #endif
@@ -6649,7 +6686,8 @@ private struct ForYouNarrationPlayer: View {
 
 #if !NURI_PUBLIC
     private var prefetchID: String {
-        guard service.aiAllowed, !closed, phase == .active, playback.playing, playback.neural == true,
+        // Do not send the next title to ElevenLabs before it is selected.
+        guard service.aiAllowed, activeGrant?.voice == .marin, !closed, phase == .active, playback.playing, playback.neural == true,
               !playback.partial, let next = following, opened[audioKey(next)] != nil else { return "idle" }
         return requestID + ">" + audioKey(next)
     }
@@ -6661,9 +6699,9 @@ private struct ForYouNarrationPlayer: View {
             if lead?.id != audioKey(item) { lead = nil }
             return
         }
-        if lead?.id == audioKey(next) && lead?.voice == preferredVoice { return }
+        guard let grant = activeGrant else { return }
+        if lead?.id == audioKey(next) && lead?.grant == grant { return }
         lead = nil
-        let voice = preferredVoice
         do {
             // Rapid track changes should not trigger speculative synthesis.
             try await Task.sleep(nanoseconds: 650_000_000)
@@ -6672,10 +6710,15 @@ private struct ForYouNarrationPlayer: View {
                   let script = cached.article.narration(mode: narrationMode(next), fallbackLocale: language.code) else { return }
             try Task.checkCancellation()
             let (text, locale, edition) = script
-            let part = try await AlphaAPI().downloadNarrationPart(text: text, locale: locale, voice: voice, part: 0, token: service.token, edition: edition)
+            // A single prefetched part is reusable only for an unbroken request.
+            guard text.unicodeScalars.count <= (edition == nil ? AlphaSegmentPlayer.proseLimit : 24_000) else { return }
+            try grant.validate(token: service.token)
+            let part = try await AlphaAPI().downloadNarrationPart(text: text, locale: locale, voice: grant.voice, part: 0,
+                                                                 token: service.token, edition: edition, grant: grant)
             try Task.checkCancellation()
-            guard identity == prefetchID else { return }
-            lead = ForYouNarrationLead(id: audioKey(next), voice: voice, locale: locale,
+            try grant.validate(token: service.token)
+            guard identity == prefetchID, activeGrant == grant else { return }
+            lead = ForYouNarrationLead(id: audioKey(next), grant: grant, locale: locale,
                                        digest: SHA256.hash(data: Data(text.utf8)), part: part, obtained: .now)
         } catch AlphaAPIError.unauthorized {
             if !Task.isCancelled && !closed && identity == prefetchID { unauthorized() }
@@ -6688,14 +6731,23 @@ private struct ForYouNarrationPlayer: View {
     @MainActor private func loadSelected() async {
         let target = item
         let allowBackground = advanced
-        let selectedVoice = preferredVoice
+#if !NURI_PUBLIC
+        activeGrant = nil
+#endif
         let preparation = playback.beginPreparing()
         let title = target.title.replacingOccurrences(of: "\n", with: "")
         @MainActor func valid() -> Bool {
             !Task.isCancelled && !closed && !awaitingPlay && target.reference.sameEdition(as: item.reference) &&
-                playback.isPreparing(preparation) && preferredVoice == selectedVoice
+                playback.isPreparing(preparation)
         }
         do {
+#if !NURI_PUBLIC
+            guard service.aiAllowed else { throw AlphaVoiceError.declined }
+            let grant = try await AlphaVoiceAccess.shared.authorize(token: service.token)
+            guard valid() else { return }
+            try grant.validate(token: service.token)
+            activeGrant = grant
+#endif
             guard let article = try await articleForPlayback(target),
                   let script = article.narration(mode: narrationMode(target), fallbackLocale: language.code) else {
                 if valid() { playback.fail() }
@@ -6703,48 +6755,38 @@ private struct ForYouNarrationPlayer: View {
             }
             guard valid() else { return }
             let (text, locale, edition) = script
-            var generated: URL?
 #if !NURI_PUBLIC
-            if service.aiAllowed {
-                // Bounded in-memory records from this presentation, never a saved
-                // reading log. Revalidate on actual selection before using audio.
-                if article.item.reference.sameEdition(as: target.reference) {
-                    opened[audioKey(target)] = (article, .now)
-                }
-                if opened.count > 8, let oldest = opened.min(by: { $0.value.date < $1.value.date })?.key {
-                    opened.removeValue(forKey: oldest)
-                }
-                let cached = lead?.matches(audioKey(target), text: text, locale: locale, voice: selectedVoice) == true ? lead?.part : nil
-                lead = nil
-                do {
-                    generated = try await service.narrationFile(text, locale: locale, voice: selectedVoice, edition: edition, cached: cached) { part in
-                        guard valid() else { return }
-                        playback.preview(part, title: title, allowBackground: allowBackground)
-                    }
-                } catch AlphaAPIError.unauthorized {
-                    if valid() { unauthorized() }
-                    return
-                } catch let error as AlphaAPIError where edition != nil && !error.isTransient {
-                    // A rejected or stale version must not fall through to
-                    // synthesizing an unverified local replacement.
-                    if valid() { playback.fail() }
-                    return
-                } catch {
-                    // Keep the existing on-device renderer for generation failures and timeouts.
-                    guard valid() else { return }
-                }
+            try grant.validate(token: service.token)
+            playback.requireVoiceOnResume(grant, service: service, reference: article.item.reference,
+                                          text: text, locale: locale, edition: edition)
+            let selectedVoice = grant.voice
+            if selectedVoice == .marin && article.item.reference.sameEdition(as: target.reference) {
+                opened[audioKey(target)] = (article, .now)
             }
-#endif
-            guard valid() else {
-                if let generated { try? FileManager.default.removeItem(at: generated) }
+            if opened.count > 8, let oldest = opened.min(by: { $0.value.date < $1.value.date })?.key {
+                opened.removeValue(forKey: oldest)
+            }
+            let cached = lead?.matches(audioKey(target), text: text, locale: locale, grant: grant) == true ? lead?.part : nil
+            lead = nil
+            let generated = try await service.narrationFile(text, locale: locale, grant: grant, edition: edition, cached: cached) { part in
+                guard valid(), (try? grant.validate(token: service.token)) != nil else { return }
+                playback.preview(part, title: title, allowBackground: allowBackground)
+            }
+            guard valid(), (try? grant.validate(token: service.token)) != nil else {
+                try? FileManager.default.removeItem(at: generated)
+                if valid() { playback.fail() }
                 return
             }
+#else
+            let selectedVoice = AlphaVoice.marin
+            let generated: URL? = nil
+#endif
             playback.prepare(text, language: locale == "en" ? "en-US" : locale, voice: selectedVoice, generated: generated,
                              title: title, allowBackground: allowBackground, onEnd: { advance(from: target) })
         } catch AlphaAPIError.unauthorized {
             if valid() { unauthorized() }
         } catch {
-            if valid() { playback.fail() }
+            if valid() { playback.fail(error, language: language) }
         }
     }
 
@@ -6769,10 +6811,13 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
     private var previewPart: AlphaNarrationPart?
     private var pausedByUser = false
     private var atPartBoundary = false
+    private var previewStarted = false
     private var resumePosition: TimeInterval = 0
 
     private var player: AVAudioPlayer?
+#if NURI_PUBLIC
     private var job: ForYouNarrationRender?
+#endif
     private var audioFile: URL?
     private var timer: Timer?
     private var audioBeforeListening: (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions)?
@@ -6781,6 +6826,31 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
     private var previousSkipIntervals: (forward: [NSNumber], backward: [NSNumber])?
     private var didFinish: (() -> Void)?
     private var preparationID: UUID?
+#if !NURI_PUBLIC
+    private var validateResume: (() async throws -> Void)?
+    private var resumeTask: Task<Void, Never>?
+    private var resumeID = UUID()
+
+    func requireVoiceOnResume(_ grant: AlphaVoiceGrant, service: ForYouService, reference: ForYouReference,
+                              text: String, locale: String, edition: AlphaAPI.NarrationEdition?) {
+        let digest = SHA256.hash(data: Data(text.utf8))
+        validateResume = {
+            try grant.validate(token: service.token)
+            _ = try await AlphaVoiceAccess.shared.refresh(token: service.token)
+            try grant.validate(token: service.token)
+            if let edition {
+                try await service.validatePlayback(reference, edition: edition, locale: locale, digest: digest)
+                try grant.validate(token: service.token)
+            }
+        }
+    }
+
+    private func cancelResume() {
+        resumeID = UUID()
+        resumeTask?.cancel()
+        resumeTask = nil
+    }
+#endif
     var finished: Bool { !partial && !loading && duration > 0 && position >= duration && !playing }
     private let speeds: [Float] = [1, 1.25, 1.5, 2, 0.75]
 
@@ -6795,14 +6865,32 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
 
     func isPreparing(_ id: UUID) -> Bool { preparationID == id }
 
-    func fail() {
+    private(set) var failureMessage: String?
+
+    func fail(_ error: Error? = nil, language: ForYouLanguage? = nil) {
         stop()
+        if let error {
+            if case AlphaAPIError.http(409, _) = error {
+                failureMessage = language?.copy("This edition changed. Reopen the article to listen.",
+                    "内容版本已更新，请重新打开文章再听。", "內容版本已更新，請重新開啟文章再聽。")
+            }
+#if !NURI_PUBLIC
+            if let voiceError = error as? AlphaVoiceError { failureMessage = voiceError.localizedDescription }
+            if case AlphaAPIError.http(422, _) = error {
+                failureMessage = language?.copy("The service cannot read this edition in full. Please try again later.",
+                    "语音服务暂时无法完整朗读这个版本，请稍后再试。", "語音服務暫時無法完整朗讀這個版本，請稍後再試。")
+            }
+            if case AlphaAPIError.http(429, _) = error {
+                failureMessage = language?.copy("The voice service is busy. Please try again later.",
+                    "语音服务繁忙，请稍后再试。", "語音服務繁忙，請稍後再試。")
+            }
+#endif
+        }
         failed = true
     }
 
     func interrupt() {
-        pausedByUser = true
-        if playing { setPlaying(false) }
+        setPlaying(false)
     }
 
     func preview(_ part: AlphaNarrationPart, title: String, allowBackground: Bool) {
@@ -6820,9 +6908,10 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
         if partial {
             // The finished file starts with the exact samples already played.
             // Preserve pause, seek and speed across the handoff.
-            let ended = atPartBoundary || (!pausedByUser && player?.isPlaying == false && position > 0)
+            let ended = atPartBoundary || (previewStarted && !pausedByUser && player?.isPlaying == false)
             let wasPlaying = playing || ended
-            resumePosition = ended ? duration : (player?.currentTime ?? position)
+            resumePosition = ended ? duration : max(position, player?.currentTime ?? 0)
+            previewStarted = false
             if !wasPlaying { pausedByUser = true }
             stopTimer()
             player?.delegate = nil
@@ -6848,18 +6937,6 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
         let job = ForYouNarrationRender()
         self.job = job
         neural = false
-#else
-        guard let installedVoice = Self.onDeviceVoice(language, choice: voice) else {
-            fail()
-            return
-        }
-        let job = ForYouNarrationRender()
-        self.job = job
-        neural = false
-        let utterance = AVSpeechUtterance(string: content)
-        utterance.voice = installedVoice
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.93
-#endif
         job.synthesizer.write(utterance) { [weak self, weak job] buffer in
             guard let job, let result = job.append(buffer) else { return }
             Task { @MainActor [weak self, weak job] in
@@ -6877,18 +6954,10 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
                 }
             }
         }
-    }
-
-    private static func onDeviceVoice(_ language: String, choice: AlphaVoice) -> AVSpeechSynthesisVoice? {
-        let preferredLanguage = Locale(identifier: language).identifier.replacingOccurrences(of: "_", with: "-")
-        let voices = AVSpeechSynthesisVoice.speechVoices()
-            .filter { $0.language.caseInsensitiveCompare(preferredLanguage) == .orderedSame }
-            .sorted {
-                if $0.quality != $1.quality { return $0.quality.rawValue > $1.quality.rawValue }
-                return $0.identifier < $1.identifier
-            }
-        return voices.first { $0.gender == choice.deviceGender }
-            ?? voices.first ?? AVSpeechSynthesisVoice(language: preferredLanguage)
+#else
+        // A missing recording must not silently select a device voice.
+        fail()
+#endif
     }
 
     private func install(_ url: URL, title: String, allowBackground: Bool) {
@@ -6915,6 +6984,7 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
             else { updateNowPlaying() }
             if !pausedByUser && (continued || allowBackground || UIApplication.shared.applicationState == .active) {
                 if !audioPlayer.play() { fail(); return }
+                if partial { previewStarted = true }
             }
             tick()
             if playing { startTimer() }
@@ -6936,20 +7006,57 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
     }
 
     func restart() {
+        setPlaying(false)
         seek(0)
         setPlaying(true)
     }
 
     func toggle() {
+#if !NURI_PUBLIC
+        if resumeTask != nil { setPlaying(false); return }
+#endif
         setPlaying(!playing)
     }
 
     private func setPlaying(_ value: Bool) {
+#if !NURI_PUBLIC
+        if value {
+            guard resumeTask == nil, let player, !player.isPlaying else { return }
+            guard let validateResume, let preparationID else { fail(AlphaVoiceError.configuration); return }
+            // Remote commands and the in-app controls share this gate. A full
+            // file arriving during validation must stay paused until it passes.
+            pausedByUser = true
+            let request = UUID()
+            resumeID = request
+            resumeTask = Task { @MainActor [weak self] in
+                do {
+                    try await validateResume()
+                    try Task.checkCancellation()
+                    guard let self, self.resumeID == request, self.isPreparing(preparationID) else { return }
+                    self.resumeTask = nil
+                    self.applyPlaying(true)
+                } catch {
+                    guard let self, self.resumeID == request, self.isPreparing(preparationID) else { return }
+                    self.fail(error is CancellationError ? AlphaVoiceError.configuration : error)
+                }
+            }
+            return
+        }
+        cancelResume()
+#endif
+        applyPlaying(value)
+    }
+
+    private func applyPlaying(_ value: Bool) {
         pausedByUser = !value
         guard !atPartBoundary, let player else { return }
         if value, !player.isPlaying {
-            if position >= duration { player.currentTime = 0 }
+            if position >= duration {
+                player.currentTime = 0
+                position = 0
+            }
             if !player.play() { fail(); return }
+            if partial { previewStarted = true }
             startTimer()
         } else if !value {
             player.pause()
@@ -6983,20 +7090,28 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
     }
 
     func stop() {
+#if !NURI_PUBLIC
+        cancelResume()
+        validateResume = nil
+#endif
         preparationID = nil
+#if NURI_PUBLIC
         let old = job
         job = nil
         old?.cancel()
+#endif
         stopTimer()
         player?.delegate = nil
         player?.stop()
         player = nil
         previewPart = nil
+        previewStarted = false
         partial = false
         atPartBoundary = false
         pausedByUser = false
         resumePosition = 0
         failed = false
+        failureMessage = nil
         didFinish = nil
         if let audioFile { try? FileManager.default.removeItem(at: audioFile) }
         audioFile = nil
@@ -7053,7 +7168,10 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
     private func tick() {
         guard let player else { return }
         let wasPlaying = playing
-        if position < duration || player.isPlaying { position = player.currentTime }
+        // AVAudioPlayer can reset its clock before its finish callback.
+        // Only a seek, replay or new track may move the displayed position back.
+        let nextPosition = min(duration, max(position, player.currentTime))
+        if nextPosition != position { position = nextPosition }
         if playing != player.isPlaying { playing = player.isPlaying }
         if wasPlaying != playing { updateNowPlaying() }
     }
@@ -7084,8 +7202,12 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
     private func addCommand(_ command: MPRemoteCommand, action: @escaping @MainActor (MPRemoteCommandEvent) -> Void) {
         let enabled = command.isEnabled
         command.isEnabled = true
-        let token = command.addTarget { event in
-            Task { @MainActor in action(event) }
+        let itemID = preparationID
+        let token = command.addTarget { [weak self] event in
+            Task { @MainActor in
+                guard let itemID, self?.isPreparing(itemID) == true else { return }
+                action(event)
+            }
             return .success
         }
         commands.append((command, token, enabled))
@@ -7103,7 +7225,8 @@ private final class ForYouNarrationPlayback: NSObject, ObservableObject, AVAudio
     }
 }
 
-// The same on-device PCM rendering used by the current Alpha narrator.
+#if NURI_PUBLIC
+// Only channels without Alpha narration use local speech synthesis.
 private final class ForYouNarrationRender: @unchecked Sendable {
     private enum RenderError: Error { case noAudio }
     let synthesizer = AVSpeechSynthesizer()
@@ -7147,6 +7270,8 @@ private final class ForYouNarrationRender: @unchecked Sendable {
         try? FileManager.default.removeItem(at: url)
     }
 }
+
+#endif
 
 private func readerSourceThumbnail(_ source: ForYouArticle.Source, side: CGFloat) -> some View {
     PushArtwork(primary: source.thumbnail, page: source.url, purpose: .citation)
@@ -8627,9 +8752,11 @@ private struct PushShelf: View {
         .fullScreenCover(item: $shelf.reader, onDismiss: { shelf.reload() }) { route in
             let queue = route.album.map { shelf.state.tracks(in: $0, oldestFirst: route.ascending) } ?? []
             if let reading = route.item.p01Reading {
-                P01ReadingView(reading: reading, language: shelf.language, autoplay: false, onExit: { shelf.reader = nil })
+                P01ReadingView(reading: reading, service: shelf.service, autoplay: false,
+                                onUnauthorized: shelf.onUnauthorized, onExit: { shelf.reader = nil })
             } else if let pick = route.item.localPick {
-                PushLocalReader(pick: pick, language: shelf.language, autoplay: false, onExit: { shelf.reader = nil })
+                PushLocalReader(pick: pick, service: shelf.service, autoplay: false,
+                                onUnauthorized: shelf.onUnauthorized, onExit: { shelf.reader = nil })
             } else {
                 ForYouDetail(userID: shelf.userID, item: route.item, service: shelf.service, today: queue,
                              albumID: route.album, albumOldestFirst: route.ascending,
@@ -9370,7 +9497,7 @@ private struct ShelfDetail: View {
     let id: String
     @EnvironmentObject private var shelf: ShelfStore
     @StateObject private var playback = ForYouNarrationPlayback()
-    private let voice = AlphaVoice.marin
+    @State private var activeGrant: AlphaVoiceGrant?
     @State private var playingKey: String?
     @State private var repeatMode = ForYouRepeatMode.once
     @State private var loadTask: Task<Void, Never>?
@@ -9451,7 +9578,10 @@ private struct ShelfDetail: View {
             .onChange(of: tracks.map(\.reference.playbackKey)) { keys in
                 if let playingKey, !keys.contains(playingKey) { stop(reset: true) }
             }
-            .onChange(of: voice) { _ in stop(reset: false) }
+            .onReceive(NotificationCenter.default.publisher(for: .alphaVoiceInvalidated)) { _ in
+                resumeAt = 0
+                if activeGrant != nil { stop(reset: true) }
+            }
             .onChange(of: playback.duration) { duration in
                 guard duration > 0, resumeAt > 0 else { return }
                 if resumeAt < duration { playback.seek(resumeAt) }
@@ -9547,6 +9677,7 @@ private struct ShelfDetail: View {
         loadTask?.cancel()
         loadTask = nil
         if !reset && playback.duration > 0 { resumeAt = playback.finished ? 0 : playback.position }
+        activeGrant = nil
         playback.stop()
         if reset { playingKey = nil; resumeAt = 0 }
     }
@@ -9585,7 +9716,7 @@ private struct ShelfDetail: View {
     private func start(_ item: ForYouItem, automatic: Bool) {
         guard item.shelfAudio else { return }
         loadTask?.cancel()
-        let preferred = voice
+        activeGrant = nil
         if playingKey != item.reference.playbackKey { resumeAt = 0 }
         playingKey = item.reference.playbackKey
         let preparation = playback.beginPreparing()
@@ -9593,39 +9724,42 @@ private struct ShelfDetail: View {
         loadTask = Task { @MainActor in
             @MainActor func valid() -> Bool {
                 !Task.isCancelled && playback.isPreparing(preparation) && playingKey == item.reference.playbackKey &&
-                    voice == preferred && tracks.contains { $0.reference.playbackKey == item.reference.playbackKey }
+                    tracks.contains { $0.reference.playbackKey == item.reference.playbackKey }
             }
             do {
-                guard let article = try await shelf.service.detail(item.reference),
+                guard shelf.service.aiAllowed else { throw AlphaVoiceError.declined }
+                let service = shelf.service
+                let grant = try await AlphaVoiceAccess.shared.authorize(token: service.token)
+                guard valid() else { return }
+                try grant.validate(token: service.token)
+                activeGrant = grant
+                guard let article = try await service.detail(item.reference),
                       let script = article.narration(mode: .article, fallbackLocale: shelf.language.code) else {
                     if valid() { playback.fail() }
                     return
                 }
                 guard valid() else { return }
                 let (text, locale, edition) = script
-                var generated: URL?
-                if shelf.service.aiAllowed {
-                    do {
-                        generated = try await shelf.service.narrationFile(text, locale: locale, voice: preferred, edition: edition, cached: nil) { part in
-                            guard valid(), resumeAt == 0 else { return }
-                            playback.preview(part, title: title, allowBackground: automatic)
-                        }
-                    } catch AlphaAPIError.unauthorized { throw AlphaAPIError.unauthorized }
-                    catch let error as AlphaAPIError where edition != nil && !error.isTransient { throw error }
-                    catch { /* The existing on-device renderer can read this article. */ }
+                try grant.validate(token: service.token)
+                playback.requireVoiceOnResume(grant, service: service, reference: article.item.reference,
+                                              text: text, locale: locale, edition: edition)
+                let generated = try await service.narrationFile(text, locale: locale, grant: grant, edition: edition, cached: nil) { part in
+                    guard valid(), resumeAt == 0, (try? grant.validate(token: service.token)) != nil else { return }
+                    playback.preview(part, title: title, allowBackground: automatic)
                 }
-                guard valid() else {
-                    if let generated { try? FileManager.default.removeItem(at: generated) }
+                guard valid(), (try? grant.validate(token: service.token)) != nil else {
+                    try? FileManager.default.removeItem(at: generated)
+                    if valid() { playback.fail() }
                     return
                 }
-                playback.prepare(text, language: locale == "en" ? "en-US" : locale, voice: preferred,
+                playback.prepare(text, language: locale == "en" ? "en-US" : locale, voice: grant.voice,
                                  generated: generated, title: title, allowBackground: automatic,
                                  onEnd: { advance(after: item) })
             } catch AlphaAPIError.unauthorized {
                 guard valid() else { return }
                 stop(reset: true)
                 shelf.onUnauthorized()
-            } catch { if valid() { playback.fail() } }
+            } catch { if valid() { playback.fail(error, language: shelf.language) } }
         }
     }
 }
@@ -9697,7 +9831,7 @@ private struct ShelfPlayer: View {
                     .accessibilityIdentifier("shelf-repeat")
             }.buttonStyle(StableButtonStyle())
             if playback.failed {
-                Text(shelf.label("无法播放，请重试。", "Unable to play. Try again.")).font(NuriTheme.font(14))
+                Text(playback.failureMessage ?? shelf.label("无法播放，请重试。", "Unable to play. Try again.")).font(NuriTheme.font(14))
             }
         }.padding(.horizontal, 20).padding(.top, 20).padding(.bottom, 9)
             .frame(minHeight: 212).shelfSurface()
@@ -10305,15 +10439,18 @@ private struct P01ReadingView: View {
     @State private var activeSources: SourceSelection?
     @Environment(\.openURL) private var openURL
     let reading: P01Reading
-    let language: ForYouLanguage
+    let service: ForYouService
+    private var language: ForYouLanguage { service.language }
     let autoplay: Bool
+    let onUnauthorized: () -> Void
     let onExit: () -> Void
     @Environment(\.scenePhase) private var phase
     @StateObject private var voice = PushLocalVoice()
     @State private var started = false
 
     private func play() {
-        voice.play(reading.paragraphs(language).flatMap { $0.components(separatedBy: "\n\n") }, language: language)
+        voice.play(reading.paragraphs(language).flatMap { $0.components(separatedBy: "\n\n") },
+                   service: service, onUnauthorized: onUnauthorized)
     }
     private func beginIfNeeded() {
         guard autoplay, !started, phase == .active else { return }
@@ -10346,9 +10483,7 @@ private struct P01ReadingView: View {
                                 .frame(minHeight: 44)
                         }.buttonStyle(.plain).accessibilityIdentifier("p01-local-listen")
                     }
-                    if voice.unavailable {
-                        Text(language.copy("No voice installed for this language.", "设备上没有此语言的语音。", "裝置上沒有此語言的語音。"))
-                    }
+                    if let message = voice.failureMessage { Text(message) }
                     Text(language.copy("From the sources", "资料摘编", "資料摘編"))
                         .font(NuriTheme.font(13)).foregroundStyle(NuriTheme.secondary)
                     Text(reading.title(language)).font(NuriTheme.font(30, bold: true, serif: true))
@@ -10374,6 +10509,10 @@ private struct P01ReadingView: View {
         }
         .onAppear { beginIfNeeded() }
         .onDisappear { voice.stop() }
+#if !NURI_PUBLIC
+        .onReceive(NotificationCenter.default.publisher(for: .alphaVoiceInvalidated)) { _ in voice.invalidate() }
+        .onReceive(NotificationCenter.default.publisher(for: .alphaVoiceAudioInterrupted)) { _ in voice.stop() }
+#endif
         .onChange(of: phase) { state in
             if state == .active { beginIfNeeded() } else { voice.stop() }
         }
@@ -10891,9 +11030,10 @@ private struct PushShortScene {
     }
 }
 
+#if NURI_PUBLIC
 private final class PushLocalVoice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published var speaking = false
-    @Published var unavailable = false
+    @Published var failureMessage: String?
     @Published var finished = false
     private let speaker = AVSpeechSynthesizer()
     private var last: AVSpeechUtterance?
@@ -10904,16 +11044,17 @@ private final class PushLocalVoice: NSObject, ObservableObject, AVSpeechSynthesi
         speaking = false
     }
 
-    func play(_ lines: [String], language: ForYouLanguage) {
+    func play(_ lines: [String], service: ForYouService, onUnauthorized: @escaping () -> Void) {
+        let language = service.language
         stop()
         finished = false
         let locale = language.code == "en" ? "en-US" : language.code
         let voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language == locale }
         guard let voice = voices.first(where: { $0.gender == .female }) ?? AVSpeechSynthesisVoice(language: locale) else {
-            unavailable = true
+            failureMessage = language.copy("No voice installed for this language.", "设备上没有此语言的语音。", "裝置上沒有此語言的語音。")
             return
         }
-        unavailable = false
+        failureMessage = nil
         speaker.usesApplicationAudioSession = false
         speaker.delegate = self
         speaking = true
@@ -10945,10 +11086,76 @@ private final class PushLocalVoice: NSObject, ObservableObject, AVSpeechSynthesi
     }
 }
 
+#else
+// The text is bundled, not the voice. The same grant and part validation
+// used for server articles also apply to books and short activity readings.
+@MainActor
+private final class PushLocalVoice: ObservableObject {
+    @Published private(set) var speaking = false
+    @Published private(set) var failureMessage: String?
+    @Published private(set) var finished = false
+    private let player = AlphaSegmentPlayer()
+    private var work: Task<Void, Never>?
+    private var activeGrant: AlphaVoiceGrant?
+
+    func invalidate() {
+        // A config refresh may itself announce that the old provider expired.
+        // A pending request has no playable audio until it holds a fresh grant.
+        if activeGrant != nil { stop() }
+    }
+
+    func stop() {
+        work?.cancel()
+        work = nil
+        activeGrant = nil
+        player.stop()
+        speaking = false
+    }
+
+    func play(_ lines: [String], service: ForYouService, onUnauthorized: @escaping () -> Void) {
+        stop()
+        finished = false
+        failureMessage = nil
+        guard service.aiAllowed else {
+            failureMessage = AlphaVoiceError.declined.localizedDescription
+            return
+        }
+        speaking = true
+        work = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if !Task.isCancelled {
+                    speaking = false
+                    activeGrant = nil
+                    work = nil
+                }
+            }
+            do {
+                let grant = try await AlphaVoiceAccess.shared.authorize(token: service.token)
+                try grant.validate(token: service.token)
+                activeGrant = grant
+                try await player.play(text: lines.joined(separator: "\n\n"), locale: service.language.code,
+                                      token: service.token, grant: grant, started: {})
+                try grant.validate(token: service.token)
+                finished = true
+            } catch AlphaAPIError.unauthorized {
+                if !Task.isCancelled { onUnauthorized() }
+            } catch {
+                guard !Task.isCancelled else { return }
+                failureMessage = (error as? AlphaVoiceError)?.localizedDescription ??
+                    service.language.copy("Narration unavailable. Try again.", "朗读暂不可用，请重试。", "朗讀暫不可用，請重試。")
+            }
+        }
+    }
+}
+#endif
+
 private struct PushLocalReader: View {
     let pick: PushLocalPick
-    let language: ForYouLanguage
+    let service: ForYouService
+    private var language: ForYouLanguage { service.language }
     let autoplay: Bool
+    let onUnauthorized: () -> Void
     let onExit: () -> Void
     @Environment(\.scenePhase) private var phase
     @StateObject private var voice = PushLocalVoice()
@@ -10972,7 +11179,7 @@ private struct PushLocalReader: View {
         guard !opened, phase == .active else { return }
         opened = true
         if pick.isAudio || (autoplay && !pick.isFilm) {
-            voice.play(pick.lines(language), language: language)
+            voice.play(pick.lines(language), service: service, onUnauthorized: onUnauthorized)
         } else if pick.isFilm && autoplay {
             started = ProcessInfo.processInfo.systemUptime
         }
@@ -10996,13 +11203,10 @@ private struct PushLocalReader: View {
                         PushLocalCover(pick: pick).frame(height: 200).clipShape(RoundedRectangle(cornerRadius: 24))
                         control(voice.speaking, voice.finished, audio: true) {
                             if voice.speaking { voice.stop() }
-                            else { voice.play(pick.lines(language), language: language) }
+                            else { voice.play(pick.lines(language), service: service, onUnauthorized: onUnauthorized) }
                         }
                         adaptationLink
-                        if voice.unavailable {
-                            Text(language.copy("No voice installed for this language. Read the lines together.",
-                                               "设备缺少此语言的语音，试着一起读下面的文字。", "裝置缺少此語言的語音，試著一起讀下面的文字。"))
-                        }
+                        if let message = voice.failureMessage { Text(message) }
                         VStack(alignment: .leading, spacing: 20) {
                             ForEach(Array(pick.lines(language).enumerated()), id: \.offset) { index, text in
                                 if pick.isAudio {
@@ -11030,6 +11234,10 @@ private struct PushLocalReader: View {
         .background { ForYouBackdrop(asset: "PushUnifiedBackdrop") }
         .onAppear { openOnce() }
         .onDisappear { stop() }
+#if !NURI_PUBLIC
+        .onReceive(NotificationCenter.default.publisher(for: .alphaVoiceInvalidated)) { _ in voice.invalidate() }
+        .onReceive(NotificationCenter.default.publisher(for: .alphaVoiceAudioInterrupted)) { _ in voice.stop() }
+#endif
         .onChange(of: phase) { state in
             if state == .active { openOnce() } else { stop() }
         }
